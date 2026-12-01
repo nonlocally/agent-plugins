@@ -1,11 +1,10 @@
 #!/bin/sh
 # Save your nonlocally market key where the plugin reads it, readable only by you.
 #
+#   save-market-key                      # interactive prompt (prints link, hides input)
 #   pbpaste | save-market-key            # macOS, after copying the key from research.nonlocally.org/keys
 #   save-market-key < downloaded-key.txt
 #   save-market-key --replace < new-key  # replace a key saved earlier
-#
-# Run in a terminal with no input, it asks for the key without showing it.
 set -eu
 
 replace=0
@@ -13,7 +12,7 @@ case "${1:-}" in
   --replace) replace=1 ;;
   "") ;;
   *)
-    echo "usage: save-market-key [--replace] < key" >&2
+    echo "usage: save-market-key [--replace] [< key]" >&2
     exit 2
     ;;
 esac
@@ -23,10 +22,14 @@ file="$dir/market-key"
 
 line=""
 if [ -t 0 ]; then
+  echo "Get a market key at https://research.nonlocally.org/keys" >&2
+  echo "(sign in with mit.nonlocally.org; your first key creates an account with 1000 TFT)." >&2
   printf 'Paste your market key and press Enter (it will not be shown): ' >&2
+  trap 'stty echo 2>/dev/null || true; exit 130' INT TERM
   stty -echo 2>/dev/null || true
   IFS= read -r line || true
   stty echo 2>/dev/null || true
+  trap - INT TERM
   printf '\n' >&2
 else
   IFS= read -r line || true

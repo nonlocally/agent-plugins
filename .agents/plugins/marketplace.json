@@ -8,7 +8,7 @@
       "name": "nonlocally",
       "source": {
         "source": "local",
-        "path": "./plugins/nonlocally"
+        "path": "./"
       },
       "policy": {
         "installation": "AVAILABLE",

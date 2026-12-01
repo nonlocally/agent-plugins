@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Tests for the nonlocally plugin's scripts and manifests. Run from anywhere: tests/run.sh
+# Tests for the nonlocally plugin's scripts, installer, and manifests. Run from anywhere: tests/run.sh
 # Every test gets a fresh HOME, so no real key is ever read or written.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PLUGIN="$ROOT/plugins/nonlocally"
+PLUGIN="$ROOT"
 HEADERS="$PLUGIN/bin/market-headers"
 MCP="$PLUGIN/scripts/market-mcp"
 SAVE="$PLUGIN/skills/market/scripts/save-market-key"
 API="$PLUGIN/skills/market/scripts/market-api"
+INSTALL="$ROOT/install.sh"
 KEY="bnty_abcdefghijkl_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
 REVOKED_KEY="bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 passed=0
@@ -207,7 +208,6 @@ for r in mcp:
     assert r["headers"]["authorization"] == "Bearer " + sys.argv[2]
     assert r["headers"]["user-agent"] == "nonlocally-plugin/" + sys.argv[3]
     assert "text/event-stream" in r["headers"]["accept"]
-# After initialize, subsequent requests carry Mcp-Session-Id and MCP-Protocol-Version
 for r in mcp[1:]:
     assert r["headers"].get("mcp-session-id") == "sess_test_123", r["headers"]
     assert r["headers"].get("mcp-protocol-version") == "2025-03-26", r["headers"]
@@ -229,6 +229,64 @@ out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"pr
 check "mcp: 401 returns JSON-RPC error with server message" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["id"]==1 and "key revoked" in d["error"]["message"]' "$out"
 check "mcp: 401 never echoes the key" bash -c "! grep -q '$REVOKED_KEY' <<<'$out' && ! grep -q '$REVOKED_KEY' '$T/err'"
 
+# ── install.sh: multi-client installer + guided key setup ────────────────────────────────────
+
+make_fake_clis() {
+  mkdir -p "$T/bin"
+  for cli in claude codex agy; do
+    cat >"$T/bin/$cli" <<EOF
+#!/bin/sh
+printf '%s %s\n' "$cli" "\$*" >>"$T/cli.log"
+exit 0
+EOF
+    chmod +x "$T/bin/$cli"
+  done
+}
+
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+make_fake_clis
+printf '%s\n' "$KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --key-stdin >"$T/out" 2>&1
+status=$?
+check "install: installs all detected CLIs and saves key" test "$status" -eq 0
+check "install: calls claude marketplace add + install" grep -q "claude plugin marketplace add nonlocally/agent-plugins" "$T/cli.log"
+check "install: calls codex marketplace add + add" grep -q "codex plugin add nonlocally@nonlocally" "$T/cli.log"
+check "install: calls agy install with root repo URL" grep -q "agy plugin install https://github.com/nonlocally/agent-plugins" "$T/cli.log"
+check "install: writes private key file (600)" test "$(cat "$(key_file)")" = "$KEY" -a "$(mode "$(key_file)")" = 600
+check "install: verifies key against /v1/me" grep -q "@ada (7 TFT)" "$T/out"
+check "install: never prints the key" bash -c '! grep -q "$1" "$2"' _ "$KEY" "$T/out"
+
+# Re-running keeps the existing key and skips prompt
+: >"$T/cli.log"
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy >"$T/out" 2>&1
+status=$?
+check "install: --agy targets only agy and keeps existing key" test "$status" -eq 0
+check "install: --agy does not invoke claude or codex" bash -c "grep -q '^agy ' '$T/cli.log' && ! grep -q '^claude \|^codex ' '$T/cli.log'"
+check "install: re-run verifies existing key" grep -q "already saved" "$T/out"
+
+# Bad key via --key-stdin fails without writing or echoing
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+make_fake_clis
+printf 'not-a-key\n' | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --key-stdin >"$T/out" 2>&1
+status=$?
+check "install: rejects bad key" test "$status" -ne 0
+check "install: bad key writes nothing and is not echoed" bash -c 'test ! -e "$1" && ! grep -q not-a-key "$2"' _ "$(key_file)" "$T/out"
+
+# Revoked key warns on 401 without failing install or echoing key
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+make_fake_clis
+printf '%s\n' "$REVOKED_KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --key-stdin >"$T/out" 2>&1
+status=$?
+check "install: warns cleanly on 401 without echoing key" bash -c 'test "$1" -eq 0 && grep -q 401 "$2" && ! grep -q "$3" "$2"' _ "$status" "$T/out" "$REVOKED_KEY"
+
+# No CLIs on PATH fails clearly
+fresh_home
+out=$(PATH="/usr/bin:/bin" NONLOCALLY_NO_TTY=1 "$INSTALL" --no-key 2>&1)
+status=$?
+check "install: fails cleanly when no supported CLI is installed" test "$status" -ne 0
+
 # ── manifests: Agent Plugins 1.0.0, Claude Code, Codex, and Antigravity ──────────────────────
 
 check "manifests: all JSON manifests parse cleanly" python3 -c '
@@ -244,17 +302,21 @@ for p in sys.argv[1:]:
   "$PLUGIN/mcp_config.json" \
   "$PLUGIN/.mcp.json"
 
-check "manifests: versions match across plugin.json, .claude-plugin, marketplace, market-api, and market-mcp" \
+check "manifests: versions match across plugin.json, .claude-plugin, marketplace, market-api, market-mcp, and install.sh" \
   python3 -c '
-import json, sys
+import json, re, sys
 root_v = json.load(open(sys.argv[1]))["version"]
 claude_v = json.load(open(sys.argv[2]))["version"]
 mp_v = json.load(open(sys.argv[3]))["metadata"]["version"]
-assert root_v == claude_v == mp_v, (root_v, claude_v, mp_v)
+inst = open(sys.argv[4]).read()
+m = re.search(r"^VERSION=\"([^\"]+)\"$", inst, re.M)
+assert m, "VERSION not found in install.sh"
+assert root_v == claude_v == mp_v == m.group(1), (root_v, claude_v, mp_v, m.group(1))
 ' \
   "$PLUGIN/plugin.json" \
   "$PLUGIN/.claude-plugin/plugin.json" \
-  "$ROOT/.claude-plugin/marketplace.json"
+  "$ROOT/.claude-plugin/marketplace.json" \
+  "$INSTALL"
 
 check "manifests: Agent Plugins 1.0.0 schemas, closed keys, and executable command" python3 -c '
 import json, os, sys

@@ -111,6 +111,10 @@ class Handler(BaseHTTPRequestHandler):
             self._answer_mcp(body)
             return
 
+        if self.path == "/v1/me" and self.headers.get("Authorization") == REVOKED_AUTH:
+            self._send_json(401, {"error": {"code": "unauthorized", "message": "key revoked"}})
+            return
+
         if self.path.startswith("/v1/missing"):
             status, payload = 404, {"error": {"code": "not_found", "message": "Not found"}}
         elif self.path == "/v1/me":

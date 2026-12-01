@@ -16,11 +16,11 @@ jobs:
           for f in \
             .agents/plugins/marketplace.json \
             .claude-plugin/marketplace.json \
-            plugins/*/plugin.json \
-            plugins/*/.claude-plugin/plugin.json \
-            plugins/*/mcp.json \
-            plugins/*/mcp_config.json \
-            plugins/*/.mcp.json; do
+            .claude-plugin/plugin.json \
+            plugin.json \
+            mcp.json \
+            mcp_config.json \
+            .mcp.json; do
             python3 -m json.tool "$f" >/dev/null && echo "ok $f"
           done
       - name: Script tests

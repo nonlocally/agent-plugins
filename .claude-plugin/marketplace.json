@@ -6,12 +6,12 @@
   },
   "metadata": {
     "description": "Agent plugins for nonlocally.",
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "plugins": [
     {
       "name": "nonlocally",
-      "source": "./plugins/nonlocally",
+      "source": "./",
       "description": "The nonlocally research market (market.nonlocally.org): MCP server `market` and skill `market` for research directions, projects and Lean 4 bounty contracts."
     }
   ]
