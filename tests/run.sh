@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Tests for the nonlocally plugin's scripts. Run from anywhere: tests/run.sh
+# Tests for the nonlocally plugin's scripts and manifests. Run from anywhere: tests/run.sh
 # Every test gets a fresh HOME, so no real key is ever read or written.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLUGIN="$ROOT/plugins/nonlocally"
 HEADERS="$PLUGIN/bin/market-headers"
+MCP="$PLUGIN/scripts/market-mcp"
 SAVE="$PLUGIN/skills/market/scripts/save-market-key"
 API="$PLUGIN/skills/market/scripts/market-api"
 KEY="bnty_abcdefghijkl_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
+REVOKED_KEY="bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 passed=0
 failed=0
 
@@ -43,7 +45,7 @@ put_key() { # write a key file the way save-market-key would
   chmod 600 "$(key_file)"
 }
 
-# ── market-headers: what the MCP server sends ────────────────────────────────────────────────
+# ── market-headers: what Claude Code's MCP server sends ──────────────────────────────────────
 
 fresh_home
 out=$("$HEADERS" 2>"$T/err")
@@ -121,7 +123,7 @@ check "api: GET prints the response" test "$(python3 -c 'import json,sys; print(
 last() { tail -1 "$T/log" | python3 -c "import json,sys; r=json.load(sys.stdin); print($1)"; }
 check "api: sends the key as a bearer token" test "$(last 'r["headers"]["authorization"]')" = "Bearer $KEY"
 check "api: names its client" bash -c "[[ '$(last 'r["headers"]["user-agent"]')' == nonlocally-plugin/* ]]"
-version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$PLUGIN/.claude-plugin/plugin.json")
+version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$PLUGIN/plugin.json")
 check "api: names the plugin's version" test "$(last 'r["headers"]["user-agent"]')" = "nonlocally-plugin/$version"
 check "api: GET sends no idempotency key" test "$(last 'r["headers"].get("idempotency-key", "")')" = ""
 
@@ -156,11 +158,129 @@ check "api: never prints the key" bash -c "! grep -q '$KEY' <<<'$out'"
 "$API" GET me >/dev/null 2>&1
 check "api: refuses a path that is not under /v1/" test $? -ne 0
 
-# ── manifests: one version for the plugin, its marketplace entry and market-api ────────────────
+# ── market-mcp: stdio bridge for Agent Plugins, Codex, and Antigravity ───────────────────────
 
-marketplace_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["version"])' \
-  "$ROOT/.claude-plugin/marketplace.json")
-check "manifests: the marketplace has the plugin's version" test "$marketplace_version" = "$version"
+MOCK_URL="$NONLOCALLY_MARKET_URL"
+MOCK_LOG="$T/log"
+
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | "$MCP" 2>"$T/err")
+check "mcp: no key file returns JSON-RPC error" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["id"]==1 and "research.nonlocally.org/keys" in d["error"]["message"]' "$out"
+check "mcp: no key file names the path on stderr" grep -q "nonlocally/market-key" "$T/err"
+
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+put_key "not-a-key"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | "$MCP" 2>"$T/err")
+check "mcp: malformed key returns JSON-RPC error" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["id"]==1 and "error" in d' "$out"
+check "mcp: malformed key is not echoed" bash -c "! grep -q not-a-key '$T/err' && ! grep -q not-a-key <<<'$out'"
+
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+put_key "$KEY"
+mcp_session=$(printf '%s\n%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"my_account","arguments":{}}}' \
+  | "$MCP" 2>"$T/err")
+check "mcp: session returns 4 JSON-RPC messages (init, tools/list, SSE progress + result)" \
+  python3 -c '
+import json, sys
+msgs = [json.loads(line) for line in sys.argv[1].splitlines() if line.strip()]
+assert len(msgs) == 4, f"expected 4, got {len(msgs)}: {msgs}"
+by_id = {m.get("id"): m for m in msgs if "id" in m}
+assert by_id[1]["result"]["serverInfo"]["name"] == "mock-market"
+assert by_id[2]["result"]["tools"][0]["name"] == "my_account"
+assert "ada" in by_id[3]["result"]["content"][0]["text"]
+notes = [m for m in msgs if m.get("method") == "notifications/progress"]
+assert len(notes) == 1
+' "$mcp_session"
+check "mcp: sends Bearer key, versioned user-agent, session id, and protocol version" \
+  python3 -c '
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+mcp = [r for r in lines if r["path"] == "/mcp/"][-4:]
+assert len(mcp) == 4
+for r in mcp:
+    assert r["headers"]["authorization"] == "Bearer " + sys.argv[2]
+    assert r["headers"]["user-agent"] == "nonlocally-plugin/" + sys.argv[3]
+    assert "text/event-stream" in r["headers"]["accept"]
+# After initialize, subsequent requests carry Mcp-Session-Id and MCP-Protocol-Version
+for r in mcp[1:]:
+    assert r["headers"].get("mcp-session-id") == "sess_test_123", r["headers"]
+    assert r["headers"].get("mcp-protocol-version") == "2025-03-26", r["headers"]
+' "$MOCK_LOG" "$KEY" "$version"
+check "mcp: never prints the key" bash -c "! grep -q '$KEY' <<<'$mcp_session' && ! grep -q '$KEY' '$T/err'"
+
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+export XDG_CONFIG_HOME="$T/xdg"
+put_key "$KEY"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | "$MCP" 2>"$T/err")
+check "mcp: honours XDG_CONFIG_HOME" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["result"]["serverInfo"]["name"]=="mock-market"' "$out"
+unset XDG_CONFIG_HOME
+
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+put_key "$REVOKED_KEY"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | "$MCP" 2>"$T/err")
+check "mcp: 401 returns JSON-RPC error with server message" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["id"]==1 and "key revoked" in d["error"]["message"]' "$out"
+check "mcp: 401 never echoes the key" bash -c "! grep -q '$REVOKED_KEY' <<<'$out' && ! grep -q '$REVOKED_KEY' '$T/err'"
+
+# ── manifests: Agent Plugins 1.0.0, Claude Code, Codex, and Antigravity ──────────────────────
+
+check "manifests: all JSON manifests parse cleanly" python3 -c '
+import json, sys
+for p in sys.argv[1:]:
+    json.load(open(p))
+' \
+  "$ROOT/.agents/plugins/marketplace.json" \
+  "$ROOT/.claude-plugin/marketplace.json" \
+  "$PLUGIN/plugin.json" \
+  "$PLUGIN/.claude-plugin/plugin.json" \
+  "$PLUGIN/mcp.json" \
+  "$PLUGIN/mcp_config.json" \
+  "$PLUGIN/.mcp.json"
+
+check "manifests: versions match across plugin.json, .claude-plugin, marketplace, market-api, and market-mcp" \
+  python3 -c '
+import json, sys
+root_v = json.load(open(sys.argv[1]))["version"]
+claude_v = json.load(open(sys.argv[2]))["version"]
+mp_v = json.load(open(sys.argv[3]))["metadata"]["version"]
+assert root_v == claude_v == mp_v, (root_v, claude_v, mp_v)
+' \
+  "$PLUGIN/plugin.json" \
+  "$PLUGIN/.claude-plugin/plugin.json" \
+  "$ROOT/.claude-plugin/marketplace.json"
+
+check "manifests: Agent Plugins 1.0.0 schemas, closed keys, and executable command" python3 -c '
+import json, os, sys
+plugin_dir = sys.argv[1]
+pj = json.load(open(os.path.join(plugin_dir, "plugin.json")))
+mj = json.load(open(os.path.join(plugin_dir, "mcp.json")))
+assert pj["$schema"] == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+assert mj["$schema"] == "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+allowed_pj = {"$schema","name","version","description","author","homepage","repository","license","keywords","extensions"}
+assert set(pj.keys()) <= allowed_pj, set(pj.keys()) - allowed_pj
+assert set(mj.keys()) == {"$schema", "mcpServers"}
+cmd = mj["mcpServers"]["market"]["command"]
+assert cmd.startswith("./")
+resolved = os.path.realpath(os.path.join(plugin_dir, cmd))
+assert resolved.startswith(os.path.realpath(plugin_dir) + os.sep)
+assert os.access(resolved, os.X_OK)
+' "$PLUGIN"
+
+check "manifests: Codex marketplace points to existing plugin with plugin.json" python3 -c '
+import json, os, sys
+root = sys.argv[1]
+mp = json.load(open(os.path.join(root, ".agents/plugins/marketplace.json")))
+for p in mp["plugins"]:
+    path = os.path.join(root, p["source"]["path"])
+    assert os.path.isfile(os.path.join(path, "plugin.json")), path
+' "$ROOT"
 
 echo
 echo "passed=$passed failed=$failed"

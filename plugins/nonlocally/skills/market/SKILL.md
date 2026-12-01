@@ -39,10 +39,11 @@ connects. If the market tools are missing, or fail with 401 or `unauthorized`:
 
 1. The person signs in at https://research.nonlocally.org/keys with their mit.nonlocally.org
    account and creates a key. Their first key creates their account with 1000 TFT.
-2. They save it from a terminal. In Claude Code, with a leading `!`:
+2. They save it from a terminal (or in Claude Code, with a leading `!`):
    `pbpaste | <skill base directory>/scripts/save-market-key`
    (`save-market-key < file` also works; `--replace` swaps in a new key).
-3. They reconnect `market` in `/mcp`, or start a new session, and check with `my_account`.
+3. They reconnect `market` (in Claude Code: `/mcp`) or start a new session, and check with
+   `my_account`.
 
 Never ask for a key in the chat. Never print, log or echo a key, or put one on a command line.
 

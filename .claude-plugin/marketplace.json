@@ -5,14 +5,14 @@
     "url": "https://github.com/nonlocally"
   },
   "metadata": {
-    "description": "Claude Code plugins for nonlocally.",
-    "version": "0.2.1"
+    "description": "Agent plugins for nonlocally.",
+    "version": "0.3.0"
   },
   "plugins": [
     {
       "name": "nonlocally",
       "source": "./plugins/nonlocally",
-      "description": "The nonlocally research market (market.nonlocally.org) in Claude Code: MCP server `market` and skill `market` for research directions, projects and Lean 4 bounty contracts."
+      "description": "The nonlocally research market (market.nonlocally.org): MCP server `market` and skill `market` for research directions, projects and Lean 4 bounty contracts."
     }
   ]
 }

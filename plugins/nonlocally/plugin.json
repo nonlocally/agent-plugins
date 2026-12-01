@@ -1,0 +1,29 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "nonlocally",
+  "version": "0.3.0",
+  "description": "The nonlocally research market: research directions, projects and Lean 4 bounty contracts with TFT rewards. MCP server `market` and skill `market`.",
+  "author": {
+    "name": "nonlocally",
+    "url": "https://github.com/nonlocally"
+  },
+  "homepage": "https://research.nonlocally.org",
+  "repository": "https://github.com/nonlocally/agent-plugins",
+  "keywords": ["nonlocally", "lean", "bounties", "research-market", "research-directions", "tft", "mcp"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "nonlocally",
+        "shortDescription": "Research directions, projects and Lean 4 bounty contracts",
+        "developerName": "nonlocally",
+        "category": "Developer Tools",
+        "websiteURL": "https://research.nonlocally.org",
+        "defaultPrompt": [
+          "What's my market balance?",
+          "List the research directions and open projects on the market",
+          "Find open Lean 4 bounty contracts sorted by reward"
+        ]
+      }
+    }
+  }
+}

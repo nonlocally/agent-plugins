@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Stdio-to-Streamable-HTTP MCP bridge for the nonlocally research market.
+
+Reads JSON-RPC 2.0 messages (one per line) on stdin, attaches your saved market
+key from ~/.config/nonlocally/market-key (or $XDG_CONFIG_HOME/nonlocally/market-key),
+forwards each message to https://market.nonlocally.org/mcp/, and writes responses
+on stdout. The key stays in its file and is never printed or written elsewhere.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import urllib.error
+import urllib.request
+from typing import Any
+
+VERSION = "0.3.0"
+USER_AGENT = f"nonlocally-plugin/{VERSION}"
+KEY_RE = re.compile(r"^bnty_[a-z2-7]{12}_[a-z2-7]{40}$")
+DEFAULT_TIMEOUT = 120
+
+_stdout_lock = threading.Lock()
+_state_lock = threading.Lock()
+_session_id: str | None = None
+_protocol_version: str | None = None
+
+
+def _key_path() -> str:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "nonlocally", "market-key")
+
+
+def _load_key() -> tuple[str | None, str | None]:
+    path = _key_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except OSError:
+        return None, (
+            f"nonlocally market: no key at {path}. Sign in at "
+            "https://research.nonlocally.org/keys, create a key, and save it "
+            "with the plugin's save-market-key script."
+        )
+    key = "".join(raw.split())
+    if not KEY_RE.match(key):
+        return None, (
+            f"nonlocally market: {path} does not hold a market key "
+            "(keys start with bnty_). Save one from "
+            "https://research.nonlocally.org/keys there."
+        )
+    return key, None
+
+
+def _endpoint() -> str:
+    base = os.environ.get("NONLOCALLY_MARKET_URL", "https://market.nonlocally.org")
+    return f"{base.rstrip('/')}/mcp/"
+
+
+def _emit(payload: Any) -> None:
+    line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    with _stdout_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def _emit_error(msg_id: Any, code: int, message: str) -> None:
+    if msg_id is None:
+        return
+    _emit({"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}})
+
+
+def _record_protocol_version(obj: Any) -> None:
+    global _protocol_version
+    if not isinstance(obj, dict):
+        return
+    result = obj.get("result")
+    if isinstance(result, dict):
+        proto = result.get("protocolVersion")
+        if isinstance(proto, str) and proto:
+            with _state_lock:
+                _protocol_version = proto
+
+
+def _emit_json_payload(text: str) -> None:
+    stripped = text.strip()
+    if not stripped:
+        return
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        sys.stderr.write("nonlocally market: ignoring non-JSON response payload\n")
+        sys.stderr.flush()
+        return
+    if isinstance(parsed, list):
+        for item in parsed:
+            _record_protocol_version(item)
+            _emit(item)
+    else:
+        _record_protocol_version(parsed)
+        _emit(parsed)
+
+
+def _stream_sse(resp: Any) -> None:
+    data_lines: list[str] = []
+    while True:
+        raw = resp.readline()
+        if not raw:
+            break
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line == "":
+            if data_lines:
+                _emit_json_payload("\n".join(data_lines))
+                data_lines.clear()
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            data_lines.append(value)
+    if data_lines:
+        _emit_json_payload("\n".join(data_lines))
+
+
+def _format_http_error(status: int, body: bytes) -> str:
+    text = body.decode("utf-8", errors="replace").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    msg = err.get("message")
+                    code = err.get("code")
+                    if isinstance(msg, str) and msg:
+                        return f"{code}: {msg}" if code else msg
+                if isinstance(err, str) and err:
+                    return err
+        except json.JSONDecodeError:
+            pass
+        return f"HTTP {status}: {text[:500]}"
+    return f"HTTP {status}"
+
+
+def _handle_message(msg: Any) -> None:
+    global _session_id, _protocol_version
+
+    msg_id = msg.get("id") if isinstance(msg, dict) else None
+    method = msg.get("method") if isinstance(msg, dict) else None
+
+    if method == "initialize" and isinstance(msg, dict):
+        params = msg.get("params")
+        if isinstance(params, dict):
+            proto = params.get("protocolVersion")
+            if isinstance(proto, str) and proto:
+                with _state_lock:
+                    _protocol_version = proto
+
+    key, key_err = _load_key()
+    if key_err is not None or key is None:
+        sys.stderr.write(f"{key_err}\n")
+        sys.stderr.flush()
+        _emit_error(msg_id, -32001, key_err or "nonlocally market: missing API key")
+        return
+
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "User-Agent": USER_AGENT,
+    }
+    with _state_lock:
+        if _session_id:
+            headers["Mcp-Session-Id"] = _session_id
+        if _protocol_version and method != "initialize":
+            headers["MCP-Protocol-Version"] = _protocol_version
+
+    body = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(_endpoint(), data=body, headers=headers, method="POST")
+
+    try:
+        with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as resp:
+            sid = resp.headers.get("Mcp-Session-Id")
+            if sid:
+                with _state_lock:
+                    _session_id = sid
+            if resp.status in (202, 204):
+                return
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" in content_type:
+                _stream_sse(resp)
+            else:
+                raw = resp.read()
+                if raw:
+                    _emit_json_payload(raw.decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_body = b""
+        try:
+            err_body = exc.read()
+        except OSError:
+            pass
+        if exc.code == 404:
+            with _state_lock:
+                _session_id = None
+        if err_body:
+            try:
+                parsed = json.loads(err_body.decode("utf-8", errors="replace"))
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("jsonrpc") == "2.0"
+                    and "error" in parsed
+                ):
+                    if msg_id is not None:
+                        parsed["id"] = msg_id
+                        _emit(parsed)
+                    return
+            except json.JSONDecodeError:
+                pass
+        detail = _format_http_error(exc.code, err_body)
+        if exc.code == 401:
+            sys.stderr.write(f"nonlocally market: {detail}\n")
+            sys.stderr.flush()
+        _emit_error(msg_id, -32000, f"nonlocally market: {detail}")
+    except Exception as exc:
+        # Never risk echoing secrets in exception messages.
+        detail = f"{type(exc).__name__}: {exc}"
+        sys.stderr.write(f"nonlocally market: request failed ({detail})\n")
+        sys.stderr.flush()
+        _emit_error(msg_id, -32000, f"nonlocally market: request failed ({detail})")
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures: set[concurrent.futures.Future[None]] = set()
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                    }
+                )
+                continue
+
+            # Keep initialize synchronous so session_id and protocol_version are
+            # established before subsequent requests run concurrently.
+            if isinstance(msg, dict) and msg.get("method") == "initialize":
+                _handle_message(msg)
+            else:
+                fut = pool.submit(_handle_message, msg)
+                futures.add(fut)
+                futures = {f for f in futures if not f.done()}
+
+        concurrent.futures.wait(futures)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

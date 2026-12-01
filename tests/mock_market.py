@@ -2,17 +2,18 @@
 
 Usage: python3 mock_market.py <port-file> <log-file>. Writes the port it bound to <port-file>,
 then appends one JSON line per request (method, path, headers, body) to <log-file>.
+Supports both REST (/v1/*) and Streamable HTTP MCP (/mcp/).
 """
 
 import json
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+REVOKED_AUTH = "Bearer bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _answer(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length).decode() if length else ""
+    def _log(self, body: str) -> None:
         with open(sys.argv[2], "a") as log:
             log.write(
                 json.dumps(
@@ -25,18 +26,98 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 + "\n"
             )
+
+    def _send_json(self, status: int, payload: object, extra_headers: dict[str, str] | None = None) -> None:
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _answer_mcp(self, body: str) -> None:
+        if self.headers.get("Authorization") == REVOKED_AUTH:
+            self._send_json(
+                401,
+                {"error": {"code": "unauthorized", "message": "key revoked"}},
+            )
+            return
+
+        msg = json.loads(body) if body else {}
+        method = msg.get("method")
+        msg_id = msg.get("id")
+
+        if method == "initialize":
+            proto = (msg.get("params") or {}).get("protocolVersion") or "2025-03-26"
+            self._send_json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "mock-market", "version": "0.1.0"},
+                    },
+                },
+                extra_headers={"Mcp-Session-Id": "sess_test_123"},
+            )
+            return
+
+        if msg_id is None:
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if method == "tools/list":
+            self._send_json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"tools": [{"name": "my_account", "description": "Account"}]},
+                },
+            )
+            return
+
+        if method == "tools/call":
+            note = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}})
+            res = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"content": [{"type": "text", "text": '{"handle":"ada","balance":7}'}]},
+                }
+            )
+            sse = f": keepalive\nevent: message\ndata: {note}\n\nevent: message\ndata: {res}\n\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+            return
+
+        self._send_json(200, {"jsonrpc": "2.0", "id": msg_id, "result": {"ok": True}})
+
+    def _answer(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length).decode() if length else ""
+        self._log(body)
+
+        if self.path == "/mcp/":
+            self._answer_mcp(body)
+            return
+
         if self.path.startswith("/v1/missing"):
             status, payload = 404, {"error": {"code": "not_found", "message": "Not found"}}
         elif self.path == "/v1/me":
             status, payload = 200, {"handle": "ada", "account_id": "ac_test", "balance": 7}
         else:
             status, payload = 200, {"ok": True}
-        data = json.dumps(payload).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_json(status, payload)
 
     do_GET = do_POST = do_PUT = do_DELETE = _answer
 
@@ -44,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-server = HTTPServer(("127.0.0.1", 0), Handler)
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 with open(sys.argv[1], "w") as port_file:
     port_file.write(str(server.server_address[1]))
 server.serve_forever()

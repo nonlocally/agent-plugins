@@ -52,4 +52,4 @@ chmod 600 "$temporary"
 mv -f "$temporary" "$file"
 
 echo "Saved your market key to $file (readable only by you)."
-echo "In Claude Code, run /mcp and reconnect \"market\", or start a new session, to use it."
+echo "Reconnect \"market\" (in Claude Code: /mcp) or start a new session to use it."

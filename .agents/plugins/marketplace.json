@@ -1,0 +1,20 @@
+{
+  "name": "nonlocally",
+  "interface": {
+    "displayName": "nonlocally"
+  },
+  "plugins": [
+    {
+      "name": "nonlocally",
+      "source": {
+        "source": "local",
+        "path": "./plugins/nonlocally"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
