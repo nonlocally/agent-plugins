@@ -11,7 +11,7 @@ Installs `nonlocally` into every detected agent CLI (`claude`, `codex`, `agy`), 
 saving your market key from https://research.nonlocally.org/keys, and verifies the connection:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nonlocally/agent-plugins/main/install.sh | sh
+curl -fsSL https://market.nonlocally.org/install.sh | sh
 ```
 
 Pass `--claude`, `--codex`, or `--agy` to target one client, `--no-key` to skip key setup, or

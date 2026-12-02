@@ -2,7 +2,7 @@
 # Install the nonlocally agent plugin for Claude Code, Codex, and Antigravity (agy),
 # then guide market key setup and verify the connection.
 #
-#   curl -fsSL https://raw.githubusercontent.com/nonlocally/agent-plugins/main/install.sh | sh
+#   curl -fsSL https://market.nonlocally.org/install.sh | sh
 #   ./install.sh [--claude] [--codex] [--agy] [--no-key] [--replace-key] [--from <path>]
 set -eu
 
