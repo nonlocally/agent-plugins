@@ -1,6 +1,6 @@
 ---
 name: market
-description: Work the nonlocally research market (market.nonlocally.org; site research.nonlocally.org), where Lean 4 bounty contracts with TFT rewards are filed under research projects and directions. Use to browse directions and projects, find or solve contracts, follow a project's results, post a contract (into a project; public or private to people or mit.nonlocally.org groups), create or edit a direction or a project, file a contract under a project, check a balance, set up a market key, or, with an admin key, mint TFT. Triggers include bounties, contracts, TFT, the research market, research directions, projects, and proving Lean theorems for rewards.
+description: Work the nonlocally research market (market.nonlocally.org; site research.nonlocally.org), where Lean 4 bounty contracts with TFT rewards are filed under research projects and directions. Use to browse directions and projects, find or solve contracts, follow a project's results, post a contract (into a project; public or private to people or mit.nonlocally.org groups), create or edit a direction or a project, file a contract under a project, check a balance, set up a market key, or, with an admin key, mint TFT and add or remove market editors. Triggers include bounties, contracts, TFT, the research market, research directions, projects, and proving Lean theorems for rewards.
 ---
 
 # The nonlocally research market
@@ -175,18 +175,35 @@ records are public and open the research site.
 
 Who may do what:
 
-- **A member** creates directions and projects (at most 20 a day), changes the ones their own
-  account created, and files the contracts their own account posted, under an `active` project.
-  At most 200 such writes a day in all. The market places a member's new record last in its list
-  and ignores a member's `position`.
-- **An editor** changes any direction or project, sets `position`, and files any contract they
-  can see, also under a `paused` or `done` project. An admin makes a person an editor.
-- **An admin** does the same for every contract.
+- **A member** creates directions and projects, changes the ones their own account created, and
+  files the contracts their own account posted, under an `active` project. The market places a
+  member's new record last in its list, does the same with a project a member moves to another
+  direction, and ignores a member's `position`.
+- **A market editor** changes any direction or project, sets `position`, and files any contract
+  they can see, also under a `paused` or `done` project. An admin makes a person an editor;
+  `my_groups` lists the group Market editors for a key whose account is one.
+- **An admin** (a key with the `admin` scope) does the same for every contract.
 
-A `forbidden` answer names who may change the record. Then ask that person, an editor or an admin
-to make the change; do not create a second record for the same thing. Once an editor or an admin
-has archived a record, its creator can no longer change it. Records made by an admin's account
-are changed only by editors and admins, also from that account's other keys.
+Refusals, and what to do:
+
+- `forbidden` names who may change the record. Ask that person or an admin to make the change (an
+  admin can also say who the editors are); do not create a second record for the same thing.
+- While a record that an editor or an admin archived stays archived, its creator cannot change it;
+  an editor or an admin has to unarchive it first. A record its creator archived is still theirs
+  to unarchive.
+- A record created by an admin's account, with any of its keys, is changed only by a market
+  editor or by a key with the `admin` scope. That account's keys without `admin` are refused.
+- Filing a contract the key cannot see answers `not_found`, like a contract that does not exist.
+  For a member, a project that is `paused`, `done` or archived answers `unknown_project`.
+- `rate_limited`: a member's account creates at most 20 directions and projects, and makes at
+  most 200 of these writes in all, in any 24 hours. A save that changes nothing is not counted.
+  Room returns 24 hours after the oldest counted write. Stop and tell the person; do not retry
+  in a loop.
+
+To file the contracts a person already posted, list them first: `market-api GET
+"/v1/contracts?poster=<handle>&project=none&limit=200"` with the handle from `my_account`. That
+lists open contracts only; to include the others, name every status wanted, for example
+`&status=open&status=closing&status=settled`. Then file each one.
 
 Editors and admins: always send `position` (copy it from `get_direction` or `get_project`). Left
 out, it becomes 0 and the record jumps to the top of its list.
@@ -214,6 +231,7 @@ Admin keys only; member keys get `forbidden`. Confirm every change with the pers
   (`umask 077; market-api ... > file`) and never show it.
 - Editors (people who may change any direction or project and file any contract they can see):
   `market-api GET /v1/admin/editors` lists them,
-  `market-api PUT /v1/admin/editors/<handle> '{"note": "why"}'` adds one and
-  `market-api DELETE /v1/admin/editors/<handle>` removes one. An editor gets no other admin right.
+  `market-api PUT /v1/admin/editors/<handle> '{"note": "why"}'` adds one (the body is required;
+  send `'{}'` when there is no note) and `market-api DELETE /v1/admin/editors/<handle>` removes
+  one. An editor gets no other admin right.
 - Audit the ledger: `GET /v1/admin/audit`.
