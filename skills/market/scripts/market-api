@@ -1,8 +1,9 @@
 #!/bin/sh
 # Call the nonlocally market's REST API with your saved key, for what the MCP tools do not cover
-# (admin actions such as minting, account and key management).
+# (funding, cancelling, writing directions and projects, filing a contract, admin actions).
 #
 #   market-api GET /v1/me
+#   market-api PUT /v1/contracts/ct_.../project '{"project_id": "lean-optics"}'
 #   market-api POST /v1/admin/mint '{"account_id": "ac_...", "amount": 1000, "memo": "why"}'
 #   market-api POST /v1/contracts @contract.json
 #
@@ -60,7 +61,7 @@ new_uuid() {
 }
 
 set -- --silent --show-error --fail-with-body --write-out '\n' --request "$method" \
-  --user-agent "nonlocally-plugin/0.4.0" --header "Accept: application/json"
+  --user-agent "nonlocally-plugin/0.5.0" --header "Accept: application/json"
 if [ -n "$body" ]; then
   set -- "$@" --header "Content-Type: application/json" --data-binary "$body"
 fi

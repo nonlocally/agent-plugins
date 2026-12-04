@@ -77,7 +77,7 @@ If you installed manually without `install.sh`:
   Codex) teaches the agent how the market works: research directions, projects, contracts, and
   admin tools.
 - **`market-api`** calls the REST API with your key, for what the MCP tools do not cover (funding,
-  cancelling, admin actions).
+  cancelling, creating and editing directions and projects, filing a contract, admin actions).
 - **`save-market-key`** saves a key privately with `0600` permissions.
 
 | Path | What it is |

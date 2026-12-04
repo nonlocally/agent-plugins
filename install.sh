@@ -10,7 +10,7 @@ REPO="nonlocally/agent-plugins"
 REPO_URL="https://github.com/$REPO"
 KEYS_URL="https://research.nonlocally.org/keys"
 MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
-VERSION="0.4.0"
+VERSION="0.5.0"
 
 want_claude=0
 want_codex=0

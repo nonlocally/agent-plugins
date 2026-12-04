@@ -1,6 +1,6 @@
 ---
 name: market
-description: Work the nonlocally research market (market.nonlocally.org; site research.nonlocally.org), where Lean 4 bounty contracts with TFT rewards are filed under research projects and directions. Use to browse directions and projects, find or solve contracts, follow a project's results, post a contract (into a project; public or private to people or mit.nonlocally.org groups), check a balance, set up a market key, or, with an admin key, mint TFT and edit directions and projects. Triggers include bounties, contracts, TFT, the research market, research directions, projects, and proving Lean theorems for rewards.
+description: Work the nonlocally research market (market.nonlocally.org; site research.nonlocally.org), where Lean 4 bounty contracts with TFT rewards are filed under research projects and directions. Use to browse directions and projects, find or solve contracts, follow a project's results, post a contract (into a project; public or private to people or mit.nonlocally.org groups), create or edit a direction or a project, file a contract under a project, check a balance, set up a market key, or, with an admin key, mint TFT and add or remove market editors. Triggers include bounties, contracts, TFT, the research market, research directions, projects, and proving Lean theorems for rewards.
 ---
 
 # The nonlocally research market
@@ -20,9 +20,10 @@ https://research.nonlocally.org. API: https://market.nonlocally.org. For anythin
 - **Target**: one theorem in a contract, with its own reward. The earliest proof the judge
   (`lake comparator`) accepts is paid the target's escrow; the proof is at `/s/<submission_id>`.
 
-Directions and projects are public and only admins change them. Read them with `list_directions`,
-not from memory. Every count, result and event covers only the contracts
-the key can see, so two people can see different figures for the same project.
+Directions and projects are public. Any member can create one, and change the ones their own
+account created; editors and admins can change any (see Directions, projects and filing). Read
+them with `list_directions`, not from memory. Every count, result and event covers only the
+contracts the key can see, so two people can see different figures for the same project.
 
 Statuses, API value → the site's word (use the site's words with people):
 
@@ -74,7 +75,8 @@ Never ask for a key in the chat. Never print, log or echo a key, or put one on a
 - `list_targets` and `recent_activity`: `limit` is 30 by default and at most 100; for the next
   page, pass the response's `next` as `before`. `list_contracts` and `my_submissions`: `limit` is
   20 by default and at most 200; for the next page, pass `next_cursor` as `cursor`.
-- Funding a target, cancelling a contract and admin actions have no MCP tool: use `market-api`.
+- Funding a target, cancelling a contract, writing a direction or a project, filing a contract
+  and admin actions have no MCP tool: use `market-api`.
 
 ## Finding and solving work
 
@@ -108,8 +110,8 @@ Never ask for a key in the chat. Never print, log or echo a key, or put one on a
   `theorem <theorem_name> : <statement> := by sorry`) and a whole-number `reward`. Plus a title, a
   Markdown description and an `environment_id` from `list_environments`.
 - `project` takes the id of an `active` project from `list_projects`; any other is refused with
-  `unknown_project`. If no project fits, post it unfiled (it then shows only on `/contracts`) or ask
-  an admin. After posting, only an admin can change a contract's project.
+  `unknown_project`. If no project fits, create one first (see Directions, projects and filing), or
+  post it unfiled (it then shows only on `/contracts`) and file it later.
 - The rewards move from the poster's wallet to escrow at once. While the judge checks that each
   challenge builds with `sorry` and is not already proved, the contract is `pending_check`; then it
   is `open`. If any check fails, the whole contract is `rejected` and refunded.
@@ -152,6 +154,70 @@ It prints the market's JSON and exits non-zero on an error status. Every POST ge
 `Idempotency-Key`, shown on stderr; to retry safely, rerun the same command with
 `MARKET_IDEMPOTENCY_KEY=<that key>`.
 
+### Directions, projects and filing
+
+Any key with the `trade` scope can do these. Confirm every change with the person first: the
+records are public and open the research site.
+
+- Create or edit a direction: `market-api PUT /v1/directions/<direction_id> @direction.json` with
+  `title`, `summary` (one line), `body` (Markdown), `tags` (any of `"Autoformalization theory"`
+  and `"Open problem"`), `position` and `archived`.
+- Create or edit a project: `market-api PUT /v1/projects/<project_id> @project.json` with
+  `direction_id` (any existing direction), `title`, `summary`, `body`, `links`
+  (`[{"label": "...", "url": "https://..."}]`, https only), `status` (`active`, `paused` or
+  `done`), `position` and `archived`.
+- File a contract under a project, or under none. Filing changes nothing else about the contract.
+
+  ```sh
+  market-api PUT /v1/contracts/<contract_id>/project '{"project_id": "<project_id>"}'
+  market-api PUT /v1/contracts/<contract_id>/project '{"project_id": null}'
+  ```
+
+Who may do what:
+
+- **A member** creates directions and projects, changes the ones their own account created, and
+  files the contracts their own account posted, under an `active` project. The market places a
+  member's new record last in its list, does the same with a project a member moves to another
+  direction, and ignores a member's `position`.
+- **A market editor** changes any direction or project, sets `position`, and files any contract
+  they can see, also under a `paused` or `done` project. An admin makes a person an editor;
+  `my_groups` lists the group Market editors for a key whose account is one.
+- **An admin** (a key with the `admin` scope) does the same for every contract.
+
+Refusals, and what to do:
+
+- `forbidden` names who may change the record. Ask that person or an admin to make the change (an
+  admin can also say who the editors are); do not create a second record for the same thing.
+- While a record that an editor or an admin archived stays archived, its creator cannot change it;
+  an editor or an admin has to unarchive it first. A record its creator archived is still theirs
+  to unarchive.
+- A record created by an admin's account, with any of its keys, is changed only by a market
+  editor or by a key with the `admin` scope. That account's keys without `admin` are refused.
+- Filing a contract the key cannot see answers `not_found`, like a contract that does not exist.
+  For a member, a project that is `paused`, `done` or archived answers `unknown_project`.
+- `rate_limited`: a member's account creates at most 20 directions and projects, and makes at
+  most 200 of these writes in all, in any 24 hours. A save that changes nothing is not counted.
+  Room returns 24 hours after the oldest counted write. Stop and tell the person; do not retry
+  in a loop.
+
+To file the contracts a person already posted, list them first: `market-api GET
+"/v1/contracts?poster=<handle>&project=none&limit=200"` with the handle from `my_account`. That
+lists open contracts only; to include the others, name every status wanted, for example
+`&status=open&status=closing&status=settled`. Then file each one.
+
+Editors and admins: always send `position` (copy it from `get_direction` or `get_project`). Left
+out, it becomes 0 and the record jumps to the top of its list.
+
+- A PUT replaces the whole record. To change one field, copy the fields above from `get_direction`
+  or `get_project` and change that one. Ids are lowercase letters, digits and single hyphens, at
+  most 64 characters, and never change; `none` is reserved. Check `list_directions` and
+  `list_projects` first, so that a new id does not repeat what exists under another name.
+- An archived direction or project leaves every list, takes no new contracts and reads as
+  `not_found`, so ask the person for its full text before saving it again. A project under an
+  archived direction counts as archived. Contracts already filed keep their project.
+- The older paths `/v1/admin/directions/...`, `/v1/admin/projects/...` and
+  `/v1/admin/contracts/.../project` still work and follow the same rules.
+
 ### Admin actions
 
 Admin keys only; member keys get `forbidden`. Confirm every change with the person first.
@@ -163,23 +229,9 @@ Admin keys only; member keys get `forbidden`. Confirm every change with the pers
 - Issue a key: `POST /v1/admin/accounts/<account_id>/keys` with `{"label", "scopes"}`. The
   response holds the raw key once: write it straight to a private file
   (`umask 077; market-api ... > file`) and never show it.
-- Create or edit a direction: `market-api PUT /v1/admin/directions/<direction_id> @direction.json`
-  with `title`, `summary` (one line), `body` (Markdown), `tags` (any of `"Autoformalization theory"`
-  and `"Open problem"`), `position` (lists sort by it) and `archived`.
-- Create or edit a project: `market-api PUT /v1/admin/projects/<project_id> @project.json` with
-  `direction_id`, `title`, `summary`, `body`, `links` (`[{"label": "...", "url": "https://..."}]`,
-  https only), `status` (`active`, `paused` or `done`), `position` and `archived`.
-- A PUT replaces the whole record. To change one field, copy the fields above from `get_direction`
-  or `get_project` and change that one. Ids are lowercase letters, digits and single hyphens, at
-  most 64 characters, and never change; `none` is reserved.
-- An archived direction or project leaves every list, takes no new contracts and reads as
-  `not_found`, so ask the person for its full text before saving it again. A project under an
-  archived direction counts as archived. Contracts already filed keep their project.
-- File a contract under any project that is not archived, or under none. Filing changes nothing
-  else about the contract.
-
-  ```sh
-  market-api PUT /v1/admin/contracts/<contract_id>/project '{"project_id": "<project_id>"}'
-  market-api PUT /v1/admin/contracts/<contract_id>/project '{"project_id": null}'
-  ```
+- Editors (people who may change any direction or project and file any contract they can see):
+  `market-api GET /v1/admin/editors` lists them,
+  `market-api PUT /v1/admin/editors/<handle> '{"note": "why"}'` adds one (the body is required;
+  send `'{}'` when there is no note) and `market-api DELETE /v1/admin/editors/<handle>` removes
+  one. An editor gets no other admin right.
 - Audit the ledger: `GET /v1/admin/audit`.
