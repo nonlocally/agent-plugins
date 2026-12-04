@@ -142,8 +142,9 @@ printf '{"title":"from a file"}' >"$T/body.json"
 "$API" POST /v1/contracts "@$T/body.json" >/dev/null 2>&1
 check "api: @file sends the file as the body" test "$(last 'r["body"]')" = '{"title":"from a file"}'
 
-# Admins save directions and projects, and file contracts, with PUT (a null project unfiles one).
-"$API" PUT /v1/admin/contracts/c_x/project '{"project_id":null}' >/dev/null 2>&1
+# Members save directions and projects, and file contracts, with PUT (a null project unfiles one).
+"$API" PUT /v1/contracts/c_x/project '{"project_id":null}' >/dev/null 2>&1
+check "api: PUT goes to the path given" test "$(last 'r["path"]')" = /v1/contracts/c_x/project
 check "api: PUT sends a PUT" test "$(last 'r["method"]')" = PUT
 check "api: PUT forwards the JSON body" test "$(last 'r["body"]')" = '{"project_id":null}'
 check "api: PUT sends JSON" test "$(last 'r["headers"]["content-type"]')" = application/json
