@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Launch Codex CLI against mit.nonlocally.org with any canonical Nonlocally model.
+
+Reads the scoped nlm_ key from ~/.config/nonlocally/api-key (passed only via
+NONLOCALLY_API_KEY in the child environment, never on CLI args or in config.toml)
+and leaves your personal OpenAI/ChatGPT Codex setup untouched.
+
+Examples:
+  nl-codex glm
+  nl-codex kimi-k3.1-pro exec --skip-git-repo-check "Audit auth.py"
+  nl-codex --dry-run deepseek-v4.1-flash exec "Reply PONG"
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+from typing import Any
+
+API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
+SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+DEFAULT_MODEL = "glm"
+
+MODELS: dict[str, dict[str, Any]] = {
+    "glm": {"label": "GLM-5.3-Flash", "context_window": 262144},
+    "deepseek-v4.1-flash": {"label": "DeepSeek V4.1 Flash", "context_window": 131072},
+    "kimi-k3.1-pro": {"label": "Kimi K3.1 Pro", "context_window": 262144},
+    "inkling-2-mini": {"label": "Inkling 2 Mini", "context_window": 262144},
+    "atarray-scientist-v2": {"label": "AtArray Scientist v2", "context_window": 131072},
+    "claude-opus-5-5": {"label": "Claude Opus 5.5", "context_window": 200000},
+    "gpt-6.1-sol": {"label": "ChatGPT Sol 6.1", "context_window": 200000},
+}
+
+
+def _usage() -> str:
+    names = ", ".join(MODELS)
+    return (
+        "usage: nl-codex [<model>] [--model <id>] [--list] [--dry-run] [--] [codex args...]\n"
+        f"canonical models (default: {DEFAULT_MODEL}): {names}"
+    )
+
+
+def _api_v1_base() -> str:
+    raw = os.environ.get("NONLOCALLY_API_URL", "https://mit.nonlocally.org").strip().rstrip("/")
+    return raw if raw.endswith("/v1") else f"{raw}/v1"
+
+
+def _key_path() -> str:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    root = xdg if xdg else os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(root, "nonlocally", "api-key")
+
+
+def _load_key() -> str:
+    path = _key_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except OSError:
+        sys.stderr.write(
+            f"nl-codex: no model API key at {path}. Create an nlm_ key at "
+            "https://mit.nonlocally.org/workspaces/developer and save it with save-api-key.\n"
+        )
+        raise SystemExit(1)
+    key = "".join(raw.split())
+    if not API_KEY_RE.match(key):
+        sys.stderr.write(
+            f"nl-codex: {path} does not hold a valid nlm_ model API key. "
+            "Replace it with save-api-key --replace.\n"
+        )
+        raise SystemExit(1)
+    return key
+
+
+def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
+    model: str | None = None
+    dry_run = False
+    list_models = False
+    rest: list[str] = []
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            rest.extend(argv[i + 1 :])
+            break
+        if arg in ("-h", "--help") and model is None and not rest:
+            print(_usage())
+            raise SystemExit(0)
+        if arg == "--list" and not rest:
+            list_models = True
+            i += 1
+            continue
+        if arg == "--dry-run" and not rest:
+            dry_run = True
+            i += 1
+            continue
+        if arg in ("-m", "--model") and not rest:
+            if i + 1 >= len(argv):
+                sys.stderr.write("nl-codex: --model requires a model ID\n")
+                raise SystemExit(2)
+            model = argv[i + 1]
+            i += 2
+            continue
+        if model is None and not rest and not arg.startswith("-"):
+            if arg in MODELS:
+                model = arg
+                i += 1
+                continue
+            if arg in ("exec", "resume", "review", "apply", "login", "logout", "mcp"):
+                rest.extend(argv[i:])
+                break
+            sys.stderr.write(
+                f"nl-codex: unknown model '{arg}'. Canonical models: {', '.join(MODELS)}.\n"
+                "Pass --model <id> explicitly to use a custom or new model alias.\n"
+            )
+            raise SystemExit(2)
+        rest.extend(argv[i:])
+        break
+
+    chosen = model or DEFAULT_MODEL
+    if not SAFE_MODEL_RE.match(chosen):
+        sys.stderr.write(f"nl-codex: invalid model ID '{chosen}'.\n")
+        raise SystemExit(2)
+    return chosen, dry_run, list_models, rest
+
+
+def main(argv: list[str] | None = None) -> int:
+    model, dry_run, list_models, codex_args = _parse_args(sys.argv[1:] if argv is None else argv)
+
+    if list_models:
+        for mid, info in MODELS.items():
+            print(f"{mid:22s} {info['label']} (context {info['context_window']})")
+        return 0
+
+    key = _load_key()
+    base_v1 = _api_v1_base()
+    codex_bin = os.environ.get("NONLOCALLY_CODEX_BIN") or shutil.which("codex")
+    if not codex_bin and not dry_run:
+        sys.stderr.write("nl-codex: 'codex' CLI not found on PATH.\n")
+        raise SystemExit(127)
+    codex_bin = codex_bin or "codex"
+
+    ctx = (MODELS.get(model) or {}).get("context_window", 131072)
+    overrides = [
+        'model_provider="nonlocally"',
+        'model_providers.nonlocally.name="Nonlocally"',
+        f'model_providers.nonlocally.base_url={json.dumps(base_v1)}',
+        'model_providers.nonlocally.env_key="NONLOCALLY_API_KEY"',
+        'model_providers.nonlocally.wire_api="responses"',
+        "model_providers.nonlocally.requires_openai_auth=false",
+        "model_providers.nonlocally.supports_websockets=false",
+        f"model={json.dumps(model)}",
+        f"model_context_window={ctx}",
+        'web_search="disabled"',
+    ]
+
+    cmd = [codex_bin]
+    for item in overrides:
+        cmd.extend(["-c", item])
+    cmd.extend(codex_args)
+
+    env = dict(os.environ)
+    env["NONLOCALLY_API_KEY"] = key
+
+    if dry_run:
+        print(
+            json.dumps(
+                {
+                    "command": cmd,
+                    "env": {"NONLOCALLY_API_KEY": f"<loaded from {_key_path()}>"},
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    os.execvpe(codex_bin, cmd, env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

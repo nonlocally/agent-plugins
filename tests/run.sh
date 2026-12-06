@@ -9,9 +9,17 @@ HEADERS="$PLUGIN/bin/market-headers"
 MCP="$PLUGIN/scripts/market-mcp"
 SAVE="$PLUGIN/skills/market/scripts/save-market-key"
 API="$PLUGIN/skills/market/scripts/market-api"
+SAVE_API="$PLUGIN/skills/models/scripts/save-api-key"
+NL_STATUS="$PLUGIN/skills/models/scripts/nl-status"
+NL_CLAUDE="$PLUGIN/skills/models/scripts/nl-claude"
+NL_CODEX="$PLUGIN/skills/models/scripts/nl-codex"
+NL_ASK="$PLUGIN/skills/models/scripts/nl-ask"
 INSTALL="$ROOT/install.sh"
 KEY="bnty_abcdefghijkl_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
 REVOKED_KEY="bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+API_KEY="nlm_0123456789abcdef0123456789abcdef.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcde"
+API_KEY_2="nlm_fedcba9876543210fedcba9876543210.abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE"
+REVOKED_API_KEY="nlm_ffffffffffffffffffffffffffffffff.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 passed=0
 failed=0
 
@@ -39,11 +47,18 @@ mode() { # permission bits, GNU stat first (BSD stat -f means something else on 
 }
 
 key_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/market-key"; }
+api_key_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/api-key"; }
 
 put_key() { # write a key file the way save-market-key would
   mkdir -p "$(dirname "$(key_file)")"
   printf '%s\n' "$1" >"$(key_file)"
   chmod 600 "$(key_file)"
+}
+
+put_api_key() { # write a model API key file the way save-api-key would
+  mkdir -p "$(dirname "$(api_key_file)")"
+  printf '%s\n' "$1" >"$(api_key_file)"
+  chmod 600 "$(api_key_file)"
 }
 
 # ── market-headers: what Claude Code's MCP server sends ──────────────────────────────────────
@@ -288,6 +303,296 @@ out=$(PATH="/usr/bin:/bin" NONLOCALLY_NO_TTY=1 "$INSTALL" --no-key 2>&1)
 status=$?
 check "install: fails cleanly when no supported CLI is installed" test "$status" -ne 0
 
+# ── save-api-key: mit.nonlocally.org nlm_ credential ─────────────────────────────────────────
+
+fresh_home
+out=$(printf '  %s  \n' "$API_KEY" | "$SAVE_API" 2>&1)
+status=$?
+check "save-api-key: succeeds" test "$status" -eq 0
+check "save-api-key: writes exact key" test "$(cat "$(api_key_file)")" = "$API_KEY"
+check "save-api-key: file is private (600)" test "$(mode "$(api_key_file)")" = 600
+check "save-api-key: folder is private (700)" test "$(mode "$(dirname "$(api_key_file)")")" = 700
+check "save-api-key: never prints key" bash -c '! grep -q "$1" <<<"$2"' _ "$API_KEY" "$out"
+check "save-api-key: names saved path" grep -q "nonlocally/api-key" <<<"$out"
+
+out=$(printf '%s\n' "$API_KEY_2" | "$SAVE_API" 2>&1)
+status=$?
+check "save-api-key: refuses to overwrite without --replace" test "$status" -ne 0
+check "save-api-key: existing key unchanged" test "$(cat "$(api_key_file)")" = "$API_KEY"
+printf '%s\n' "$API_KEY_2" | "$SAVE_API" --replace >/dev/null 2>&1
+check "save-api-key: --replace replaces existing key" test "$(cat "$(api_key_file)")" = "$API_KEY_2"
+
+fresh_home
+export XDG_CONFIG_HOME="$T/xdg"
+printf '%s\n' "$API_KEY" | "$SAVE_API" >/dev/null 2>&1
+check "save-api-key: honours XDG_CONFIG_HOME" test "$(cat "$T/xdg/nonlocally/api-key")" = "$API_KEY"
+unset XDG_CONFIG_HOME
+
+fresh_home
+printf 'sk-website-secret-token\n' | "$SAVE_API" >/dev/null 2>"$T/err"
+status=$?
+check "save-api-key: rejects sk- website key with hint and no echo" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -q "sk-" "$3" && ! grep -q "website-secret-token" "$3"' _ "$status" "$(api_key_file)" "$T/err"
+
+printf '%s\n' "$KEY" | "$SAVE_API" >/dev/null 2>"$T/err"
+status=$?
+check "save-api-key: rejects bnty_ market key with hint and no echo" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -q "save-market-key" "$3" && ! grep -q "$4" "$3"' _ "$status" "$(api_key_file)" "$T/err" "$KEY"
+
+printf 'nlm_too_short\n' | "$SAVE_API" >/dev/null 2>"$T/err"
+status=$?
+check "save-api-key: rejects malformed nlm_ key without echoing" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && ! grep -q "nlm_too_short" "$3"' _ "$status" "$(api_key_file)" "$T/err"
+
+# ── mock mit.nonlocally.org server for nl-status, nl-ask, and install.sh --api-key-stdin ─────
+
+MODELS_T=$(mktemp -d)
+python3 "$ROOT/tests/mock_models.py" "$MODELS_T/port" "$MODELS_T/log" &
+mock_models=$!
+trap 'kill $mock $mock_models 2>/dev/null; rm -rf "$MODELS_T"' EXIT
+for _ in $(seq 1 50); do [ -s "$MODELS_T/port" ] && break; sleep 0.1; done
+MOCK_API_URL="http://127.0.0.1:$(cat "$MODELS_T/port")"
+MOCK_MODELS_LOG="$MODELS_T/log"
+last_models() { tail -1 "$MOCK_MODELS_LOG" | python3 -c "import json,sys; r=json.load(sys.stdin); print($1)"; }
+
+# ── nl-status: public status feed + optional /v1/models key check ────────────────────────────
+
+fresh_home
+out=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_STATUS" 2>"$T/err")
+status=$?
+check "nl-status: works without a saved key" test "$status" -eq 0
+check "nl-status: shows operational models and routing" bash -c 'grep -q "glm.*operational.*OpenRouter ZDR" <<<"$1" && grep -q "atarray-scientist-v2.*operational.*AICR" <<<"$1"' _ "$out"
+check "nl-status: --check-key fails when no key exists" bash -c '! NONLOCALLY_API_URL="$1" "$2" --check-key >/dev/null 2>&1' _ "$MOCK_API_URL" "$NL_STATUS"
+
+fresh_home
+put_api_key "$API_KEY"
+out=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_STATUS" --check-key 2>"$T/err")
+status=$?
+check "nl-status: --check-key succeeds with valid key" test "$status" -eq 0
+check "nl-status: sends Bearer key and versioned user-agent to /v1/models" \
+  bash -c 'test "$1" = "Bearer $2" && test "$3" = "nonlocally-plugin/$4"' _ \
+    "$(last_models 'r["headers"]["authorization"]')" "$API_KEY" \
+    "$(last_models 'r["headers"]["user-agent"]')" "$version"
+check "nl-status: marks key-permitted and non-permitted models" \
+  bash -c 'grep -q "inkling-2-mini.*\[key: yes\]" <<<"$1" && grep -q "kimi-k3.1-pro.*\[key: no\]" <<<"$1"' _ "$out"
+check "nl-status: never prints the key" bash -c '! grep -q "$1" <<<"$2" && ! grep -q "$1" "$3"' _ "$API_KEY" "$out" "$T/err"
+
+jout=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_STATUS" --json)
+check "nl-status: --json emits structured status and key_models" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status_ok"] is True and "inkling-2-mini" in d["key_models"] and len(d["models"]) == 7' "$jout"
+
+jout_nokey=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_STATUS" --no-key --json)
+check "nl-status: --no-key skips /v1/models even when key exists" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["key_checked"] is False and d["key_models"] is None' "$jout_nokey"
+
+fresh_home
+put_api_key "$REVOKED_API_KEY"
+out=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_STATUS" --check-key 2>"$T/err")
+status=$?
+check "nl-status: --check-key fails on 401 without echoing revoked key" \
+  bash -c 'test "$1" -ne 0 && grep -q "401" "$2" && ! grep -q "$3" "$2" && ! grep -q "$3" <<<"$4"' _ "$status" "$T/err" "$REVOKED_API_KEY" "$out"
+
+# ── nl-claude: scoped Claude Code launcher ───────────────────────────────────────────────────
+
+fresh_home
+out=$("$NL_CLAUDE" --dry-run glm 2>"$T/err")
+status=$?
+check "nl-claude: missing key fails and points to developer page" \
+  bash -c 'test "$1" -ne 0 && grep -q "mit.nonlocally.org/workspaces/developer" "$2"' _ "$status" "$T/err"
+
+check "nl-claude: --list prints all canonical models" \
+  bash -c 'out=$("$1" --list); grep -q "glm" <<<"$out" && grep -q "inkling-2-mini" <<<"$out" && grep -q "atarray-scientist-v2" <<<"$out"' _ "$NL_CLAUDE"
+
+fresh_home
+put_api_key "$API_KEY"
+"$NL_CLAUDE" not-a-real-model >/dev/null 2>&1
+check "nl-claude: rejects unknown positional model alias" test $? -eq 2
+
+out=$(NONLOCALLY_API_URL="https://mit.nonlocally.org/v1" "$NL_CLAUDE" --dry-run glm -p "Reply PONG")
+check "nl-claude: dry-run sets Messages base URL (strips /v1), redacts key, and creates secret-free picker" \
+  python3 -c '
+import json, os, sys
+d = json.loads(sys.argv[1])
+key = sys.argv[2]
+assert key not in sys.argv[1]
+assert d["env"]["ANTHROPIC_BASE_URL"] == "https://mit.nonlocally.org"
+assert d["env"]["ANTHROPIC_MODEL"] == "glm"
+assert d["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "glm"
+assert d["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in d["env"]
+assert d["command"][-2:] == ["-p", "Reply PONG"]
+picker_raw = open(d["settings_path"]).read()
+assert key not in picker_raw
+picker = json.loads(picker_raw)
+assert picker["modelPicker"]["options"][0]["model"] == "glm"
+' "$out" "$API_KEY"
+
+out=$("$NL_CLAUDE" --dry-run deepseek-v4.1-flash)
+check "nl-claude: deepseek-v4.1-flash enables 114000 auto-compact window" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000"' "$out"
+
+out=$("$NL_CLAUDE" --dry-run --model future-model-v9)
+check "nl-claude: --model allows an explicit custom/future alias" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["env"]["ANTHROPIC_MODEL"] == "future-model-v9"' "$out"
+
+# Real exec test with fake claude binary: verify ANTHROPIC_API_KEY is stripped and AUTH_TOKEN arrives
+cat >"$T/fake-claude" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+print(json.dumps({
+    "argv": sys.argv[1:],
+    "has_api_key": "ANTHROPIC_API_KEY" in os.environ,
+    "auth_token": os.environ.get("ANTHROPIC_AUTH_TOKEN"),
+    "base_url": os.environ.get("ANTHROPIC_BASE_URL"),
+    "model": os.environ.get("ANTHROPIC_MODEL"),
+    "compact": os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+}))
+EOF
+chmod +x "$T/fake-claude"
+out=$(ANTHROPIC_API_KEY="sk-ant-personal-should-be-cleared" NONLOCALLY_CLAUDE_BIN="$T/fake-claude" "$NL_CLAUDE" deepseek-v4.1-flash -p "ping")
+check "nl-claude: exec passes scoped auth token, strips personal ANTHROPIC_API_KEY, and forwards args" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["has_api_key"] is False
+assert d["auth_token"] == sys.argv[2]
+assert d["base_url"] == "https://mit.nonlocally.org"
+assert d["model"] == "deepseek-v4.1-flash"
+assert d["compact"] == "114000"
+assert d["argv"][0] == "--settings" and d["argv"][-2:] == ["-p", "ping"]
+' "$out" "$API_KEY"
+
+# ── nl-codex: scoped Codex CLI launcher ──────────────────────────────────────────────────────
+
+fresh_home
+put_api_key "$API_KEY"
+"$NL_CODEX" not-a-real-model >/dev/null 2>&1
+check "nl-codex: rejects unknown positional model alias" test $? -eq 2
+
+out=$(NONLOCALLY_API_URL="https://mit.nonlocally.org" "$NL_CODEX" --dry-run deepseek-v4.1-flash exec "Reply PONG")
+check "nl-codex: dry-run configures Responses provider, disables hosted web_search, sets 131k ctx, redacts key" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert sys.argv[2] not in sys.argv[1]
+cmd = d["command"]
+assert "model_providers.nonlocally.base_url=\"https://mit.nonlocally.org/v1\"" in cmd
+assert "model_providers.nonlocally.wire_api=\"responses\"" in cmd
+assert "model_providers.nonlocally.requires_openai_auth=false" in cmd
+assert "model_providers.nonlocally.supports_websockets=false" in cmd
+assert "web_search=\"disabled\"" in cmd
+assert "model=\"deepseek-v4.1-flash\"" in cmd
+assert "model_context_window=131072" in cmd
+assert cmd[-2:] == ["exec", "Reply PONG"]
+' "$out" "$API_KEY"
+
+out=$("$NL_CODEX" --dry-run exec "default model")
+check "nl-codex: bare subcommand defaults to glm (262144 ctx)" \
+  python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"glm\"" in cmd and "model_context_window=262144" in cmd and cmd[-2:]==["exec","default model"]' "$out"
+
+cat >"$T/fake-codex" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+print(json.dumps({"argv": sys.argv[1:], "key": os.environ.get("NONLOCALLY_API_KEY")}))
+EOF
+chmod +x "$T/fake-codex"
+out=$(NONLOCALLY_CODEX_BIN="$T/fake-codex" "$NL_CODEX" kimi-k3.1-pro exec --skip-git-repo-check "ping")
+check "nl-codex: exec exports NONLOCALLY_API_KEY and puts -c overrides before subcommand" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["key"]==sys.argv[2] and d["argv"][-3:]==["exec","--skip-git-repo-check","ping"] and "model=\"kimi-k3.1-pro\"" in d["argv"]' "$out" "$API_KEY"
+
+# ── nl-ask: single-turn inline consult + vision ──────────────────────────────────────────────
+
+fresh_home
+put_api_key "$API_KEY"
+out=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m atarray-scientist-v2 -s "Be brief" --meta "hello" 2>"$T/err")
+status=$?
+check "nl-ask: sends text consult, prints reply and --meta without echoing key" \
+  bash -c 'test "$1" -eq 0 && test "$2" = "ECHO[atarray-scientist-v2]: hello" && grep -q "served_by=openrouter" "$3" && grep -q "tokens=10/5" "$3" && ! grep -q "$4" <<<"$2" && ! grep -q "$4" "$3"' _ "$status" "$out" "$T/err" "$API_KEY"
+check "nl-ask: sends Bearer key and versioned user-agent" \
+  bash -c 'test "$1" = "Bearer $2" && test "$3" = "nonlocally-plugin/$4"' _ \
+    "$(last_models 'r["headers"]["authorization"]')" "$API_KEY" \
+    "$(last_models 'r["headers"]["user-agent"]')" "$version"
+
+out=$(printf 'diff line\n' | NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m glm "review this")
+check "nl-ask: combines prompt arg and piped stdin" grep -q "review this" <<<"$out"
+check "nl-ask: includes piped stdin body" grep -q "diff line" <<<"$out"
+
+# 1x1 PNG vision attachment test
+python3 -c 'import base64, sys; open(sys.argv[1],"wb").write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="))' "$T/dot.png"
+out=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m deepseek-v4.1-flash -i "$T/dot.png" "what color?")
+check "nl-ask: attaches PNG image as base64 data URI" test "$out" = "VISION(True): what color?"
+
+printf 'not an image\n' >"$T/note.txt"
+NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m deepseek-v4.1-flash -i "$T/note.txt" "hi" >/dev/null 2>&1
+check "nl-ask: rejects unsupported image MIME type" test $? -eq 2
+
+NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m forbidden-model "hi" >/dev/null 2>"$T/err"
+check "nl-ask: 403 gives model-tick hint" bash -c 'test "$1" -ne 0 && grep -q "ticked on your nlm_ key" "$2"' _ "$?" "$T/err"
+
+NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m capped-user "hi" >/dev/null 2>"$T/err"
+check "nl-ask: 429 reports daily cap and Retry-After" bash -c 'test "$1" -ne 0 && grep -q "retry after 120s" "$2"' _ "$?" "$T/err"
+
+NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m capped-site "hi" >/dev/null 2>"$T/err"
+check "nl-ask: 503 reports site cap / nl-status hint" bash -c 'test "$1" -ne 0 && grep -q "nl-status" "$2"' _ "$?" "$T/err"
+
+# ── install.sh: new --api-key-stdin and ~/.local/bin shims ───────────────────────────────────
+
+fresh_home
+export NONLOCALLY_API_URL="$MOCK_API_URL"
+make_fake_clis
+printf '%s\n' "$API_KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --api-key-stdin >"$T/out" 2>&1
+status=$?
+check "install: --api-key-stdin saves private key, verifies /v1/models, and installs shims" test "$status" -eq 0
+check "install: writes private model api-key (600)" test "$(cat "$(api_key_file)")" = "$API_KEY" -a "$(mode "$(api_key_file)")" = 600
+check "install: verifies model API key against /v1/models" grep -q "4 model(s): glm" "$T/out"
+check "install: never prints model API key" bash -c '! grep -q "$1" "$2"' _ "$API_KEY" "$T/out"
+check "install: installs working ~/.local/bin/nl-claude shim" \
+  bash -c 'test -x "$HOME/.local/bin/nl-claude" && "$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\""'
+
+# Re-running keeps existing API key unless --replace-api-key is passed
+printf '%s\n' "$API_KEY_2" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --api-key-stdin --no-bin >"$T/out" 2>&1
+check "install: keeps existing model API key without --replace-api-key" \
+  bash -c 'test "$(cat "$1")" = "$2" && grep -q "already saved" "$3"' _ "$(api_key_file)" "$API_KEY" "$T/out"
+printf '%s\n' "$API_KEY_2" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --api-key-stdin --replace-api-key --no-bin >"$T/out" 2>&1
+check "install: --replace-api-key replaces saved model API key" test "$(cat "$(api_key_file)")" = "$API_KEY_2"
+
+# Unmanaged file in ~/.local/bin is never overwritten
+fresh_home
+make_fake_clis
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\necho custom-user-script\n' >"$HOME/.local/bin/nl-ask"
+chmod 755 "$HOME/.local/bin/nl-ask"
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --no-key >"$T/out" 2>&1
+check "install: preserves existing unmanaged command in ~/.local/bin" \
+  bash -c 'grep -q "custom-user-script" "$HOME/.local/bin/nl-ask" && grep -q "leaving existing unmanaged command" "$1"' _ "$T/out"
+
+# --no-bin skips shims and --key-stdin + --api-key-stdin conflict exits 2
+fresh_home
+make_fake_clis
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --no-key --no-bin >/dev/null 2>&1
+check "install: --no-bin skips installing ~/.local/bin shims" test ! -e "$HOME/.local/bin/nl-claude"
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --key-stdin --api-key-stdin >/dev/null 2>&1
+check "install: refuses combining --key-stdin and --api-key-stdin" test $? -eq 2
+
+# Revoked API key warns on 401 without failing or echoing
+fresh_home
+export NONLOCALLY_API_URL="$MOCK_API_URL"
+make_fake_clis
+printf '%s\n' "$REVOKED_API_KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --api-key-stdin --no-bin >"$T/out" 2>&1
+status=$?
+check "install: warns cleanly on 401 model API key without echoing" \
+  bash -c 'test "$1" -eq 0 && grep -q "401" "$2" && ! grep -q "$3" "$2"' _ "$status" "$T/out" "$REVOKED_API_KEY"
+
+# Non---from shim resolves installed Claude Code plugin cache dynamically
+fresh_home
+make_fake_clis
+put_api_key "$API_KEY"
+mkdir -p "$HOME/.claude/plugins/cache/nonlocally/nonlocally/0.6.0/skills/models/scripts"
+cp "$NL_CLAUDE" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/0.6.0/skills/models/scripts/nl-claude"
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --claude --no-key >/dev/null 2>&1
+check "install: GitHub-installed shim resolves Claude Code cache dynamically" \
+  bash -c '"$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\""'
+
 # ── manifests: Agent Plugins 1.0.0, Claude Code, Codex, and Antigravity ──────────────────────
 
 check "manifests: all JSON manifests parse cleanly" python3 -c '
@@ -303,21 +608,48 @@ for p in sys.argv[1:]:
   "$PLUGIN/mcp_config.json" \
   "$PLUGIN/.mcp.json"
 
-check "manifests: versions match across plugin.json, .claude-plugin, marketplace, market-api, market-mcp, and install.sh" \
+check "manifests: versions match across plugin.json, .claude-plugin, marketplace, scripts, and install.sh" \
   python3 -c '
 import json, re, sys
 root_v = json.load(open(sys.argv[1]))["version"]
 claude_v = json.load(open(sys.argv[2]))["version"]
 mp_v = json.load(open(sys.argv[3]))["metadata"]["version"]
 inst = open(sys.argv[4]).read()
-m = re.search(r"^VERSION=\"([^\"]+)\"$", inst, re.M)
-assert m, "VERSION not found in install.sh"
-assert root_v == claude_v == mp_v == m.group(1), (root_v, claude_v, mp_v, m.group(1))
+m_inst = re.search(r"^VERSION=\"([^\"]+)\"$", inst, re.M)
+m_mcp = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[5]).read(), re.M)
+m_api = re.search(r"nonlocally-plugin/([0-9]+\.[0-9]+\.[0-9]+)", open(sys.argv[6]).read())
+m_st = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[7]).read(), re.M)
+m_ask = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[8]).read(), re.M)
+vals = [root_v, claude_v, mp_v, m_inst.group(1), m_mcp.group(1), m_api.group(1), m_st.group(1), m_ask.group(1)]
+assert len(set(vals)) == 1, vals
 ' \
   "$PLUGIN/plugin.json" \
   "$PLUGIN/.claude-plugin/plugin.json" \
   "$ROOT/.claude-plugin/marketplace.json" \
-  "$INSTALL"
+  "$INSTALL" \
+  "$MCP" \
+  "$API" \
+  "$NL_STATUS" \
+  "$NL_ASK"
+
+check "skills: market, models, and bus SKILL.md have valid frontmatter and executable scripts" \
+  python3 -c '
+import os, re, sys
+root = sys.argv[1]
+for skill in ("market", "models", "bus"):
+    p = os.path.join(root, "skills", skill, "SKILL.md")
+    text = open(p).read()
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    assert m, f"missing frontmatter in {p}"
+    fm = m.group(1)
+    assert re.search(rf"^name:\s*{skill}\s*$", fm, re.M), f"name mismatch in {p}"
+    assert re.search(r"^description:\s*.{20,}", fm, re.M), f"short description in {p}"
+    sdir = os.path.join(root, "skills", skill, "scripts")
+    if os.path.isdir(sdir):
+        for fn in os.listdir(sdir):
+            sp = os.path.join(sdir, fn)
+            assert os.access(sp, os.X_OK), f"not executable: {sp}"
+' "$PLUGIN"
 
 check "manifests: Agent Plugins 1.0.0 schemas, closed keys, and executable command" python3 -c '
 import json, os, sys

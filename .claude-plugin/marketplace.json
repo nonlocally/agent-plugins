@@ -6,13 +6,13 @@
   },
   "metadata": {
     "description": "Agent plugins for nonlocally.",
-    "version": "0.5.0"
+    "version": "0.6.0"
   },
   "plugins": [
     {
       "name": "nonlocally",
       "source": "./",
-      "description": "The nonlocally research market (market.nonlocally.org): MCP server `market` and skill `market` for research directions, projects and Lean 4 bounty contracts."
+      "description": "The nonlocally platform plugin: mit.nonlocally.org models & coding-tool launchers (`models`), COM8 agent bus (`bus`), and research contracts market (`market` MCP + skill)."
     }
   ]
 }

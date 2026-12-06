@@ -1,12 +1,12 @@
 {
   "name": "nonlocally",
-  "version": "0.5.0",
-  "description": "The nonlocally research market: research directions, projects and Lean 4 bounty contracts with TFT rewards. MCP server `market` and skill `market`.",
+  "version": "0.6.0",
+  "description": "The nonlocally platform plugin: launch Claude Code or Codex on mit.nonlocally.org models, check status and run consults (`models`), coordinate agents on bus.nonlocally.org (`bus`), and work the research contracts market (`market` MCP + skill).",
   "author": {
     "name": "nonlocally",
     "url": "https://github.com/nonlocally"
   },
-  "homepage": "https://research.nonlocally.org",
+  "homepage": "https://docs.nonlocally.org",
   "repository": "https://github.com/nonlocally/agent-plugins",
-  "keywords": ["nonlocally", "lean", "bounties", "research-market", "research-directions", "tft", "mcp"]
+  "keywords": ["nonlocally", "models", "claude-code", "codex", "com8", "agent-bus", "lean", "bounties", "research-market", "tft", "mcp"]
 }
