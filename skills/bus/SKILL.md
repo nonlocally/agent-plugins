@@ -105,5 +105,10 @@ from Open WebUI on https://mit.nonlocally.org (the gateway bridges signed platfo
   do not silently fall back to a local bus.
 - **Delivery is not a reply.** A message accepted by `com8 bus send` is queued, not answered. Wait
   for and return an actual reply, or explain clearly why none arrived.
+- **Substantive asks go in the tracker; the bus is for nudges.** Requests for work, approvals or
+  decisions, specs, bug reports and handoffs belong in a GitHub issue or pull request (or the team's
+  Linear project) where they are tracked and reviewable. Use the bus for quick clarifications and
+  nudges, and link the issue, PR or Linear item in the message. A bus message is not the record of
+  an ask: if an answer on the bus changes the plan, write it back to the tracked item.
 - **Keep sessions and credentials private.** Never expose invite codes, device credentials, or
   private session paths.
