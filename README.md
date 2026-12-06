@@ -5,10 +5,10 @@ One plugin for Claude Code, Codex, Antigravity (`agy`), and other
 platform:
 
 - **Models & coding tools (`models`)** — check live [mit.nonlocally.org](https://mit.nonlocally.org)
-  model status, launch or delegate Claude Code / Codex sessions onto any Nonlocally model
-  (`glm`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `inkling-2-mini`, `atarray-scientist-v2`,
+  model status, launch or delegate Claude Code / Codex sessions onto Nonlocally models
+  (`glm`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `inkling-2-mini`, and granted cloud routes
   `claude-opus-5-5`, `gpt-6.1-sol`) without touching your personal subscriptions, and run inline
-  specialist or vision consults.
+  specialist or vision consults (including self-hosted `atarray-scientist-v2`).
 - **Agent bus (`bus`)** — install and configure [COM8](https://github.com/nonlocally/com8) and
   coordinate persistent agents across terminals, devices, and Open WebUI bus chats on
   [bus.nonlocally.org](https://bus.nonlocally.org).

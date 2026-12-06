@@ -28,11 +28,12 @@ MODELS: dict[str, dict[str, Any]] = {
     "glm": {"label": "GLM-5.3-Flash", "context_window": 262144},
     "deepseek-v4.1-flash": {"label": "DeepSeek V4.1 Flash", "context_window": 131072},
     "kimi-k3.1-pro": {"label": "Kimi K3.1 Pro", "context_window": 262144},
-    "inkling-2-mini": {"label": "Inkling 2 Mini", "context_window": 262144},
-    "atarray-scientist-v2": {"label": "AtArray Scientist v2", "context_window": 131072},
+    "inkling-2-mini": {"label": "Inkling 2 Mini", "context_window": 131072},
     "claude-opus-5-5": {"label": "Claude Opus 5.5", "context_window": 200000},
     "gpt-6.1-sol": {"label": "ChatGPT Sol 6.1", "context_window": 200000},
 }
+
+CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2"})
 
 
 def _usage() -> str:
@@ -106,11 +107,17 @@ def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
             i += 2
             continue
         if model is None and not rest and not arg.startswith("-"):
+            if arg in CHAT_ONLY_MODELS:
+                sys.stderr.write(
+                    f"nl-codex: '{arg}' is served on Chat Completions only (not OpenAI Responses).\n"
+                    f"Use nl-ask -m {arg} \"...\" for single-turn consults instead.\n"
+                )
+                raise SystemExit(2)
             if arg in MODELS:
                 model = arg
                 i += 1
                 continue
-            if arg in ("exec", "resume", "review", "apply", "login", "logout", "mcp"):
+            if arg in ("exec", "e", "resume", "review", "apply", "login", "logout", "mcp", "sandbox", "completion"):
                 rest.extend(argv[i:])
                 break
             sys.stderr.write(
@@ -122,6 +129,12 @@ def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
         break
 
     chosen = model or DEFAULT_MODEL
+    if chosen in CHAT_ONLY_MODELS:
+        sys.stderr.write(
+            f"nl-codex: '{chosen}' is served on Chat Completions only (not OpenAI Responses).\n"
+            f"Use nl-ask -m {chosen} \"...\" for single-turn consults instead.\n"
+        )
+        raise SystemExit(2)
     if not SAFE_MODEL_RE.match(chosen):
         sys.stderr.write(f"nl-codex: invalid model ID '{chosen}'.\n")
         raise SystemExit(2)

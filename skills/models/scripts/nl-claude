@@ -42,12 +42,7 @@ MODELS: dict[str, dict[str, Any]] = {
     },
     "inkling-2-mini": {
         "label": "Inkling 2 Mini",
-        "description": "Nonlocally model (OpenRouter ZDR, vision)",
-        "auto_compact_window": None,
-    },
-    "atarray-scientist-v2": {
-        "label": "AtArray Scientist v2",
-        "description": "Nonlocally self-hosted neutral-atom physics model (AICR, vision)",
+        "description": "Nonlocally model (OpenRouter ZDR, vision, 131k context)",
         "auto_compact_window": "114000",
     },
     "claude-opus-5-5": {
@@ -61,6 +56,8 @@ MODELS: dict[str, dict[str, Any]] = {
         "auto_compact_window": None,
     },
 }
+
+CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2"})
 
 
 def _usage() -> str:
@@ -112,12 +109,20 @@ def _load_key() -> str:
 
 
 def _write_picker_settings(model: str) -> str:
-    """Write non-secret modelPicker metadata (never contains credentials)."""
+    """Write non-secret Claude Code --settings overrides (never contains credentials).
+
+    Explicitly blanks env.ANTHROPIC_API_KEY and apiKeyHelper so personal credentials
+    stored in ~/.claude/settings.json are never forwarded alongside the scoped nlm_ token.
+    """
     meta = MODELS.get(model) or {
         "label": model,
         "description": "Nonlocally model",
     }
     payload = {
+        "env": {
+            "ANTHROPIC_API_KEY": "",
+        },
+        "apiKeyHelper": "",
         "modelPicker": {
             "options": [
                 {
@@ -127,7 +132,7 @@ def _write_picker_settings(model: str) -> str:
                     "behavesAs": "claude-sonnet-4-6",
                 }
             ]
-        }
+        },
     }
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", model)
     cache = _cache_dir()
@@ -181,6 +186,12 @@ def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
             i += 2
             continue
         if model is None and not rest and not arg.startswith("-"):
+            if arg in CHAT_ONLY_MODELS:
+                sys.stderr.write(
+                    f"nl-claude: '{arg}' is served on Chat Completions only (not Anthropic Messages).\n"
+                    f"Use nl-ask -m {arg} \"...\" for single-turn consults instead.\n"
+                )
+                raise SystemExit(2)
             if arg in MODELS:
                 model = arg
                 i += 1
@@ -194,6 +205,12 @@ def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
         break
 
     chosen = model or DEFAULT_MODEL
+    if chosen in CHAT_ONLY_MODELS:
+        sys.stderr.write(
+            f"nl-claude: '{chosen}' is served on Chat Completions only (not Anthropic Messages).\n"
+            f"Use nl-ask -m {chosen} \"...\" for single-turn consults instead.\n"
+        )
+        raise SystemExit(2)
     if not SAFE_MODEL_RE.match(chosen):
         sys.stderr.write(f"nl-claude: invalid model ID '{chosen}'.\n")
         raise SystemExit(2)

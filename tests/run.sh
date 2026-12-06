@@ -400,16 +400,26 @@ status=$?
 check "nl-claude: missing key fails and points to developer page" \
   bash -c 'test "$1" -ne 0 && grep -q "mit.nonlocally.org/workspaces/developer" "$2"' _ "$status" "$T/err"
 
-check "nl-claude: --list prints all canonical models" \
-  bash -c 'out=$("$1" --list); grep -q "glm" <<<"$out" && grep -q "inkling-2-mini" <<<"$out" && grep -q "atarray-scientist-v2" <<<"$out"' _ "$NL_CLAUDE"
+check "nl-claude: --list prints canonical Messages models and omits Chat-only atarray-scientist-v2" \
+  bash -c 'out=$("$1" --list); grep -q "glm" <<<"$out" && grep -q "inkling-2-mini" <<<"$out" && ! grep -q "atarray-scientist-v2" <<<"$out"' _ "$NL_CLAUDE"
 
 fresh_home
 put_api_key "$API_KEY"
 "$NL_CLAUDE" not-a-real-model >/dev/null 2>&1
 check "nl-claude: rejects unknown positional model alias" test $? -eq 2
 
+out=$("$NL_CLAUDE" atarray-scientist-v2 2>&1)
+status=$?
+check "nl-claude: refuses Chat-only atarray-scientist-v2 and points to nl-ask" \
+  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+
+out=$("$NL_CLAUDE" --model atarray-scientist-v2 2>&1)
+status=$?
+check "nl-claude: refuses --model atarray-scientist-v2 too" \
+  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+
 out=$(NONLOCALLY_API_URL="https://mit.nonlocally.org/v1" "$NL_CLAUDE" --dry-run glm -p "Reply PONG")
-check "nl-claude: dry-run sets Messages base URL (strips /v1), redacts key, and creates secret-free picker" \
+check "nl-claude: dry-run sets Messages base URL (strips /v1), redacts key, and blanks settings credentials" \
   python3 -c '
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -424,11 +434,17 @@ assert d["command"][-2:] == ["-p", "Reply PONG"]
 picker_raw = open(d["settings_path"]).read()
 assert key not in picker_raw
 picker = json.loads(picker_raw)
+assert picker["env"]["ANTHROPIC_API_KEY"] == ""
+assert picker["apiKeyHelper"] == ""
 assert picker["modelPicker"]["options"][0]["model"] == "glm"
 ' "$out" "$API_KEY"
 
 out=$("$NL_CLAUDE" --dry-run deepseek-v4.1-flash)
 check "nl-claude: deepseek-v4.1-flash enables 114000 auto-compact window" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000"' "$out"
+
+out=$("$NL_CLAUDE" --dry-run inkling-2-mini)
+check "nl-claude: inkling-2-mini enables 114000 auto-compact window" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000"' "$out"
 
 out=$("$NL_CLAUDE" --dry-run --model future-model-v9)
@@ -468,6 +484,20 @@ fresh_home
 put_api_key "$API_KEY"
 "$NL_CODEX" not-a-real-model >/dev/null 2>&1
 check "nl-codex: rejects unknown positional model alias" test $? -eq 2
+
+out=$("$NL_CODEX" atarray-scientist-v2 2>&1)
+status=$?
+check "nl-codex: refuses Chat-only atarray-scientist-v2 and points to nl-ask" \
+  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+
+out=$("$NL_CODEX" --model atarray-scientist-v2 2>&1)
+status=$?
+check "nl-codex: refuses --model atarray-scientist-v2 too" \
+  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+
+out=$("$NL_CODEX" --dry-run inkling-2-mini exec "Reply PONG")
+check "nl-codex: inkling-2-mini uses 131072 context window" \
+  python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"inkling-2-mini\"" in cmd and "model_context_window=131072" in cmd' "$out"
 
 out=$(NONLOCALLY_API_URL="https://mit.nonlocally.org" "$NL_CODEX" --dry-run deepseek-v4.1-flash exec "Reply PONG")
 check "nl-codex: dry-run configures Responses provider, disables hosted web_search, sets 131k ctx, redacts key" \
@@ -525,6 +555,10 @@ check "nl-ask: attaches PNG image as base64 data URI" test "$out" = "VISION(True
 printf 'not an image\n' >"$T/note.txt"
 NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m deepseek-v4.1-flash -i "$T/note.txt" "hi" >/dev/null 2>&1
 check "nl-ask: rejects unsupported image MIME type" test $? -eq 2
+
+python3 -c 'import sys; f=open(sys.argv[1],"wb"); f.seek(10*1024*1024); f.write(b"\0"); f.close()' "$T/huge.png"
+NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m deepseek-v4.1-flash -i "$T/huge.png" "hi" >/dev/null 2>"$T/err"
+check "nl-ask: rejects images over 10 MiB" bash -c 'test "$1" -eq 2 && grep -q "10 MiB" "$2"' _ "$?" "$T/err"
 
 NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m forbidden-model "hi" >/dev/null 2>"$T/err"
 check "nl-ask: 403 gives model-tick hint" bash -c 'test "$1" -ne 0 && grep -q "ticked on your nlm_ key" "$2"' _ "$?" "$T/err"

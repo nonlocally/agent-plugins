@@ -51,7 +51,7 @@ CATALOGUE: tuple[dict[str, Any], ...] = (
         "status_id": None,
         "routing": "OpenRouter ZDR",
         "vision": True,
-        "context": 262144,
+        "context": 131072,
         "best_for": "Lightweight reasoning, tool calling, vision",
     },
     {
@@ -60,8 +60,8 @@ CATALOGUE: tuple[dict[str, Any], ...] = (
         "status_id": "atarray-scientist-v2",
         "routing": "Self-hosted (AICR)",
         "vision": True,
-        "context": 131072,
-        "best_for": "Neutral-atom array physics specialist + vision",
+        "context": 65536,
+        "best_for": "Neutral-atom array physics specialist + vision (Chat Completions / nl-ask)",
     },
     {
         "id": "claude-opus-5-5",

@@ -16,8 +16,8 @@ https://docs.nonlocally.org/models/ and https://docs.nonlocally.org/connect-codi
 | `glm` | GLM-5.3-Flash | OpenRouter ZDR | Yes | 262k | Fast general coding, Claude Code / Codex loops, vision |
 | `deepseek-v4.1-flash` | DeepSeek V4.1 Flash | OpenRouter ZDR | Yes | 131k | Fast reasoning, coding, plot/screenshot inspection |
 | `kimi-k3.1-pro` | Kimi K3.1 Pro | OpenRouter ZDR | No | 262k | Heavy coding & long-context architecture (text-only) |
-| `inkling-2-mini` | Inkling 2 Mini | OpenRouter ZDR | Yes | 262k | Lightweight reasoning, tool calling, vision |
-| `atarray-scientist-v2` | AtArray Scientist v2 | Self-hosted (AICR) | Yes | 131k | Neutral-atom array physics specialist + vision |
+| `inkling-2-mini` | Inkling 2 Mini | OpenRouter ZDR | Yes | 131k | Lightweight reasoning, tool calling, vision |
+| `atarray-scientist-v2` | AtArray Scientist v2 | Self-hosted (AICR) | Yes | 65k | Neutral-atom array physics specialist + vision (Chat Completions only — use `nl-ask`) |
 | `claude-opus-5-5` | Claude Opus 5.5 | Direct (Anthropic) | Yes | 200k | Frontier coding & writing (when granted on key) |
 | `gpt-6.1-sol` | ChatGPT Sol 6.1 | Direct (OpenAI) | Yes | 200k | Frontier reasoning & vision (when granted on key) |
 
@@ -74,9 +74,14 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 
 - Sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, the default Opus/Sonnet/Haiku
   and subagent model overrides, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
-- Unsets `ANTHROPIC_API_KEY` in the child so a personal Anthropic key cannot collide.
-- Writes only non-secret `modelPicker` metadata to `~/.cache/nonlocally/claude-picker-<model>.json`
-  (never credentials) and sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=114000` for 131k models.
+- Unsets `ANTHROPIC_API_KEY` in the child environment **and** blanks `env.ANTHROPIC_API_KEY` and
+  `apiKeyHelper` in the `--settings` file so personal Anthropic credentials stored in
+  `~/.claude/settings.json` are never sent alongside your `nlm_` key.
+- Writes only non-secret settings (`env.ANTHROPIC_API_KEY=""`, `apiKeyHelper=""`, and `modelPicker`)
+  to `~/.cache/nonlocally/claude-picker-<model>.json` (never credentials) and sets
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=114000` for 131k models (`deepseek-v4.1-flash`, `inkling-2-mini`).
+- `atarray-scientist-v2` is served on Chat Completions only (`nl-claude` and `nl-codex` refuse it
+  and point to `nl-ask`).
 - Server-side Anthropic web search is not supported (`400 Only caller-executed tools are supported`);
   use WebFetch or `curl` inside delegated sessions.
 
