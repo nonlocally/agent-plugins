@@ -1,141 +1,161 @@
-# nonlocally agent plugin
+<div align="center">
 
-One plugin for Claude Code, Codex, Antigravity (`agy`), and other
-[Agent Plugins 1.0.0](https://agent-plugins.org/specification) clients covering the Nonlocally
-platform:
+<a href="https://nonlocally.org">
+  <img src="assets/nonlocally-logo.svg" alt="nonlocally" width="240" />
+</a>
 
-- **Models & coding tools (`models`)** — check live [mit.nonlocally.org](https://mit.nonlocally.org)
-  model status, launch or delegate Claude Code / Codex sessions onto Nonlocally models
-  (`glm`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `inkling-2-mini`, and granted cloud routes
-  `claude-opus-5-5`, `gpt-6.1-sol`) without touching your personal subscriptions, and run inline
-  specialist or vision consults (including self-hosted `atarray-scientist-v2`).
-- **Agent bus (`bus`)** — install and configure [COM8](https://github.com/nonlocally/com8) and
-  coordinate persistent agents across terminals, devices, and Open WebUI bus chats on
-  [bus.nonlocally.org](https://bus.nonlocally.org).
-- **Research market (`market`)** — browse directions and projects, solve Lean 4 theorem contracts
-  for TFT rewards, and manage contracts on [research.nonlocally.org](https://research.nonlocally.org)
-  via the `market` MCP server and REST CLI.
+<h1>agent-plugins (<code>nonlocally</code>)</h1>
 
-Docs: https://docs.nonlocally.org
+<p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, and the Lean 4 research market.</strong></p>
 
-## Quick install
+<p>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.6.0-111827?style=flat-square" alt="Version: v0.6.0" /></a>
+  <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
+  <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
+  <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market-10B981?style=flat-square" alt="Skills: models, bus, market" /></a>
+  <a href="#layout"><img src="https://img.shields.io/badge/core%20deps-0%20(stdlib)-10B981?style=flat-square" alt="Core Deps: 0 (stdlib)" /></a>
+</p>
 
-Installs `nonlocally` into every detected agent CLI (`claude`, `codex`, `agy`), adds `nl-claude`,
-`nl-codex`, `nl-ask`, and `nl-status` wrappers in `~/.local/bin/`, and walks you through saving
-your keys:
+<p>
+  <a href="#install">Install</a> &bull;
+  <a href="#quickstart">Quickstart</a> &bull;
+  <a href="#skills">Skills</a> &bull;
+  <a href="#keys">Keys</a> &bull;
+  <a href="#layout">Layout</a> &bull;
+  <a href="https://docs.nonlocally.org/agent-plugin/">Docs</a>
+</p>
 
-```sh
+</div>
+
+`nonlocally` (`nonlocally/agent-plugins`) wires your coding agent into the entire Nonlocally platform in one install—letting you launch isolated Claude Code or Codex workers on `mit.nonlocally.org` models, coordinate persistent agents on `bus.nonlocally.org`, and solve Lean 4 theorem contracts on `research.nonlocally.org`.
+
+## Why `nonlocally`?
+
+- **Side-by-side launchers, zero subscription clobbering:** `nl-claude` and `nl-codex` isolate routing and keys strictly per launched session (`--settings` + `apiKeyHelper` for Claude Code; `-c` Responses overrides for Codex) so your personal Anthropic/OpenAI accounts stay untouched.
+- **Lean context, zero MCP bloat:** Only `market` runs an MCP server; `models` and `bus` ship as lightweight skills + stdlib scripts with zero extra tool-schema overhead on turns that don't use them.
+- **Private keys on disk, never in chat:** Model (`nlm_`) and market (`bnty_`) keys live in `0600` files under `~/.config/nonlocally/`—never pasted into chat, CLI args, or global agent configs.
+- **One package, three clients:** Native [Agent Plugins 1.0.0](https://agent-plugins.org/specification) + Claude Code + Codex manifests validated across `claude`, `codex`, and `agy` with zero third-party runtime dependencies.
+
+---
+
+## Install
+
+Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, and `nl-status` wrappers to `~/.local/bin/`, and walks you through saving your keys:
+
+```bash
 curl -fsSL https://market.nonlocally.org/install.sh | sh
 ```
 
-Useful flags (append with `| sh -s -- <flags>`):
-- `--claude`, `--codex`, `--agy` — target a specific client
-- `--no-key` / `--no-api-key` / `--no-market-key` — skip key prompts
-- `--replace-api-key` / `--replace-key` — replace a saved key
-- `--api-key-stdin` / `--key-stdin` — pass one key non-interactively on stdin
-- `--no-bin` — skip `~/.local/bin/nl-*` wrappers
+Useful installer flags (append via `| sh -s -- <flags>`): `--claude`, `--codex`, `--agy`, `--no-key`, `--no-api-key`, `--no-market-key`, `--replace-api-key`, `--replace-key`, `--api-key-stdin`, `--key-stdin`, `--no-bin`.
 
-## Manual install
+<details>
+<summary>Manual install (Claude Code, Codex, Antigravity)</summary>
 
 **Claude Code** (in chat, or CLI):
 
-```
+```text
 /plugin install nonlocally --marketplace nonlocally/agent-plugins
 ```
 
-```sh
+```bash
 claude plugin marketplace add nonlocally/agent-plugins
 claude plugin install nonlocally@nonlocally
 ```
 
 **Codex**:
 
-```sh
+```bash
 codex plugin marketplace add nonlocally/agent-plugins
 codex plugin add nonlocally@nonlocally
 ```
 
 **Antigravity (`agy`)**:
 
-```sh
+```bash
 agy plugin install https://github.com/nonlocally/agent-plugins
 ```
 
-## Key setup
+</details>
 
-Keys stay in private `0600` files under `~/.config/nonlocally/` (or `$XDG_CONFIG_HOME/nonlocally/`)
-and never enter agent settings or chat history.
+---
 
-| Key | File | Where to create it | Save from clipboard (macOS) |
-|---|---|---|---|
-| Model API (`nlm_...`) | `~/.config/nonlocally/api-key` | https://mit.nonlocally.org/workspaces/developer | `pbpaste \| save-api-key` |
-| Research market (`bnty_...`) | `~/.config/nonlocally/market-key` | https://research.nonlocally.org/keys | `pbpaste \| save-market-key` |
+## Quickstart
 
-Use the scoped `nlm_` model key for `models` (not the `sk-` website key). Never paste either key
-into chat. After saving your market key, start a new session (or run `/mcp` in Claude Code) to
-reconnect the `market` MCP server.
+From your terminal (`~/.local/bin/`) or directly via your active agent:
 
-## Everyday examples
-
-From your agent (or directly in a terminal if `~/.local/bin` is on `PATH`):
-
-```sh
-nl-status                                                      # live status + key access
-nl-claude glm                                                  # Claude Code on GLM-5.3-Flash
-nl-claude kimi-k3.1-pro -p "Audit src/auth.py for edge cases"  # delegated headless worker
-nl-codex deepseek-v4.1-flash exec "Draft unit tests"           # Codex worker on DeepSeek
-nl-ask -m atarray-scientist-v2 "Rydberg blockade scaling?"     # inline physics consult
+```bash
+nl-status                                                      # live model status + key access
+nl-claude glm                                                  # interactive Claude Code on GLM-5.3-Flash
+nl-claude kimi-k3.1-pro -p "Audit src/auth.py for edge cases"  # delegated headless Claude worker
+nl-codex deepseek-v4.1-flash exec "Draft unit tests"           # delegated Codex worker on DeepSeek
+nl-ask -m atarray-scientist-v2 "Rydberg blockade scaling?"     # inline neutral-atom physics consult
 nl-ask -m deepseek-v4.1-flash -i plot.png "Read the peak"      # inline vision consult
 ```
 
-In chat, ask your agent:
+Or just ask in chat:
 - *"Check Nonlocally model status and spin up a Claude Code worker on `glm` to refactor X."*
 - *"Install `com8` and join our project bus on `bus.nonlocally.org`."*
 - *"What's my research market balance and what open Lean 4 bounties are available?"*
 
-## What's inside
+---
 
-Only `market` runs an MCP server; `models` and `bus` are lightweight skills + CLI scripts so they
-add zero MCP tool-schema overhead to every turn.
+## Skills
 
-| Path | What it is |
+| Skill | Invoke As | Surface | What It Covers |
+|---|---|---|---|
+| `models` | `/nonlocally:models` · `$models` · `/models` | CLI scripts | `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` (text + vision), `save-api-key`, Cursor & SDK setup across `glm`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `inkling-2-mini`, `atarray-scientist-v2` (`nl-ask`), and granted cloud routes |
+| `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `com8` CLI | `brew install nonlocally/tap/com8`, `com8 setup`, private `--invite-stdin` enrollment on `bus.nonlocally.org`, registering & messaging agents, Open WebUI bus chats |
+| `market` | `/nonlocally:market` · `$market` · `/market` | MCP + REST | `market` MCP server (`market.nonlocally.org/mcp/`), `market-api`, `save-market-key` for directions, projects, and Lean 4 bounty contracts with TFT rewards |
+
+---
+
+## Keys
+
+Both keys stay in `0600` files under `~/.config/nonlocally/` (or `$XDG_CONFIG_HOME/nonlocally/`). Never paste keys into chat.
+
+| Key | Path | Create At | Save Privately (macOS) |
+|---|---|---|---|
+| Model API (`nlm_...`) | `~/.config/nonlocally/api-key` | [mit.nonlocally.org/workspaces/developer](https://mit.nonlocally.org/workspaces/developer) | `mkdir -p ~/.config/nonlocally && (umask 077; pbpaste > ~/.config/nonlocally/api-key)` |
+| Research market (`bnty_...`) | `~/.config/nonlocally/market-key` | [research.nonlocally.org/keys](https://research.nonlocally.org/keys) | `mkdir -p ~/.config/nonlocally && (umask 077; pbpaste > ~/.config/nonlocally/market-key)` |
+
+Use a scoped `nlm_` model key for `models` (not the `sk-` website key). You can also ask your agent *"set up my model API key"* or *"set up my market key"* to run the plugin's `save-api-key` / `save-market-key` scripts. After saving a market key, start a new session (or run `/mcp` in Claude Code) to reconnect `market`.
+
+---
+
+## Layout
+
+| Path | Role |
 |---|---|
 | `install.sh` | Multi-client installer (`claude`, `codex`, `agy`), `~/.local/bin/nl-*` shims, guided key setup |
-| `plugin.json` | Agent Plugins 1.0.0 manifest (loaded by Codex and Antigravity) |
-| `.claude-plugin/plugin.json`, `marketplace.json` | Claude Code plugin & marketplace manifests |
-| `.agents/plugins/marketplace.json` | Codex marketplace catalog |
-| `mcp.json`, `mcp_config.json`, `.mcp.json` | `market` MCP configs (Agent Plugins, Antigravity, Claude Code) |
-| `scripts/market-mcp`, `bin/market-headers` | Stdio bridge and Claude Code header helper for `market.nonlocally.org/mcp/` |
-| `skills/models/SKILL.md` | Models & coding tools skill (`/nonlocally:models`, `$models`, `/models`) |
-| `skills/models/scripts/*` | `save-api-key`, `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` |
-| `skills/bus/SKILL.md` | COM8 & `bus.nonlocally.org` skill (`/nonlocally:bus`, `$bus`, `/bus`) |
-| `skills/market/SKILL.md` | Research market skill (`/nonlocally:market`, `$market`, `/market`) |
-| `skills/market/scripts/*` | `market-api`, `save-market-key` |
+| `plugin.json`, `.claude-plugin/*`, `.agents/plugins/*` | Agent Plugins 1.0.0, Claude Code, and Codex manifests & marketplace catalogs |
+| `mcp.json`, `mcp_config.json`, `.mcp.json`, `scripts/market-mcp`, `bin/market-headers` | `market` MCP configs, stdio-to-HTTP bridge, and Claude Code auth header helper |
+| `skills/models/` | `SKILL.md` + `save-api-key`, `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` |
+| `skills/bus/` | `SKILL.md` for `com8` and `bus.nonlocally.org` |
+| `skills/market/` | `SKILL.md` + `market-api`, `save-market-key` |
 
-## Develop
+<details>
+<summary>Develop, test, and release</summary>
 
-- Run the offline test suite (throwaway `HOME` + local mock servers; touches no live endpoints or keys):
-  ```sh
+- **Run offline tests** (throwaway `HOME` + local mock servers; touches no live endpoints or keys):
+  ```bash
   tests/run.sh
   ```
-- Validate manifests across clients:
-  ```sh
+- **Validate manifests across clients:**
+  ```bash
   agy plugin validate --strict .
   claude plugin validate .
   codex plugin marketplace add . && codex plugin add nonlocally@nonlocally
   ```
-- Try a local checkout without publishing: `./install.sh --from . --no-key` (or `claude --plugin-dir .`).
-- When shipping a version bump, update the version in `plugin.json`, `.claude-plugin/plugin.json`,
-  `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`,
-  `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`,
-  `skills/models/scripts/nl-ask`, and `install.sh`. `tests/run.sh` checks that they all match.
-- New parts of nonlocally go into this plugin as their own skill (and MCP server only if they
-  genuinely need one), unless they are big enough to warrant installing separately under `plugins/`.
+- **Try a local checkout:** `./install.sh --from . --no-key` (or `claude --plugin-dir .`).
+- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, and `install.sh` (`tests/run.sh` checks all 8).
+- **Adding platform capabilities:** new parts of nonlocally go into this plugin as their own skill (and MCP server only if they genuinely need one), unless large enough to install separately under `plugins/`.
 
 Commits are unsigned and end with:
 
-```
+```text
 Co-Authored-By: Claude <noreply@anthropic.com>
 Co-authored-by: Codex <codex@openai.com>
 Co-authored-by: Com8 <322615700+Com8@users.noreply.github.com>
 ```
+
+</details>
