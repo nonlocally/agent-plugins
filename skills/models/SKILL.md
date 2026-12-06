@@ -72,14 +72,15 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 <skill base directory>/scripts/nl-claude --dry-run glm -p "Reply PONG"
 ```
 
-- Sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, the default Opus/Sonnet/Haiku
-  and subagent model overrides, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
-- Unsets `ANTHROPIC_API_KEY` in the child environment **and** blanks `env.ANTHROPIC_API_KEY` and
-  `apiKeyHelper` in the `--settings` file so personal Anthropic credentials stored in
-  `~/.claude/settings.json` are never sent alongside your `nlm_` key.
-- Writes only non-secret settings (`env.ANTHROPIC_API_KEY=""`, `apiKeyHelper=""`, and `modelPicker`)
-  to `~/.cache/nonlocally/claude-picker-<model>.json` (never credentials) and sets
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=114000` for 131k models (`deepseek-v4.1-flash`, `inkling-2-mini`).
+- Writes a non-secret `--settings` file to `~/.cache/nonlocally/claude-picker-<model>.json`
+  (flag settings outrank `~/.claude/settings.json` and project `.claude/settings*.json`) setting
+  `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, default Opus/Sonnet/Haiku/subagent models,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW=114000` for 131k
+  models (`deepseek-v4.1-flash`, `inkling-2-mini`), and `modelPicker`, while blanking
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Bedrock/Vertex/Foundry flags so personal
+  settings never override the Nonlocally endpoint or leak personal credentials.
+- Loads the `nlm_` key on demand via `apiKeyHelper` from `~/.config/nonlocally/api-key` (never
+  written into the settings file, CLI arguments, or child environment).
 - `atarray-scientist-v2` is served on Chat Completions only (`nl-claude` and `nl-codex` refuse it
   and point to `nl-ask`).
 - Server-side Anthropic web search is not supported (`400 Only caller-executed tools are supported`);

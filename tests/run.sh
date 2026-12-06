@@ -419,64 +419,81 @@ check "nl-claude: refuses --model atarray-scientist-v2 too" \
   bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
 
 out=$(NONLOCALLY_API_URL="https://mit.nonlocally.org/v1" "$NL_CLAUDE" --dry-run glm -p "Reply PONG")
-check "nl-claude: dry-run sets Messages base URL (strips /v1), redacts key, and blanks settings credentials" \
+check "nl-claude: dry-run puts routing & blanked auth in --settings, uses apiKeyHelper, and keeps key out of file" \
   python3 -c '
-import json, os, sys
+import json, subprocess, sys
 d = json.loads(sys.argv[1])
 key = sys.argv[2]
 assert key not in sys.argv[1]
 assert d["env"]["ANTHROPIC_BASE_URL"] == "https://mit.nonlocally.org"
 assert d["env"]["ANTHROPIC_MODEL"] == "glm"
-assert d["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "glm"
-assert d["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+assert "ANTHROPIC_AUTH_TOKEN" not in d["env"]
 assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in d["env"]
 assert d["command"][-2:] == ["-p", "Reply PONG"]
 picker_raw = open(d["settings_path"]).read()
 assert key not in picker_raw
 picker = json.loads(picker_raw)
-assert picker["env"]["ANTHROPIC_API_KEY"] == ""
-assert picker["apiKeyHelper"] == ""
+senv = picker["env"]
+assert senv["ANTHROPIC_API_KEY"] == ""
+assert senv["ANTHROPIC_AUTH_TOKEN"] == ""
+assert senv["ANTHROPIC_BASE_URL"] == "https://mit.nonlocally.org"
+assert senv["ANTHROPIC_MODEL"] == "glm"
+assert senv["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "glm"
+assert senv["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "glm"
+assert senv["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "glm"
+assert senv["CLAUDE_CODE_SUBAGENT_MODEL"] == "glm"
+assert senv["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+assert senv["CLAUDE_CODE_USE_BEDROCK"] == ""
+assert senv["CLAUDE_CODE_USE_VERTEX"] == ""
+assert senv["CLAUDE_CODE_USE_FOUNDRY"] == ""
+assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in senv
+helper = picker["apiKeyHelper"]
+assert helper and key not in helper
+helper_out = subprocess.check_output(["sh", "-c", helper], text=True)
+assert helper_out == key, repr(helper_out)
 assert picker["modelPicker"]["options"][0]["model"] == "glm"
 ' "$out" "$API_KEY"
 
 out=$("$NL_CLAUDE" --dry-run deepseek-v4.1-flash)
-check "nl-claude: deepseek-v4.1-flash enables 114000 auto-compact window" \
-  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000"' "$out"
+check "nl-claude: deepseek-v4.1-flash enables 114000 auto-compact window in env and --settings" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=json.load(open(d["settings_path"])); assert d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000" and s["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000"' "$out"
 
 out=$("$NL_CLAUDE" --dry-run inkling-2-mini)
-check "nl-claude: inkling-2-mini enables 114000 auto-compact window" \
-  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000"' "$out"
+check "nl-claude: inkling-2-mini enables 114000 auto-compact window in env and --settings" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=json.load(open(d["settings_path"])); assert d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000" and s["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "114000"' "$out"
 
 out=$("$NL_CLAUDE" --dry-run --model future-model-v9)
 check "nl-claude: --model allows an explicit custom/future alias" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["env"]["ANTHROPIC_MODEL"] == "future-model-v9"' "$out"
 
-# Real exec test with fake claude binary: verify ANTHROPIC_API_KEY is stripped and AUTH_TOKEN arrives
+# Real exec test with fake claude binary: verify personal ANTHROPIC_API_KEY/AUTH_TOKEN/cloud flags are stripped
 cat >"$T/fake-claude" <<'EOF'
 #!/usr/bin/env python3
 import json, os, sys
 print(json.dumps({
     "argv": sys.argv[1:],
     "has_api_key": "ANTHROPIC_API_KEY" in os.environ,
-    "auth_token": os.environ.get("ANTHROPIC_AUTH_TOKEN"),
+    "has_auth_token": "ANTHROPIC_AUTH_TOKEN" in os.environ,
+    "has_bedrock": "CLAUDE_CODE_USE_BEDROCK" in os.environ,
     "base_url": os.environ.get("ANTHROPIC_BASE_URL"),
     "model": os.environ.get("ANTHROPIC_MODEL"),
     "compact": os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
 }))
 EOF
 chmod +x "$T/fake-claude"
-out=$(ANTHROPIC_API_KEY="sk-ant-personal-should-be-cleared" NONLOCALLY_CLAUDE_BIN="$T/fake-claude" "$NL_CLAUDE" deepseek-v4.1-flash -p "ping")
-check "nl-claude: exec passes scoped auth token, strips personal ANTHROPIC_API_KEY, and forwards args" \
+out=$(ANTHROPIC_API_KEY="sk-ant-personal" ANTHROPIC_AUTH_TOKEN="other-token" CLAUDE_CODE_USE_BEDROCK=1 NONLOCALLY_CLAUDE_BIN="$T/fake-claude" "$NL_CLAUDE" deepseek-v4.1-flash -p "ping")
+check "nl-claude: exec strips personal auth/cloud env vars and passes --settings + args" \
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["has_api_key"] is False
-assert d["auth_token"] == sys.argv[2]
+assert d["has_auth_token"] is False
+assert d["has_bedrock"] is False
 assert d["base_url"] == "https://mit.nonlocally.org"
 assert d["model"] == "deepseek-v4.1-flash"
 assert d["compact"] == "114000"
 assert d["argv"][0] == "--settings" and d["argv"][-2:] == ["-p", "ping"]
-' "$out" "$API_KEY"
+' "$out"
 
 # ── nl-codex: scoped Codex CLI launcher ──────────────────────────────────────────────────────
 
@@ -519,6 +536,10 @@ assert cmd[-2:] == ["exec", "Reply PONG"]
 out=$("$NL_CODEX" --dry-run exec "default model")
 check "nl-codex: bare subcommand defaults to glm (262144 ctx)" \
   python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"glm\"" in cmd and "model_context_window=262144" in cmd and cmd[-2:]==["exec","default model"]' "$out"
+
+out=$("$NL_CODEX" --dry-run e "short alias")
+check "nl-codex: bare 'e' subcommand alias defaults to glm" \
+  python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"glm\"" in cmd and cmd[-2:]==["e","short alias"]' "$out"
 
 cat >"$T/fake-codex" <<'EOF'
 #!/usr/bin/env python3

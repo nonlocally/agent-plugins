@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from typing import Any
@@ -108,21 +109,38 @@ def _load_key() -> str:
     return key
 
 
-def _write_picker_settings(model: str) -> str:
+def _write_picker_settings(model: str, base: str, key_path: str) -> str:
     """Write non-secret Claude Code --settings overrides (never contains credentials).
 
-    Explicitly blanks env.ANTHROPIC_API_KEY and apiKeyHelper so personal credentials
-    stored in ~/.claude/settings.json are never forwarded alongside the scoped nlm_ token.
+    Putting routing and credential overrides in --settings outranks ~/.claude/settings.json
+    and project .claude/settings*.json, preventing personal endpoints or keys from leaking.
+    The nlm_ token is loaded on demand by Claude Code via apiKeyHelper from the 0600 key file.
     """
     meta = MODELS.get(model) or {
         "label": model,
         "description": "Nonlocally model",
+        "auto_compact_window": None,
     }
+    settings_env: dict[str, str] = {
+        "ANTHROPIC_API_KEY": "",
+        "ANTHROPIC_AUTH_TOKEN": "",
+        "ANTHROPIC_BASE_URL": base,
+        "ANTHROPIC_MODEL": model,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+        "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_USE_BEDROCK": "",
+        "CLAUDE_CODE_USE_VERTEX": "",
+        "CLAUDE_CODE_USE_FOUNDRY": "",
+    }
+    compact = meta.get("auto_compact_window")
+    if compact:
+        settings_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = compact
     payload = {
-        "env": {
-            "ANTHROPIC_API_KEY": "",
-        },
-        "apiKeyHelper": "",
+        "env": settings_env,
+        "apiKeyHelper": f"tr -d ' \\t\\r\\n' < {shlex.quote(key_path)}",
         "modelPicker": {
             "options": [
                 {
@@ -225,7 +243,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{mid:22s} {info['label']} — {info['description']}")
         return 0
 
-    key = _load_key()
+    _load_key()
+    key_path = _key_path()
     base = _api_base()
     claude_bin = os.environ.get("NONLOCALLY_CLAUDE_BIN") or shutil.which("claude")
     if not claude_bin and not dry_run:
@@ -233,12 +252,18 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(127)
     claude_bin = claude_bin or "claude"
 
-    settings_path = _write_picker_settings(model)
+    settings_path = _write_picker_settings(model, base, key_path)
 
     env = dict(os.environ)
-    env.pop("ANTHROPIC_API_KEY", None)
+    for cleared in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ):
+        env.pop(cleared, None)
     env["ANTHROPIC_BASE_URL"] = base
-    env["ANTHROPIC_AUTH_TOKEN"] = key
     env["ANTHROPIC_MODEL"] = model
     env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
     env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
@@ -256,7 +281,6 @@ def main(argv: list[str] | None = None) -> int:
     if dry_run:
         shown_env = {
             "ANTHROPIC_BASE_URL": base,
-            "ANTHROPIC_AUTH_TOKEN": f"<loaded from {_key_path()}>",
             "ANTHROPIC_MODEL": model,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
@@ -266,7 +290,17 @@ def main(argv: list[str] | None = None) -> int:
         }
         if compact:
             shown_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = compact
-        print(json.dumps({"command": cmd, "env": shown_env, "settings_path": settings_path}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "command": cmd,
+                    "env": shown_env,
+                    "settings_path": settings_path,
+                    "key_source": key_path,
+                },
+                indent=2,
+            )
+        )
         return 0
 
     os.execvpe(claude_bin, cmd, env)
