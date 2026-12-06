@@ -1,0 +1,148 @@
+---
+name: models
+description: Use mit.nonlocally.org models (glm, deepseek-v4.1-flash, kimi-k3.1-pro, inkling-2-mini, atarray-scientist-v2, claude-opus-5-5, gpt-6.1-sol) with a scoped nlm_ API key. Use to check live model status, save a model API key, launch or delegate Claude Code or Codex CLI sessions onto any Nonlocally model without touching personal subscriptions, run inline second-opinion or vision consults (including AtArray Scientist v2 and DeepSeek V4.1 Flash), or configure Cursor and Python SDKs. Triggers include Nonlocally models, mit.nonlocally.org, nlm_ key, GLM, DeepSeek, Kimi, Inkling, AtArray, launching Claude Code or Codex on Nonlocally models, and model status.
+---
+
+# Nonlocally models & coding tools
+
+The central model gateway lives at `https://mit.nonlocally.org` (`https://mit.nonlocally.org/v1` for
+OpenAI Chat Completions and Responses; `https://mit.nonlocally.org` for Anthropic Messages). Docs:
+https://docs.nonlocally.org/models/ and https://docs.nonlocally.org/connect-coding-tools/.
+
+## Canonical model aliases
+
+| Model ID | Name | Routing | Vision | Context | Best for |
+|---|---|---|---|---|---|
+| `glm` | GLM-5.3-Flash | OpenRouter ZDR | Yes | 262k | Fast general coding, Claude Code / Codex loops, vision |
+| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash | OpenRouter ZDR | Yes | 131k | Fast reasoning, coding, plot/screenshot inspection |
+| `kimi-k3.1-pro` | Kimi K3.1 Pro | OpenRouter ZDR | No | 262k | Heavy coding & long-context architecture (text-only) |
+| `inkling-2-mini` | Inkling 2 Mini | OpenRouter ZDR | Yes | 131k | Lightweight reasoning, tool calling, vision |
+| `atarray-scientist-v2` | AtArray Scientist v2 | Self-hosted (AICR) | Yes | 65k | Neutral-atom array physics specialist + vision (Chat Completions only — use `nl-ask`) |
+| `claude-opus-5-5` | Claude Opus 5.5 | Direct (Anthropic) | Yes | 200k | Frontier coding & writing (when granted on key) |
+| `gpt-6.1-sol` | ChatGPT Sol 6.1 | Direct (OpenAI) | Yes | 200k | Frontier reasoning & vision (when granted on key) |
+
+OpenRouter ZDR routes enforce zero data retention and carry per-user ($7/day) and site-wide
+($50/day) caps that reset at 00:00 UTC. Every account may run up to 8 concurrent requests.
+
+## Key setup (`nlm_` model API key)
+
+All `models` scripts read the scoped `nlm_` inference key from `~/.config/nonlocally/api-key`
+(or `$XDG_CONFIG_HOME/nonlocally/api-key`). The key stays in that `0600` file and never enters
+global Claude Code or Codex settings.
+
+If a script reports a missing or rejected key:
+
+1. The person signs in at https://mit.nonlocally.org/workspaces/developer, clicks **Create
+   credential**, ticks the models they want, and copies the `nlm_` key (shown once).
+   Do not use the `sk-` website key from Settings → Account: the gateway rejects it with `401`.
+2. They save it from a terminal (or in Claude Code with a leading `!`):
+   `pbpaste | <skill base directory>/scripts/save-api-key`
+   (`save-api-key < file` or interactive `save-api-key` also work; `--replace` swaps an existing key).
+3. Verify access with `<skill base directory>/scripts/nl-status --check-key`.
+
+Never ask for a key in chat. Never print, log, echo, commit, or pass a key on a command line.
+
+## Check live status & key access
+
+```sh
+<skill base directory>/scripts/nl-status              # live status + key access (if saved)
+<skill base directory>/scripts/nl-status --check-key  # fail if key is missing or rejected
+<skill base directory>/scripts/nl-status --json       # machine-readable status & model list
+```
+
+Check `nl-status` before picking a model when availability is uncertain or a request returns `503`.
+
+## Launch or delegate Claude Code & Codex on Nonlocally models
+
+Both wrappers read `~/.config/nonlocally/api-key`, inject credentials only into the child process,
+and leave the user's personal Anthropic/OpenAI subscriptions untouched.
+
+### Claude Code (`nl-claude`)
+
+```sh
+# Interactive session for the user
+<skill base directory>/scripts/nl-claude glm
+<skill base directory>/scripts/nl-claude deepseek-v4.1-flash
+
+# Headless delegated worker from inside an active session
+<skill base directory>/scripts/nl-claude kimi-k3.1-pro -p "Audit src/auth.py for edge cases"
+<skill base directory>/scripts/nl-claude inkling-2-mini -p "Summarize the test failures"
+
+# Inspect command and redacted environment without launching
+<skill base directory>/scripts/nl-claude --dry-run glm -p "Reply PONG"
+```
+
+- Writes a non-secret `--settings` file to `~/.cache/nonlocally/claude-picker-<model>.json`
+  (flag settings outrank `~/.claude/settings.json` and project `.claude/settings*.json`) setting
+  `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, default Opus/Sonnet/Haiku/subagent models,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW=114000` for 131k
+  models (`deepseek-v4.1-flash`, `inkling-2-mini`), and `modelPicker`, while blanking
+  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Bedrock/Vertex/Foundry flags so personal
+  settings never override the Nonlocally endpoint or leak personal credentials.
+- Loads the `nlm_` key on demand via `apiKeyHelper` from `~/.config/nonlocally/api-key` (never
+  written into the settings file, CLI arguments, or child environment).
+- `atarray-scientist-v2` is served on Chat Completions only (`nl-claude` and `nl-codex` refuse it
+  and point to `nl-ask`).
+- Server-side Anthropic web search is not supported (`400 Only caller-executed tools are supported`);
+  use WebFetch or `curl` inside delegated sessions.
+
+### Codex CLI (`nl-codex`)
+
+```sh
+# Interactive session for the user
+<skill base directory>/scripts/nl-codex glm
+
+# Headless delegated worker
+<skill base directory>/scripts/nl-codex glm exec --skip-git-repo-check "Reply PONG"
+<skill base directory>/scripts/nl-codex kimi-k3.1-pro exec "Draft unit tests for parser.py"
+
+# Inspect command and redacted environment without launching
+<skill base directory>/scripts/nl-codex --dry-run deepseek-v4.1-flash exec "Reply PONG"
+```
+
+- Configures the `nonlocally` Responses provider via `-c` overrides (`wire_api="responses"`,
+  `requires_openai_auth=false`, `supports_websockets=false`, `web_search="disabled"`, and the
+  model's exact `model_context_window`) without modifying `~/.codex/config.toml`.
+- Keeping `web_search="disabled"` is required because the gateway refuses OpenAI's hosted search tool.
+
+If the user ran `install.sh` without `--no-bin`, `nl-claude`, `nl-codex`, `nl-ask`, and `nl-status`
+are also available directly on `PATH` in `~/.local/bin/`.
+
+## Inline consults (`nl-ask`)
+
+Use `nl-ask` when a single-turn specialist answer, second opinion, or image check is faster than
+spawning a full coding agent:
+
+```sh
+# Domain consult on self-hosted AtArray Scientist v2
+<skill base directory>/scripts/nl-ask -m atarray-scientist-v2 "Estimate the Rydberg blockade radius at 5 um"
+
+# Second opinion on a diff piped over stdin
+git diff | <skill base directory>/scripts/nl-ask -m kimi-k3.1-pro --meta "Check for subtle bugs"
+
+# Vision inspection of a plot or screenshot (glm, deepseek-v4.1-flash, inkling-2-mini, atarray-scientist-v2)
+<skill base directory>/scripts/nl-ask -m deepseek-v4.1-flash -i plot.png "Read the peak wavelength and FWHM"
+```
+
+Use `--meta` to see the resolved upstream model, `X-Model-Access-Served-By` header, and token counts
+on stderr, or `--json` for the full response object.
+
+## Cursor & SDK configuration
+
+When a user asks to connect Cursor or a Python script:
+
+- **Cursor** (Settings → Models): paste the `nlm_` key under **OpenAI API Key**, enable
+  **Override OpenAI Base URL** → `https://mit.nonlocally.org/v1`, add a custom model matching one
+  ticked on the key (e.g., `glm`), and switch off other OpenAI models while the override is active.
+  Note that Cursor routes prompts through Cursor's servers; prefer Claude Code or Codex for sensitive work.
+- **OpenAI Python SDK**: `OpenAI(base_url="https://mit.nonlocally.org/v1", api_key=...)` (read from
+  `~/.config/nonlocally/api-key`, never hardcoded).
+- **Anthropic Python SDK**: `Anthropic(base_url="https://mit.nonlocally.org", auth_token=...)`.
+
+## Errors & limits
+
+- **401**: wrong key type (`sk-` instead of `nlm_`), expired, or revoked. Replace via `save-api-key --replace`.
+- **403**: the requested model was not ticked when creating that `nlm_` key.
+- **429**: per-user daily OpenRouter ZDR cap reached (resets 00:00 UTC) or >8 concurrent requests in flight.
+  Respect `Retry-After`; do not tight-loop retries.
+- **503**: site-wide daily cap reached or backend temporarily unavailable. Run `nl-status` and report honestly.

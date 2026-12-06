@@ -1,0 +1,71 @@
+#!/bin/sh
+# Save your mit.nonlocally.org model API key (nlm_...) where the plugin reads it,
+# readable only by you.
+#
+#   save-api-key                      # interactive prompt (prints link, hides input)
+#   pbpaste | save-api-key            # macOS, after copying from mit.nonlocally.org/workspaces/developer
+#   save-api-key < key.txt
+#   save-api-key --replace < new-key  # replace a key saved earlier
+set -eu
+
+replace=0
+case "${1:-}" in
+  --replace) replace=1 ;;
+  "") ;;
+  *)
+    echo "usage: save-api-key [--replace] [< key]" >&2
+    exit 2
+    ;;
+esac
+
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally"
+file="$dir/api-key"
+
+line=""
+if [ -t 0 ]; then
+  echo "Create a scoped model API key (starts with nlm_) at https://mit.nonlocally.org/workspaces/developer" >&2
+  echo "(tick the models you want to use; do not use the sk- website key)." >&2
+  printf 'Paste your model API key and press Enter (it will not be shown): ' >&2
+  trap 'stty echo 2>/dev/null || true; exit 130' INT TERM
+  stty -echo 2>/dev/null || true
+  IFS= read -r line || true
+  stty echo 2>/dev/null || true
+  trap - INT TERM
+  printf '\n' >&2
+else
+  IFS= read -r line || true
+fi
+
+key=$(printf '%s' "$line" | tr -d ' \t\r\n')
+case "$key" in
+  sk-*)
+    echo "That looks like an Open WebUI website key (sk-), not a scoped model key (nlm_)." \
+      "Create an nlm_ key at https://mit.nonlocally.org/workspaces/developer. Nothing was saved." >&2
+    exit 1
+    ;;
+  bnty_*)
+    echo "That looks like a research market key (bnty_), not a model API key (nlm_)." \
+      "Save market keys with save-market-key instead. Nothing was saved." >&2
+    exit 1
+    ;;
+esac
+if ! printf '%s' "$key" | grep -Eq '^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$'; then
+  echo "That is not a model API key: keys look like nlm_<32 hex>.<43 url-safe chars>." \
+    "Nothing was saved." >&2
+  exit 1
+fi
+if [ -e "$file" ] && [ "$replace" -ne 1 ]; then
+  echo "A model API key is already saved at $file. To replace it, run again with --replace." >&2
+  exit 1
+fi
+
+umask 077
+mkdir -p "$dir"
+chmod 700 "$dir"
+temporary="$file.new.$$"
+printf '%s\n' "$key" >"$temporary"
+chmod 600 "$temporary"
+mv -f "$temporary" "$file"
+
+echo "Saved your model API key to $file (readable only by you)."
+echo "Run nl-status --check-key to see which models this key can access."

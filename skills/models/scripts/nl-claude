@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Launch Claude Code against mit.nonlocally.org with any canonical Nonlocally model.
+
+Reads the scoped nlm_ key from ~/.config/nonlocally/api-key (never written into
+settings files or CLI arguments) and keeps your personal Claude subscription untouched.
+
+Examples:
+  nl-claude glm
+  nl-claude deepseek-v4.1-flash -p "Summarize this diff"
+  nl-claude kimi-k3.1-pro -- --resume <session-id>
+  nl-claude --dry-run inkling-2-mini -p "Reply PONG"
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+from typing import Any
+
+API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
+SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+DEFAULT_MODEL = "glm"
+
+MODELS: dict[str, dict[str, Any]] = {
+    "glm": {
+        "label": "GLM-5.3-Flash",
+        "description": "Nonlocally model (OpenRouter ZDR)",
+        "auto_compact_window": None,
+    },
+    "deepseek-v4.1-flash": {
+        "label": "DeepSeek V4.1 Flash",
+        "description": "Nonlocally model (OpenRouter ZDR, vision, 131k context)",
+        "auto_compact_window": "114000",
+    },
+    "kimi-k3.1-pro": {
+        "label": "Kimi K3.1 Pro",
+        "description": "Nonlocally model (OpenRouter ZDR, text-only)",
+        "auto_compact_window": None,
+    },
+    "inkling-2-mini": {
+        "label": "Inkling 2 Mini",
+        "description": "Nonlocally model (OpenRouter ZDR, vision, 131k context)",
+        "auto_compact_window": "114000",
+    },
+    "claude-opus-5-5": {
+        "label": "Claude Opus 5.5",
+        "description": "Nonlocally platform cloud route",
+        "auto_compact_window": None,
+    },
+    "gpt-6.1-sol": {
+        "label": "ChatGPT Sol 6.1",
+        "description": "Nonlocally platform cloud route",
+        "auto_compact_window": None,
+    },
+}
+
+CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2"})
+
+
+def _usage() -> str:
+    names = ", ".join(MODELS)
+    return (
+        "usage: nl-claude [<model>] [--model <id>] [--list] [--dry-run] [--] [claude args...]\n"
+        f"canonical models (default: {DEFAULT_MODEL}): {names}"
+    )
+
+
+def _api_base() -> str:
+    raw = os.environ.get("NONLOCALLY_API_URL", "https://mit.nonlocally.org").strip().rstrip("/")
+    if raw.endswith("/v1"):
+        raw = raw[:-3]
+    return raw
+
+
+def _key_path() -> str:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    root = xdg if xdg else os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(root, "nonlocally", "api-key")
+
+
+def _cache_dir() -> str:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    root = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(root, "nonlocally")
+
+
+def _load_key() -> str:
+    path = _key_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except OSError:
+        sys.stderr.write(
+            f"nl-claude: no model API key at {path}. Create an nlm_ key at "
+            "https://mit.nonlocally.org/workspaces/developer and save it with save-api-key.\n"
+        )
+        raise SystemExit(1)
+    key = "".join(raw.split())
+    if not API_KEY_RE.match(key):
+        sys.stderr.write(
+            f"nl-claude: {path} does not hold a valid nlm_ model API key. "
+            "Replace it with save-api-key --replace.\n"
+        )
+        raise SystemExit(1)
+    return key
+
+
+def _write_picker_settings(model: str, base: str, key_path: str) -> str:
+    """Write non-secret Claude Code --settings overrides (never contains credentials).
+
+    Putting routing and credential overrides in --settings outranks ~/.claude/settings.json
+    and project .claude/settings*.json, preventing personal endpoints or keys from leaking.
+    The nlm_ token is loaded on demand by Claude Code via apiKeyHelper from the 0600 key file.
+    """
+    meta = MODELS.get(model) or {
+        "label": model,
+        "description": "Nonlocally model",
+        "auto_compact_window": None,
+    }
+    settings_env: dict[str, str] = {
+        "ANTHROPIC_API_KEY": "",
+        "ANTHROPIC_AUTH_TOKEN": "",
+        "ANTHROPIC_BASE_URL": base,
+        "ANTHROPIC_MODEL": model,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+        "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_USE_BEDROCK": "",
+        "CLAUDE_CODE_USE_VERTEX": "",
+        "CLAUDE_CODE_USE_FOUNDRY": "",
+    }
+    compact = meta.get("auto_compact_window")
+    if compact:
+        settings_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = compact
+    payload = {
+        "env": settings_env,
+        "apiKeyHelper": f"tr -d ' \\t\\r\\n' < {shlex.quote(key_path)}",
+        "modelPicker": {
+            "options": [
+                {
+                    "model": model,
+                    "label": meta["label"],
+                    "description": meta["description"],
+                    "behavesAs": "claude-sonnet-4-6",
+                }
+            ]
+        },
+    }
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", model)
+    cache = _cache_dir()
+    os.makedirs(cache, mode=0o700, exist_ok=True)
+    os.chmod(cache, 0o700)
+    target = os.path.join(cache, f"claude-picker-{safe_name}.json")
+    tmp = f"{target}.new.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, target)
+    return target
+
+
+def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
+    model: str | None = None
+    dry_run = False
+    list_models = False
+    rest: list[str] = []
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            rest.extend(argv[i + 1 :])
+            break
+        if arg in ("-h", "--help") and model is None and not rest:
+            print(_usage())
+            raise SystemExit(0)
+        if arg == "--list" and not rest:
+            list_models = True
+            i += 1
+            continue
+        if arg == "--dry-run" and not rest:
+            dry_run = True
+            i += 1
+            continue
+        if arg in ("-m", "--model") and not rest:
+            if i + 1 >= len(argv):
+                sys.stderr.write("nl-claude: --model requires a model ID\n")
+                raise SystemExit(2)
+            model = argv[i + 1]
+            i += 2
+            continue
+        if model is None and not rest and not arg.startswith("-"):
+            if arg in CHAT_ONLY_MODELS:
+                sys.stderr.write(
+                    f"nl-claude: '{arg}' is served on Chat Completions only (not Anthropic Messages).\n"
+                    f"Use nl-ask -m {arg} \"...\" for single-turn consults instead.\n"
+                )
+                raise SystemExit(2)
+            if arg in MODELS:
+                model = arg
+                i += 1
+                continue
+            sys.stderr.write(
+                f"nl-claude: unknown model '{arg}'. Canonical models: {', '.join(MODELS)}.\n"
+                "Pass --model <id> explicitly to use a custom or new model alias.\n"
+            )
+            raise SystemExit(2)
+        rest.extend(argv[i:])
+        break
+
+    chosen = model or DEFAULT_MODEL
+    if chosen in CHAT_ONLY_MODELS:
+        sys.stderr.write(
+            f"nl-claude: '{chosen}' is served on Chat Completions only (not Anthropic Messages).\n"
+            f"Use nl-ask -m {chosen} \"...\" for single-turn consults instead.\n"
+        )
+        raise SystemExit(2)
+    if not SAFE_MODEL_RE.match(chosen):
+        sys.stderr.write(f"nl-claude: invalid model ID '{chosen}'.\n")
+        raise SystemExit(2)
+    return chosen, dry_run, list_models, rest
+
+
+def main(argv: list[str] | None = None) -> int:
+    model, dry_run, list_models, claude_args = _parse_args(sys.argv[1:] if argv is None else argv)
+
+    if list_models:
+        for mid, info in MODELS.items():
+            print(f"{mid:22s} {info['label']} — {info['description']}")
+        return 0
+
+    _load_key()
+    key_path = _key_path()
+    base = _api_base()
+    claude_bin = os.environ.get("NONLOCALLY_CLAUDE_BIN") or shutil.which("claude")
+    if not claude_bin and not dry_run:
+        sys.stderr.write("nl-claude: 'claude' CLI not found on PATH.\n")
+        raise SystemExit(127)
+    claude_bin = claude_bin or "claude"
+
+    settings_path = _write_picker_settings(model, base, key_path)
+
+    env = dict(os.environ)
+    for cleared in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ):
+        env.pop(cleared, None)
+    env["ANTHROPIC_BASE_URL"] = base
+    env["ANTHROPIC_MODEL"] = model
+    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
+    env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
+    env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
+    env["CLAUDE_CODE_SUBAGENT_MODEL"] = model
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    compact = (MODELS.get(model) or {}).get("auto_compact_window")
+    if compact:
+        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = compact
+    else:
+        env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
+
+    cmd = [claude_bin, "--settings", settings_path, *claude_args]
+
+    if dry_run:
+        shown_env = {
+            "ANTHROPIC_BASE_URL": base,
+            "ANTHROPIC_MODEL": model,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+            "CLAUDE_CODE_SUBAGENT_MODEL": model,
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        }
+        if compact:
+            shown_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = compact
+        print(
+            json.dumps(
+                {
+                    "command": cmd,
+                    "env": shown_env,
+                    "settings_path": settings_path,
+                    "key_source": key_path,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    os.execvpe(claude_bin, cmd, env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
