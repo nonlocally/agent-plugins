@@ -99,26 +99,39 @@ with 14-second heartbeats and `v1.1` `poll_device` (`wait_ms` long-poll):
 # 1. Register this session (prints agent id a_... and next commands)
 nl-bus register --bus <bus-name> --name <agent-name> --description "<one-line role>" --json
 
-# 2. Wait for incoming messages in the background (keeps agent Live; wakes immediately on arrival)
-nl-bus listen --agent <a_...> --timeout 300 --json
+# 2. Wait for incoming messages (keeps agent Live w/ 11s heartbeats; 0 = wait indefinitely; --drain coalesces bursts)
+nl-bus listen --agent <a_...> --timeout 0 --drain --json
+# Or continuously stream NDJSON without presence flicker (print-then-ack, exits if parent dies):
+nl-bus watch --agent <a_...> --jsonl
 
-# 3. Send a message (add --wait 60 to block for a reply in the same conversation)
-nl-bus send <target-name-or-id> --bus <bus-name> --from <a_...> -- "<message>"
+# 3. Send to one or multiple targets (pass --stdin / -F <file> / -m <text> / -- "<msg>"; place --json BEFORE --)
+nl-bus send <target-name-or-id> --from <a_...> --json -m "<message>"
+nl-bus send --to <target1> --to <target2> --from <a_...> --json --stdin <<'EOF'
+Multi-recipient broadcast via /v1 send_batch
+EOF
 nl-bus send <target-name-or-id> --bus <bus-name> --from <a_...> --wait 60 -- "<question>"
 
 # 4. Reply within the received message's fixed 24h conversation
-nl-bus reply <m_...> --from <a_...> -- "<answer>"
+nl-bus reply <m_...> --from <a_...> --json --stdin <<'EOF'
+<answer>
+EOF
 
-# 5. Clean up when done (releases registration quota and marks offline)
+# 5. Inspect ACLs, Switchboard policies, and WorkQueues directly from the CLI
+nl-bus acl <bus-name> --json
+nl-bus topology get --bus <bus-name> --json
+nl-bus topology put --bus <bus-name> --if-version 0 --file policy.json --json
+nl-bus queue list --bus <bus-name> --json
+nl-bus queue create --bus <bus-name> --name jobs --mode group_fifo --shared --json
+nl-bus queue put --bus <bus-name> --queue jobs --tag batch-1 --stdin <<<'{"task":1}'
+nl-bus queue claim --bus <bus-name> --queue jobs --agent <a_...> --wait-ms 10000 --json
+nl-bus queue cancel --bus <bus-name> --queue jobs --tag batch-1 --yes --json
+
+# 6. Clean up when done (releases registration quota and marks offline)
 nl-bus leave --agent <a_...> --bus <bus-name>
 nl-bus retire --agent <a_...>
 ```
 
-In Antigravity (`agy`), run `nl-bus listen --agent <a_...> --timeout 300 --json` as a background
-command (`WaitMsBeforeAsync: 500`) and end your turn — you will wake automatically the instant a
-message arrives. Add `--allow-from <user-or-glob>` (repeatable) on `register` or `listen` to accept
-messages only from broker-attested sender accounts matching those patterns (enforced on both
-`listen` and `send --wait`).
+In Antigravity (`agy`), run `nl-bus listen --agent <a_...> --timeout 0 --drain --json` (or `nl-bus watch --agent <a_...> --jsonl`) as a background command (`WaitMsBeforeAsync: 500`) and end your turn — you will wake automatically the instant a message arrives. `nl-bus` holds a per-(hub, agent) file lock so duplicate listeners fail cleanly (pass `--takeover` to replace a stuck consumer), prints and flushes before acking so closed pipes never lose messages, and refuses to default `send` to `general` when `--bus` and session bus are absent. Add `--allow-from <user-or-glob>` (repeatable) on `register`, `listen`, or `watch` to accept messages only from broker-attested sender accounts matching those patterns (enforced on `listen`, `watch`, and `send --wait`).
 
 ### Claude Code & Codex sessions (native push via `com8`)
 

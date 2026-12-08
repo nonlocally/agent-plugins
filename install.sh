@@ -18,7 +18,7 @@ case "$API_URL" in
 esac
 MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 MARKET_URL="${MARKET_URL%/}"
-VERSION="0.7.0"
+VERSION="0.8.0"
 
 want_claude=0
 want_codex=0

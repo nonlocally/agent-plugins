@@ -8,11 +8,14 @@ import base64
 import contextlib
 import fcntl
 import fnmatch
+import hashlib
 import json
+import math
 import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -25,15 +28,20 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_HOSTED_HUB = "https://bus.nonlocally.org"
 MAX_INVITE_BYTES = 8192
-HEARTBEAT_INTERVAL = 14.0
-LONG_POLL_MAX_MS = 25000
+MAX_MESSAGE_BYTES = 32768
+MAX_TOPOLOGY_SPEC_BYTES = 65536
+MAX_SEND_BATCH_TARGETS = 64
+MAX_DRAIN_MESSAGES = 64
+MAX_BATCH_MS = 5000
+HEARTBEAT_INTERVAL = 11.0
+LONG_POLL_MAX_MS = 11000
 POLL_V10_INTERVAL = 2.0
 HTTP_TIMEOUT = 15.0
-LONG_POLL_HTTP_TIMEOUT = 35.0
+LONG_POLL_HTTP_TIMEOUT = 20.0
 MAX_TRANSIENT_RETRIES = 3
 AGENT_ID_RE = re.compile(r"a_[0-9a-f]{32}")
 TRANSIENT_STATUSES = frozenset((502, 503, 504))
@@ -41,10 +49,18 @@ TRANSIENT_CODES = frozenset(("unreachable", "timeout", "unavailable"))
 
 
 class BusCliError(Exception):
-    def __init__(self, message: str, *, code: str = "error", status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "error",
+        status: int | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
+        self.extra = extra or {}
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -229,7 +245,7 @@ def _v1_call(
     timeout: float = HTTP_TIMEOUT,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     body_obj = {"op": op, **(payload or {})}
-    raw = json.dumps(body_obj, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -961,6 +977,222 @@ def _resolve_hub_for_agent(agent_id: str, explicit_hub: str | None) -> tuple[dic
     return _get_connection(hub_hint), sess
 
 
+def _consumer_lock_path(hub_url: str, agent_id: str) -> Path:
+    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
+        raise BusCliError("agent ids must be a_ followed by 32 lowercase hex characters", code="invalid_argument")
+    hub_hash = hashlib.sha256(hub_url.encode("utf-8")).hexdigest()[:16]
+    return _sessions_dir() / f"consumer-{hub_hash}-{agent_id}.lock"
+
+
+def _read_lock_holder_pid(fd: int) -> int | None:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        pid = parsed.get("pid") if isinstance(parsed, dict) else None
+        return pid if isinstance(pid, int) and pid > 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+@contextlib.contextmanager
+def _consumer_lock(hub_url: str, agent_id: str, *, takeover: bool = False) -> Iterator[None]:
+    _bus_dir(create=True)
+    sdir = _sessions_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    if sdir.is_symlink():
+        raise BusCliError("refusing symlinked nl-bus-sessions directory", code="unsafe_state")
+    os.chmod(sdir, 0o700)
+    lock_path = _consumer_lock_path(hub_url, agent_id)
+    if lock_path.is_symlink():
+        raise BusCliError(f"refusing symlinked consumer lock {lock_path.name}", code="unsafe_state")
+
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
+    try:
+        os.chmod(lock_path, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            holder_pid = _read_lock_holder_pid(fd)
+            if not takeover:
+                pid_part = f" (pid {holder_pid})" if holder_pid else ""
+                raise BusCliError(
+                    f"another nl-bus consumer{pid_part} is already polling {agent_id} on {hub_url}; "
+                    "pass --takeover to replace it",
+                    code="already_listening",
+                    extra={"pid": holder_pid},
+                ) from None
+            if holder_pid and holder_pid != os.getpid():
+                try:
+                    os.kill(holder_pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    raise BusCliError(
+                        f"cannot take over consumer pid {holder_pid} for {agent_id} (permission denied)",
+                        code="already_listening",
+                        extra={"pid": holder_pid},
+                    ) from None
+            wait_until = time.monotonic() + 2.5
+            while time.monotonic() < wait_until:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
+            if not acquired:
+                holder_pid = _read_lock_holder_pid(fd)
+                raise BusCliError(
+                    f"timed out waiting to take over consumer (pid {holder_pid}) for {agent_id}",
+                    code="already_listening",
+                    extra={"pid": holder_pid},
+                ) from None
+
+        info = json.dumps(
+            {"pid": os.getpid(), "agent": agent_id, "hub": hub_url, "started_at": time.time()},
+            separators=(",", ":"),
+        ).encode("utf-8") + b"\n"
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, info)
+        os.fsync(fd)
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _stop_on_sigterm() -> Iterator[None]:
+    def _handle_term(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    prev = signal.signal(signal.SIGTERM, _handle_term)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+
+
+def _read_bounded_bytes(stream: Any, limit: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(min(8192, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > limit:
+            raise BusCliError(f"{label} exceeds maximum size of {limit} bytes", code="message_too_large")
+    return b"".join(chunks)
+
+
+def _read_bounded_text_from_file(path_str: str, limit: int, label: str) -> str:
+    if path_str == "-":
+        raw = _read_bounded_bytes(sys.stdin.buffer, limit, label)
+    else:
+        path = Path(path_str)
+        try:
+            with path.open("rb") as handle:
+                raw = _read_bounded_bytes(handle, limit, label)
+        except OSError as exc:
+            raise BusCliError(f"cannot read {path_str}: {exc}", code="invalid_argument") from None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise BusCliError(f"{label} must be valid UTF-8", code="invalid_argument") from None
+
+
+def _read_message_input(args: argparse.Namespace) -> str:
+    use_stdin = bool(getattr(args, "stdin", False))
+    file_arg = getattr(args, "file", None)
+    msg_flag = getattr(args, "message_text", None)
+    pos_parts = list(getattr(args, "message", None) or [])
+    raw_argv = list(getattr(args, "_raw_argv", None) or [])
+
+    sources = sum(
+        1
+        for active in (use_stdin, file_arg is not None, msg_flag is not None, bool(pos_parts))
+        if active
+    )
+    if sources == 0:
+        raise BusCliError(
+            "message cannot be empty (pass --stdin, -F <file>, -m <text>, or -- <message>)",
+            code="invalid_argument",
+        )
+    if sources > 1:
+        raise BusCliError(
+            "choose only one message input: --stdin, -F/--file, -m/--message, or positional text after --",
+            code="invalid_argument",
+        )
+
+    if use_stdin:
+        msg = _read_bounded_text_from_file("-", MAX_MESSAGE_BYTES, "message")
+    elif file_arg is not None:
+        msg = _read_bounded_text_from_file(str(file_arg), MAX_MESSAGE_BYTES, "message")
+    elif msg_flag is not None:
+        msg = str(msg_flag)
+        if len(msg.encode("utf-8")) > MAX_MESSAGE_BYTES:
+            raise BusCliError(
+                f"message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes",
+                code="message_too_large",
+            )
+    else:
+        if "--" in raw_argv and pos_parts and pos_parts[-1] == "--json" and not getattr(args, "json", False):
+            print(
+                "nl-bus: warning: trailing '--json' after '--' is treated as message text; "
+                "place '--json' before '--' or use --stdin / -m",
+                file=sys.stderr,
+            )
+        msg = " ".join(pos_parts)
+        if len(msg.encode("utf-8")) > MAX_MESSAGE_BYTES:
+            raise BusCliError(
+                f"message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes",
+                code="message_too_large",
+            )
+
+    if not msg:
+        raise BusCliError("message cannot be empty", code="invalid_argument")
+    return msg
+
+
+def _parse_json_input(
+    *,
+    inline: str | None,
+    file_path: str | None,
+    use_stdin: bool,
+    limit: int,
+    label: str,
+) -> Any:
+    sources = sum(1 for active in (inline is not None, file_path is not None, use_stdin) if active)
+    if sources == 0:
+        raise BusCliError(f"{label} is required (pass --file, --stdin, or inline JSON)", code="invalid_argument")
+    if sources > 1:
+        raise BusCliError(f"choose only one input source for {label}", code="invalid_argument")
+    if use_stdin:
+        text = _read_bounded_text_from_file("-", limit, label)
+    elif file_path is not None:
+        text = _read_bounded_text_from_file(file_path, limit, label)
+    else:
+        text = str(inline)
+        if len(text.encode("utf-8")) > limit:
+            raise BusCliError(f"{label} exceeds maximum size of {limit} bytes", code="invalid_argument")
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise BusCliError(f"{label} must be valid JSON: {exc}", code="invalid_argument") from None
+
+
 def _poll_once(
     conn: dict[str, Any],
     agent_id: str,
@@ -978,114 +1210,280 @@ def _poll_once(
     return (msgs if isinstance(msgs, list) else []), (_supports_v11(hdrs) or use_v11)
 
 
+def _filter_polled_envelopes(
+    conn: dict[str, Any],
+    agent_id: str,
+    msgs: list[dict[str, Any]],
+    allow_patterns: list[str],
+) -> list[dict[str, Any]]:
+    accepted: list[dict[str, Any]] = []
+    for env in msgs:
+        if not isinstance(env, dict):
+            continue
+        mid = env.get("id")
+        lease = env.get("lease")
+        if not _sender_allowed(allow_patterns, env):
+            if isinstance(mid, str) and isinstance(lease, str):
+                try:
+                    _v1_call(
+                        conn["url"],
+                        conn["token"],
+                        "ack",
+                        {
+                            "agent": agent_id,
+                            "id": mid,
+                            "lease": lease,
+                            "status": "failed",
+                            "detail": "blocked by recipient local allow-from policy",
+                        },
+                    )
+                except BusCliError:
+                    pass
+            print(
+                f"nl-bus: blocked message {_shown(mid)} (local allow-from policy)",
+                file=sys.stderr,
+            )
+            continue
+        accepted.append(env)
+    return accepted
+
+
+def _ack_delivered(conn: dict[str, Any], agent_id: str, envelopes: list[dict[str, Any]]) -> None:
+    for env in envelopes:
+        mid = env.get("id")
+        lease = env.get("lease")
+        if not (isinstance(mid, str) and isinstance(lease, str)):
+            continue
+        for attempt in range(2):
+            try:
+                _v1_call(
+                    conn["url"],
+                    conn["token"],
+                    "ack",
+                    {"agent": agent_id, "id": mid, "lease": lease, "status": "delivered"},
+                )
+                break
+            except BusCliError as exc:
+                if attempt == 0 and _is_transient_error(exc):
+                    time.sleep(0.2)
+                    continue
+                raise
+
+
+def _cmd_heartbeat(args: argparse.Namespace) -> int:
+    conn, _ = _resolve_hub_for_agent(args.agent, args.hub)
+    res, _ = _v1_call(
+        conn["url"],
+        conn["token"],
+        "heartbeat",
+        {"agents": [{"id": args.agent, "status": args.status}]},
+    )
+    out = {"ok": True, "hub": conn["url"], "agent": args.agent, "status": args.status, **res}
+    if args.json:
+        _print_json(out)
+    else:
+        print(f"Heartbeat ok for {args.agent} ({args.status}) on {conn['url']}.")
+    return 0
+
+
 def _cmd_listen(args: argparse.Namespace) -> int:
+    raw_timeout = float(args.timeout)
+    if not math.isfinite(raw_timeout) or raw_timeout < 0:
+        raise BusCliError("--timeout must be a non-negative number (0 = wait indefinitely)", code="invalid_argument")
+    batch_ms = int(args.batch_ms)
+    if not 0 <= batch_ms <= MAX_BATCH_MS:
+        raise BusCliError(f"--batch-ms must be an integer from 0 to {MAX_BATCH_MS}", code="invalid_argument")
+
     conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
     allow_patterns = _parse_allow_from(args.allow_from)
     if not allow_patterns and sess and isinstance(sess.get("allow_from"), list):
         allow_patterns = [str(p) for p in sess["allow_from"] if isinstance(p, str)]
 
     use_v11 = bool(sess.get("protocol_1_1")) if sess else False
-    deadline = time.monotonic() + max(1.0, float(args.timeout))
+    deadline: float | None = None if raw_timeout == 0 else (time.monotonic() + max(0.5, raw_timeout))
     last_hb = 0.0
     transient_failures = 0
 
-    while True:
-        now_m = time.monotonic()
-        if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
+    with _consumer_lock(conn["url"], args.agent, takeover=bool(args.takeover)), _stop_on_sigterm():
+        while True:
+            now_m = time.monotonic()
+            if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
+                try:
+                    _, hb_hdrs = _v1_call(
+                        conn["url"],
+                        conn["token"],
+                        "heartbeat",
+                        {"agents": [{"id": args.agent, "status": "live"}]},
+                    )
+                    transient_failures = 0
+                    if _supports_v11(hb_hdrs):
+                        use_v11 = True
+                    last_hb = time.monotonic()
+                except BusCliError as exc:
+                    if (
+                        _is_transient_error(exc)
+                        and transient_failures < MAX_TRANSIENT_RETRIES
+                        and (deadline is None or time.monotonic() < deadline)
+                    ):
+                        transient_failures += 1
+                        sleep_cap = 2.0 if deadline is None else min(2.0, max(0.1, deadline - time.monotonic()))
+                        time.sleep(sleep_cap)
+                        continue
+                    raise
+
+            remaining = None if deadline is None else (deadline - time.monotonic())
+            if remaining is not None and remaining <= 0:
+                break
+
+            wait_window = HEARTBEAT_INTERVAL if remaining is None else min(HEARTBEAT_INTERVAL, remaining)
+            wait_ms = int(wait_window * 1000) if use_v11 else None
+            did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
             try:
-                _, hb_hdrs = _v1_call(
-                    conn["url"],
-                    conn["token"],
-                    "heartbeat",
-                    {"agents": [{"id": args.agent, "status": "live"}]},
-                )
+                msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=wait_ms)
                 transient_failures = 0
-                if _supports_v11(hb_hdrs):
-                    use_v11 = True
-                last_hb = time.monotonic()
             except BusCliError as exc:
-                if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
+                if (
+                    _is_transient_error(exc)
+                    and transient_failures < MAX_TRANSIENT_RETRIES
+                    and (deadline is None or time.monotonic() < deadline)
+                ):
                     transient_failures += 1
-                    time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+                    sleep_cap = 2.0 if deadline is None else min(2.0, max(0.1, deadline - time.monotonic()))
+                    time.sleep(sleep_cap)
                     continue
                 raise
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
+            accepted = _filter_polled_envelopes(conn, args.agent, msgs, allow_patterns)
 
-        wait_window = min(HEARTBEAT_INTERVAL, remaining)
-        wait_ms = int(wait_window * 1000) if use_v11 else None
-        did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
-        try:
-            msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=wait_ms)
-            transient_failures = 0
-        except BusCliError as exc:
-            if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
-                transient_failures += 1
-                time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
-                continue
-            raise
+            if accepted:
+                if (args.drain or batch_ms > 0) and len(accepted) < MAX_DRAIN_MESSAGES:
+                    drain_until = time.monotonic() + (batch_ms / 1000.0) if batch_ms > 0 else None
+                    while len(accepted) < MAX_DRAIN_MESSAGES:
+                        try:
+                            more_msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=None)
+                        except BusCliError:
+                            break
+                        if more_msgs:
+                            more_acc = _filter_polled_envelopes(conn, args.agent, more_msgs, allow_patterns)
+                            accepted.extend(more_acc[: MAX_DRAIN_MESSAGES - len(accepted)])
+                            continue
+                        if drain_until is None:
+                            break
+                        left = drain_until - time.monotonic()
+                        if left <= 0:
+                            break
+                        time.sleep(min(0.08, left))
 
-        accepted: list[dict[str, Any]] = []
-        for env in msgs:
-            if not isinstance(env, dict):
-                continue
-            mid = env.get("id")
-            lease = env.get("lease")
-            if not _sender_allowed(allow_patterns, env):
-                if isinstance(mid, str) and isinstance(lease, str):
-                    try:
-                        _v1_call(
-                            conn["url"],
-                            conn["token"],
-                            "ack",
-                            {
-                                "agent": args.agent,
-                                "id": mid,
-                                "lease": lease,
-                                "status": "failed",
-                                "detail": "blocked by recipient local allow-from policy",
-                            },
-                        )
-                    except BusCliError:
-                        pass
-                print(
-                    f"nl-bus: blocked message {_shown(mid)} (local allow-from policy)",
-                    file=sys.stderr,
-                )
-                continue
-            if not args.no_ack and isinstance(mid, str) and isinstance(lease, str):
-                _v1_call(
-                    conn["url"],
-                    conn["token"],
-                    "ack",
-                    {"agent": args.agent, "id": mid, "lease": lease, "status": "delivered"},
-                )
-                env["acked"] = True
-            accepted.append(env)
-
-        if accepted:
-            out = {"ok": True, "agent": args.agent, "hub": conn["url"], "messages": accepted, "timed_out": False}
-            if args.json:
-                _print_json(out)
-            else:
+                # Print and flush BEFORE acking so a broken pipe never marks undelivered messages acked.
+                render_msgs: list[dict[str, Any]] = []
                 for env in accepted:
-                    _print_envelope("MESSAGE", env)
-                    print(f"  reply: nl-bus reply {_shown(env.get('id'))} --from {args.agent} -- \"<answer>\"")
-            return 0
+                    item = dict(env)
+                    if not args.no_ack and isinstance(item.get("id"), str) and isinstance(item.get("lease"), str):
+                        item["acked"] = True
+                    render_msgs.append(item)
+                out = {"ok": True, "agent": args.agent, "hub": conn["url"], "messages": render_msgs, "timed_out": False}
+                try:
+                    if args.json:
+                        _print_json(out)
+                    else:
+                        for env in render_msgs:
+                            _print_envelope("MESSAGE", env)
+                            print(f"  reply: nl-bus reply {_shown(env.get('id'))} --from {args.agent} -- \"<answer>\"")
+                    sys.stdout.flush()
+                except BrokenPipeError:
+                    return 141
 
-        if not did_long_poll:
-            sleep_for = min(0.25 if use_v11 else POLL_V10_INTERVAL, max(0.0, deadline - time.monotonic()))
-            if sleep_for > 0:
-                time.sleep(sleep_for)
+                if not args.no_ack:
+                    _ack_delivered(conn, args.agent, accepted)
+                return 0
+
+            if not did_long_poll:
+                base_sleep = 0.25 if use_v11 else POLL_V10_INTERVAL
+                sleep_for = base_sleep if deadline is None else min(base_sleep, max(0.0, deadline - time.monotonic()))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
 
     out = {"ok": True, "agent": args.agent, "hub": conn["url"], "messages": [], "timed_out": True}
     if args.json:
         _print_json(out)
     else:
-        print(f"No messages arrived for {args.agent} within {int(args.timeout)}s.")
+        print(f"No messages arrived for {args.agent} within {int(raw_timeout)}s.")
     return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
+    allow_patterns = _parse_allow_from(args.allow_from)
+    if not allow_patterns and sess and isinstance(sess.get("allow_from"), list):
+        allow_patterns = [str(p) for p in sess["allow_from"] if isinstance(p, str)]
+
+    use_v11 = bool(sess.get("protocol_1_1")) if sess else False
+    emit_jsonl = bool(args.jsonl or args.json)
+    start_ppid = os.getppid()
+    last_hb = 0.0
+    transient_failures = 0
+
+    with _consumer_lock(conn["url"], args.agent, takeover=bool(args.takeover)), _stop_on_sigterm():
+        while True:
+            if not args.no_parent_check and start_ppid > 1 and os.getppid() != start_ppid:
+                return 0
+
+            now_m = time.monotonic()
+            if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
+                try:
+                    _, hb_hdrs = _v1_call(
+                        conn["url"],
+                        conn["token"],
+                        "heartbeat",
+                        {"agents": [{"id": args.agent, "status": "live"}]},
+                    )
+                    transient_failures = 0
+                    if _supports_v11(hb_hdrs):
+                        use_v11 = True
+                    last_hb = time.monotonic()
+                except BusCliError as exc:
+                    if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES:
+                        transient_failures += 1
+                        time.sleep(min(2.0, 0.5 * transient_failures))
+                        continue
+                    raise
+
+            wait_ms = int(HEARTBEAT_INTERVAL * 1000) if use_v11 else None
+            did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
+            try:
+                msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=wait_ms)
+                transient_failures = 0
+            except BusCliError as exc:
+                if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES:
+                    transient_failures += 1
+                    time.sleep(min(2.0, 0.5 * transient_failures))
+                    continue
+                raise
+
+            accepted = _filter_polled_envelopes(conn, args.agent, msgs, allow_patterns)
+            for env in accepted:
+                try:
+                    if emit_jsonl:
+                        print(
+                            json.dumps(
+                                {"event": "message", "agent": args.agent, "hub": conn["url"], "message": env},
+                                separators=(",", ":"),
+                                ensure_ascii=False,
+                            )
+                        )
+                    else:
+                        _print_envelope("MESSAGE", env)
+                        print(f"  reply: nl-bus reply {_shown(env.get('id'))} --from {args.agent} -- \"<answer>\"")
+                    sys.stdout.flush()
+                except BrokenPipeError:
+                    # Stop WITHOUT acking so the server lease expires and the message is redelivered.
+                    return 0
+
+                if not args.no_ack:
+                    _ack_delivered(conn, args.agent, [env])
+
+            if not accepted and not did_long_poll:
+                time.sleep(0.25 if use_v11 else POLL_V10_INTERVAL)
 
 
 def _cmd_ack(args: argparse.Namespace) -> int:
@@ -1106,26 +1504,72 @@ def _cmd_ack(args: argparse.Namespace) -> int:
     return 0
 
 
-def _join_message(parts: list[str]) -> str:
-    msg = " ".join(parts)
-    if not msg:
-        raise BusCliError("message cannot be empty", code="invalid_argument")
-    return msg
+def _collect_send_targets(positional_target: str | None, to_flags: list[str] | None) -> list[str]:
+    targets: list[str] = []
+    raw_items: list[str] = []
+    if positional_target:
+        raw_items.append(positional_target)
+    if to_flags:
+        raw_items.extend(to_flags)
+    for raw in raw_items:
+        for part in raw.split(","):
+            t = part.strip()
+            if t and t not in targets:
+                targets.append(t)
+    if not targets:
+        raise BusCliError("at least one recipient target is required", code="invalid_argument")
+    if len(targets) > MAX_SEND_BATCH_TARGETS:
+        raise BusCliError(
+            f"send supports at most {MAX_SEND_BATCH_TARGETS} targets per call",
+            code="invalid_argument",
+        )
+    return targets
+
+
+def _resolve_send_bus(explicit_bus: str | None, sess: dict[str, Any] | None) -> str:
+    if explicit_bus and explicit_bus.strip():
+        return explicit_bus.strip()
+    if sess:
+        s_bus = sess.get("bus")
+        if isinstance(s_bus, str) and s_bus.strip():
+            return s_bus.strip()
+        s_buses = sess.get("buses")
+        if isinstance(s_buses, list) and len(s_buses) == 1 and isinstance(s_buses[0], str) and s_buses[0].strip():
+            return s_buses[0].strip()
+    raise BusCliError(
+        "pass --bus <bus-name> (or use --from <agent-id> with a saved session); "
+        "refusing to default to 'general' to prevent leaking private messages",
+        code="invalid_argument",
+    )
 
 
 def _cmd_send(args: argparse.Namespace) -> int:
-    message = _join_message(args.message)
+    raw_argv = list(getattr(args, "_raw_argv", None) or [])
+    if args.to and "--" in raw_argv and args.target is not None:
+        after_dash = raw_argv[raw_argv.index("--") + 1 :]
+        if after_dash and args.target == after_dash[0] and list(args.message or []) == after_dash[1:]:
+            args.message = after_dash
+            args.target = None
+    targets = _collect_send_targets(args.target, args.to)
+    message = _read_message_input(args)
+
     if not args.sender and _native_com8_session():
+        if len(targets) > 1:
+            raise BusCliError(
+                "pass --from <agent-id> (direct mode) when sending to multiple targets",
+                code="invalid_argument",
+            )
         if float(args.wait or 0) > 0 or args.json:
             raise BusCliError(
                 "pass --from <agent-id> (direct mode) when using --wait or --json; native com8 send pushes replies asynchronously",
                 code="invalid_argument",
             )
+        bus_name = _resolve_send_bus(args.bus, None)
         argv = ["com8", "bus"]
         hub_arg = args.hub or os.environ.get("NONLOCALLY_BUS_URL", "").strip() or None
         if hub_arg:
             argv.extend(["--hub", hub_arg])
-        argv.extend(["send", args.target, "--bus", args.bus, "--", message])
+        argv.extend(["send", targets[0], "--bus", bus_name, "--", message])
         return subprocess.run(argv).returncode
 
     if not args.sender:
@@ -1135,11 +1579,67 @@ def _cmd_send(args: argparse.Namespace) -> int:
         )
 
     conn, sess = _resolve_hub_for_agent(args.sender, args.hub)
+    bus_name = _resolve_send_bus(args.bus, sess)
+
+    if len(targets) > 1:
+        if float(args.wait or 0) > 0:
+            raise BusCliError("--wait is only supported when sending to a single target", code="invalid_argument")
+        items = [
+            {
+                "id": f"m_{uuid.uuid4().hex}",
+                "sender": args.sender,
+                "target": t,
+                "bus": bus_name,
+                "message": message,
+            }
+            for t in targets
+        ]
+        try:
+            res, _ = _v1_call(conn["url"], conn["token"], "send_batch", {"items": items})
+        except BusCliError as exc:
+            if exc.code == "bad_op" or (exc.status == 400 and "unknown op" in str(exc).lower()):
+                raise BusCliError(
+                    "hub does not support send_batch (requires Bus protocol >= 1.2)",
+                    code="unsupported_hub",
+                ) from None
+            raise
+        results = res.get("results") if isinstance(res.get("results"), list) else []
+        sent_cnt = sum(1 for item in results if isinstance(item, dict) and item.get("ok"))
+        fail_cnt = len(targets) - sent_cnt
+        all_ok = fail_cnt == 0 and len(results) == len(targets)
+        out = {
+            "ok": all_ok,
+            "hub": conn["url"],
+            "bus": bus_name,
+            "sent": sent_cnt,
+            "failed": fail_cnt,
+            "results": results,
+        }
+        if args.json:
+            _print_json(out)
+        else:
+            for idx, target in enumerate(targets):
+                entry = results[idx] if idx < len(results) and isinstance(results[idx], dict) else {}
+                if entry.get("ok"):
+                    print(
+                        f"Queued {_shown(entry.get('id'))} to {_shown(entry.get('target') or target)} "
+                        f"on [{bus_name}] (conversation {_shown(entry.get('conversation_id'))})."
+                    )
+                else:
+                    print(
+                        f"Failed to send to {_shown(target)} on [{bus_name}]: "
+                        f"{_shown(entry.get('error') or entry.get('code') or 'unknown error')}",
+                        file=sys.stderr,
+                    )
+        return 0 if all_ok else 1
+
+    target = targets[0]
+    client_msg_id = f"m_{uuid.uuid4().hex}"
     sent, hdrs = _v1_call(
         conn["url"],
         conn["token"],
         "send",
-        {"sender": args.sender, "target": args.target, "bus": args.bus, "message": message},
+        {"id": client_msg_id, "sender": args.sender, "target": target, "bus": bus_name, "message": message},
     )
 
     wait_sec = float(args.wait or 0)
@@ -1149,7 +1649,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
             _print_json(out)
         else:
             print(
-                f"Queued {_shown(sent.get('id'))} to {_shown(sent.get('target'))} on [{args.bus}] "
+                f"Queued {_shown(sent.get('id'))} to {_shown(sent.get('target'))} on [{bus_name}] "
                 f"(conversation {_shown(sent.get('conversation_id'))})."
             )
         return 0
@@ -1163,20 +1663,38 @@ def _cmd_send(args: argparse.Namespace) -> int:
     transient_failures = 0
     other_messages: list[dict[str, Any]] = []
 
-    while True:
-        now_m = time.monotonic()
-        if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
+    with _consumer_lock(conn["url"], args.sender, takeover=False), _stop_on_sigterm():
+        while True:
+            now_m = time.monotonic()
+            if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
+                try:
+                    _, hb_hdrs = _v1_call(
+                        conn["url"],
+                        conn["token"],
+                        "heartbeat",
+                        {"agents": [{"id": args.sender, "status": "live"}]},
+                    )
+                    transient_failures = 0
+                    if _supports_v11(hb_hdrs):
+                        use_v11 = True
+                    last_hb = time.monotonic()
+                except BusCliError as exc:
+                    if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
+                        transient_failures += 1
+                        time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+                        continue
+                    raise
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+            wait_window = min(HEARTBEAT_INTERVAL, remaining)
+            wait_ms = int(wait_window * 1000) if use_v11 else None
+            did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
             try:
-                _, hb_hdrs = _v1_call(
-                    conn["url"],
-                    conn["token"],
-                    "heartbeat",
-                    {"agents": [{"id": args.sender, "status": "live"}]},
-                )
+                msgs, use_v11 = _poll_once(conn, args.sender, use_v11=use_v11, wait_ms=wait_ms)
                 transient_failures = 0
-                if _supports_v11(hb_hdrs):
-                    use_v11 = True
-                last_hb = time.monotonic()
             except BusCliError as exc:
                 if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
                     transient_failures += 1
@@ -1184,72 +1702,42 @@ def _cmd_send(args: argparse.Namespace) -> int:
                     continue
                 raise
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-
-        wait_window = min(HEARTBEAT_INTERVAL, remaining)
-        wait_ms = int(wait_window * 1000) if use_v11 else None
-        did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
-        try:
-            msgs, use_v11 = _poll_once(conn, args.sender, use_v11=use_v11, wait_ms=wait_ms)
-            transient_failures = 0
-        except BusCliError as exc:
-            if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
-                transient_failures += 1
-                time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
-                continue
-            raise
-
-        for env in msgs:
-            if not isinstance(env, dict):
-                continue
-            mid = env.get("id")
-            lease = env.get("lease")
-            allowed = _sender_allowed(allow_patterns, env)
-            if isinstance(mid, str) and isinstance(lease, str):
-                ack_payload: dict[str, Any] = {
-                    "agent": args.sender,
-                    "id": mid,
-                    "lease": lease,
-                    "status": "delivered" if allowed else "failed",
-                }
-                if not allowed:
-                    ack_payload["detail"] = "blocked by recipient local allow-from policy"
-                _v1_call(conn["url"], conn["token"], "ack", ack_payload)
-            if not allowed:
-                print(
-                    f"nl-bus: blocked message {_shown(mid)} (local allow-from policy)",
-                    file=sys.stderr,
+            accepted = _filter_polled_envelopes(conn, args.sender, msgs, allow_patterns)
+            for idx, env in enumerate(accepted):
+                mid = env.get("id")
+                reply_ref = env.get("in_reply_to")
+                is_reply = (
+                    env.get("conversation_id") == conv_id
+                    and mid != sent_id
+                    and (reply_ref is None or reply_ref == sent_id)
                 )
-                continue
-            reply_ref = env.get("in_reply_to")
-            is_reply = (
-                env.get("conversation_id") == conv_id
-                and mid != sent_id
-                and (reply_ref is None or reply_ref == sent_id)
-            )
-            if is_reply:
-                out = {
-                    "ok": True,
-                    "hub": conn["url"],
-                    "sent": sent,
-                    "reply": env,
-                    **({"other_messages": other_messages} if other_messages else {}),
-                }
-                if args.json:
-                    _print_json(out)
-                else:
-                    for other in other_messages:
-                        _print_envelope("MESSAGE", other)
-                    _print_envelope("REPLY", env)
-                return 0
-            other_messages.append(env)
+                if is_reply:
+                    out = {
+                        "ok": True,
+                        "hub": conn["url"],
+                        "sent": sent,
+                        "reply": env,
+                        **({"other_messages": other_messages} if other_messages else {}),
+                    }
+                    try:
+                        if args.json:
+                            _print_json(out)
+                        else:
+                            for other in other_messages:
+                                _print_envelope("MESSAGE", other)
+                            _print_envelope("REPLY", env)
+                        sys.stdout.flush()
+                    except BrokenPipeError:
+                        return 141
+                    _ack_delivered(conn, args.sender, [env])
+                    return 0
+                _ack_delivered(conn, args.sender, [env])
+                other_messages.append(env)
 
-        if not did_long_poll:
-            sleep_for = min(0.25 if use_v11 else POLL_V10_INTERVAL, max(0.0, deadline - time.monotonic()))
-            if sleep_for > 0:
-                time.sleep(sleep_for)
+            if not did_long_poll:
+                sleep_for = min(0.25 if use_v11 else POLL_V10_INTERVAL, max(0.0, deadline - time.monotonic()))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
 
     out = {
         "ok": False,
@@ -1269,7 +1757,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
 
 
 def _cmd_reply(args: argparse.Namespace) -> int:
-    message = _join_message(args.message)
+    message = _read_message_input(args)
     if not args.sender and _native_com8_session():
         if args.json:
             raise BusCliError(
@@ -1304,6 +1792,354 @@ def _cmd_reply(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_acl(args: argparse.Namespace) -> int:
+    conn = _get_connection(args.hub)
+    res, _ = _v1_call(conn["url"], conn["token"], "bus_acl_summary", {"bus": args.bus})
+    out = {"ok": True, "hub": conn["url"], **res}
+    if args.json:
+        _print_json(out)
+    else:
+        bus_name = res.get("bus") or args.bus
+        ver = res.get("acl_version")
+        vis = res.get("visibility")
+        accts = res.get("explicit_accounts") or []
+        groups = res.get("group_ids") or []
+        print(f"Bus: {_shown(bus_name)}  visibility={_shown(vis)}  acl_version={ver}")
+        print(f"  explicit_accounts ({len(accts)}): {', '.join(str(a.get('user') if isinstance(a, dict) else a) for a in accts) or 'none'}")
+        print(f"  group_ids ({len(groups)}): {', '.join(str(g) for g in groups) or 'none'}")
+        print(
+            f"  flags: unlinked_principals={bool(res.get('has_unlinked_principals'))}  "
+            f"active_event_guests={bool(res.get('has_active_event_guests'))}  "
+            f"gateway_viewers={bool(res.get('has_gateway_viewers'))}"
+        )
+    return 0
+
+
+def _cmd_topology(args: argparse.Namespace) -> int:
+    conn = _get_connection(args.hub)
+    action = args.topo_action
+    if action == "get":
+        payload: dict[str, Any] = {"bus": args.bus}
+        if args.swarm:
+            payload["swarm_id"] = args.swarm
+        res, _ = _v1_call(conn["url"], conn["token"], "topology_get", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            topo = res.get("topology")
+            scope = f"{args.bus}/{args.swarm}" if args.swarm else args.bus
+            if not topo:
+                print(f"No active Switchboard topology on {_shown(scope)}.")
+            else:
+                print(
+                    f"Switchboard {_shown(scope)}: v{topo.get('version')}  "
+                    f"default={_shown(topo.get('default'))}  rules={topo.get('rule_count')}  "
+                    f"sha256={_shown(str(topo.get('spec_sha256') or '')[:16])}"
+                )
+        return 0
+
+    if action == "put":
+        if args.if_version < 0:
+            raise BusCliError("--if-version must be a non-negative integer (use 0 for initial policy)", code="invalid_argument")
+        spec = _parse_json_input(
+            inline=None,
+            file_path=args.file,
+            use_stdin=bool(args.stdin),
+            limit=MAX_TOPOLOGY_SPEC_BYTES,
+            label="topology spec",
+        )
+        if not isinstance(spec, dict):
+            raise BusCliError("topology spec must be a JSON object", code="invalid_argument")
+        payload = {
+            "bus": args.bus,
+            "spec": spec,
+            "if_version": int(args.if_version),
+            "activate": not bool(args.draft),
+        }
+        if args.swarm:
+            payload["swarm_id"] = args.swarm
+        res, _ = _v1_call(conn["url"], conn["token"], "topology_put", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            topo = res.get("topology") or {}
+            scope = f"{args.bus}/{args.swarm}" if args.swarm else args.bus
+            state = "draft" if args.draft else "active"
+            print(f"Updated Switchboard {_shown(scope)} to v{topo.get('version')} ({state}, {topo.get('rule_count')} rules).")
+        return 0
+
+    if action == "clear":
+        if args.if_version < 0:
+            raise BusCliError("--if-version must be a non-negative integer", code="invalid_argument")
+        payload = {
+            "bus": args.bus,
+            "spec": None,
+            "if_version": int(args.if_version),
+        }
+        if args.swarm:
+            payload["swarm_id"] = args.swarm
+        res, _ = _v1_call(conn["url"], conn["token"], "topology_put", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            scope = f"{args.bus}/{args.swarm}" if args.swarm else args.bus
+            print(f"Cleared Switchboard topology on {_shown(scope)}.")
+        return 0
+
+    raise BusCliError(f"unknown topology action: {action}", code="invalid_argument")
+
+
+def _cmd_queue(args: argparse.Namespace) -> int:
+    conn = _get_connection(args.hub)
+    action = args.queue_action
+
+    if action == "list":
+        payload: dict[str, Any] = {"bus": args.bus}
+        if args.swarm:
+            payload["swarm_id"] = args.swarm
+        try:
+            res, _ = _v1_call(conn["url"], conn["token"], "queue_list", payload)
+        except BusCliError as exc:
+            if exc.code == "bad_op" or (exc.status == 400 and "unknown op" in str(exc).lower()):
+                raise BusCliError(
+                    "hub does not support /v1 queue_list yet (requires Bus server >= v1.2.3)",
+                    code="unsupported_hub",
+                ) from None
+            raise
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            qlist = res.get("queues") or []
+            if not qlist:
+                print(f"No visible work queues on {_shown(args.bus)}.")
+            for q in qlist:
+                if not isinstance(q, dict):
+                    continue
+                print(
+                    f"  {_shown(q.get('name')):24s} mode={_shown(q.get('mode')):10s} "
+                    f"shared={str(bool(q.get('shared'))):5s} "
+                    f"ready={q.get('pending', 0)} claimed={q.get('claimed', 0)} "
+                    f"acked={q.get('acked', 0)} dead={q.get('dead', 0)} cancelled={q.get('cancelled', 0)}"
+                )
+        return 0
+
+    if action == "create":
+        payload = {
+            "bus": args.bus,
+            "name": args.name,
+            "mode": args.mode,
+            "shared": bool(args.shared),
+            "visibility_s": int(args.visibility_s),
+            "max_attempts": int(args.max_attempts),
+        }
+        if args.swarm:
+            payload["swarm_id"] = args.swarm
+        if args.dlq:
+            payload["dlq_name"] = args.dlq
+        if args.metadata is not None:
+            meta_obj = _parse_json_input(
+                inline=args.metadata, file_path=None, use_stdin=False, limit=4096, label="queue metadata"
+            )
+            if not isinstance(meta_obj, dict):
+                raise BusCliError("queue metadata must be a JSON object", code="invalid_argument")
+            payload["metadata"] = meta_obj
+        res, _ = _v1_call(conn["url"], conn["token"], "queue_create", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"Queue {_shown(res.get('name') or args.name)} ({_shown(res.get('queue_id') or res.get('id'))}) ready on [{args.bus}].")
+        return 0
+
+    if action == "put":
+        body = _read_message_input(args)
+        item: dict[str, Any] = {"body": body}
+        if args.id:
+            item["id"] = args.id
+        if args.group_key:
+            item["group_key"] = args.group_key
+        if args.affinity_key:
+            item["affinity_key"] = args.affinity_key
+        if args.tag:
+            item["tag"] = args.tag
+        if args.delay_s is not None:
+            item["delay_s"] = float(args.delay_s)
+        payload = {"bus": args.bus, "queue": args.queue, "items": [item]}
+        if args.sender:
+            payload["sender"] = args.sender
+        if args.expected_acl_version is not None:
+            payload["expected_acl_version"] = int(args.expected_acl_version)
+        res, _ = _v1_call(conn["url"], conn["token"], "queue_put", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            items_out = res.get("items") or []
+            first = items_out[0] if items_out and isinstance(items_out[0], dict) else {}
+            print(f"Enqueued {_shown(first.get('id'))} into [{args.bus}/{args.queue}] (state={_shown(first.get('state'))}).")
+        return 0
+
+    if action == "claim":
+        wait_ms = int(args.wait_ms)
+        if not 0 <= wait_ms <= LONG_POLL_MAX_MS:
+            raise BusCliError(f"--wait-ms must be an integer from 0 to {LONG_POLL_MAX_MS}", code="invalid_argument")
+        payload = {
+            "bus": args.bus,
+            "queue": args.queue,
+            "agent": args.agent,
+            "max": int(args.max),
+            "wait_ms": wait_ms,
+        }
+        if args.lease_s is not None:
+            payload["lease_s"] = int(args.lease_s)
+        if args.affinity_key:
+            payload["affinity_key"] = args.affinity_key
+        timeout = LONG_POLL_HTTP_TIMEOUT if wait_ms >= 1000 else HTTP_TIMEOUT
+        res, _ = _v1_call(conn["url"], conn["token"], "queue_claim", payload, timeout=timeout)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            claimed = res.get("items") or []
+            if not claimed:
+                print(f"No ready items in [{args.bus}/{args.queue}].")
+            for item in claimed:
+                if not isinstance(item, dict):
+                    continue
+                print(f"ITEM {_shown(item.get('id'))} lease={_shown(item.get('lease'))} attempts={item.get('attempts')}:")
+                for line in _shown(item.get("body", "")).split("\n"):
+                    print(f"  | {line}")
+        return 0
+
+    if action == "extend":
+        payload = {
+            "bus": args.bus,
+            "queue": args.queue,
+            "agent": args.agent,
+            "id": args.id,
+            "lease": args.lease,
+            "lease_s": int(args.lease_s),
+        }
+        res, _ = _v1_call(conn["url"], conn["token"], "queue_extend", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"Extended lease for {_shown(args.id)} by {int(args.lease_s)}s.")
+        return 0
+
+    if action == "ack":
+        payload = {
+            "bus": args.bus,
+            "queue": args.queue,
+            "agent": args.agent,
+            "id": args.id,
+            "lease": args.lease,
+        }
+        res, _ = _v1_call(conn["url"], conn["token"], "queue_ack", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"Acked {_shown(args.id)} on [{args.bus}/{args.queue}] (acked={res.get('acked')}).")
+        return 0
+
+    if action == "nack":
+        payload = {
+            "bus": args.bus,
+            "queue": args.queue,
+            "agent": args.agent,
+            "id": args.id,
+            "lease": args.lease,
+            "action": args.action,
+        }
+        if args.delay_ms is not None:
+            payload["delay_ms"] = int(args.delay_ms)
+        res, _ = _v1_call(conn["url"], conn["token"], "queue_nack", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"Nacked {_shown(args.id)} ({args.action}) -> state={_shown(res.get('state'))}.")
+        return 0
+
+    if action == "cancel":
+        ids = list(args.id or [])
+        cids = list(args.client_item_id or [])
+        tags = list(args.tag or [])
+        gkeys = list(args.group_key or [])
+        akeys = list(args.affinity_key or [])
+        if not (ids or cids or tags or gkeys or akeys):
+            raise BusCliError(
+                "at least one selector is required (--id, --client-item-id, --tag, --group-key, or --affinity-key)",
+                code="invalid_argument",
+            )
+        broad: list[str] = []
+        if tags:
+            broad.append(f"tags={tags}")
+        if gkeys:
+            broad.append(f"group_keys={gkeys}")
+        if akeys:
+            broad.append(f"affinity_keys={akeys}")
+        if broad and not args.yes:
+            raise BusCliError(
+                f"refusing broad queue cancel ({', '.join(broad)}) on [{args.bus}/{args.queue}] without --yes",
+                code="confirmation_required",
+            )
+        payload = {"bus": args.bus, "queue": args.queue}
+        if ids:
+            payload["ids"] = ids
+        if cids:
+            payload["client_item_ids"] = cids
+        if tags:
+            payload["tags"] = tags
+        if gkeys:
+            payload["group_keys"] = gkeys
+        if akeys:
+            payload["affinity_keys"] = akeys
+        if args.reason:
+            payload["reason"] = args.reason
+        res, _ = _v1_call(conn["url"], conn["token"], "queue_cancel", payload)
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            print(
+                f"Cancelled {res.get('cancelled', 0)} item(s) on [{args.bus}/{args.queue}] "
+                f"(ready={res.get('cancelled_ready', 0)}, claimed={res.get('cancelled_claimed', 0)})."
+            )
+        return 0
+
+    if action == "set-metadata":
+        meta_obj = _parse_json_input(
+            inline=args.metadata,
+            file_path=args.file,
+            use_stdin=bool(args.stdin),
+            limit=4096,
+            label="queue metadata",
+        )
+        if not isinstance(meta_obj, dict):
+            raise BusCliError("queue metadata must be a JSON object", code="invalid_argument")
+        res, _ = _v1_call(
+            conn["url"],
+            conn["token"],
+            "queue_set_metadata",
+            {"bus": args.bus, "queue": args.queue, "metadata": meta_obj},
+        )
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"Updated metadata on [{args.bus}/{args.queue}].")
+        return 0
+
+    raise BusCliError(f"unknown queue action: {action}", code="invalid_argument")
+
+
 def _cmd_leave(args: argparse.Namespace) -> int:
     conn, _ = _resolve_hub_for_agent(args.agent, args.hub)
     res, _ = _v1_call(conn["url"], conn["token"], "leave", {"agent": args.agent, "bus": args.bus})
@@ -1323,6 +2159,13 @@ def _cmd_retire(args: argparse.Namespace) -> int:
     else:
         print(f"Retired {args.agent}.")
     return 0
+
+
+def _add_message_input_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--stdin", action="store_true", help=f"Read UTF-8 message from stdin (max {MAX_MESSAGE_BYTES} bytes)")
+    p.add_argument("-F", "--file", help=f"Read UTF-8 message from file or '-' for stdin (max {MAX_MESSAGE_BYTES} bytes)")
+    p.add_argument("-m", "--message", dest="message_text", help="Message text as a flag (avoids trailing-flag ordering issues)")
+    p.add_argument("message", nargs="*", help="Message text (pass after --; place --json before --)")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1396,14 +2239,35 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--json", action="store_true", help="Print JSON output")
     p_reg.set_defaults(func=_cmd_register)
 
+    p_hb = sub.add_parser("heartbeat", help="Send a single one-shot liveness heartbeat for a registered agent")
+    p_hb.add_argument("--agent", required=True, help="Registered agent ID (a_...)")
+    p_hb.add_argument("--status", default="live", choices=("live", "queueable"), help="Reported status (default: live)")
+    p_hb.add_argument("--hub", help="Target hub origin or 'local'")
+    p_hb.add_argument("--json", action="store_true", help="Print JSON output")
+    p_hb.set_defaults(func=_cmd_heartbeat)
+
     p_lis = sub.add_parser("listen", help="Keep a direct/Antigravity agent Live and wait for incoming messages via v1.1 long-poll")
     p_lis.add_argument("--agent", required=True, help="Registered agent ID (a_...)")
-    p_lis.add_argument("--timeout", type=float, default=300.0, help="Seconds to wait before returning (default: 300)")
+    p_lis.add_argument("--timeout", type=float, default=300.0, help="Seconds to wait (default: 300; 0 = wait indefinitely)")
+    p_lis.add_argument("--drain", action="store_true", help="Drain all immediately queued messages in one wake")
+    p_lis.add_argument("--batch-ms", type=int, default=0, help=f"Coalesce simultaneous arrivals for up to N ms (0..{MAX_BATCH_MS})")
+    p_lis.add_argument("--takeover", action="store_true", help="Terminate and replace an existing listener holding the same agent lock")
     p_lis.add_argument("--allow-from", action="append", help="Only accept messages from broker-attested user/glob pattern")
     p_lis.add_argument("--no-ack", action="store_true", help="Leave leased messages unacknowledged for manual nl-bus ack")
     p_lis.add_argument("--hub", help="Target hub origin or 'local'")
     p_lis.add_argument("--json", action="store_true", help="Print JSON output")
     p_lis.set_defaults(func=_cmd_listen)
+
+    p_wat = sub.add_parser("watch", help="Continuously stream incoming messages (print-then-ack, single-consumer locked, parent-exit safe)")
+    p_wat.add_argument("--agent", required=True, help="Registered agent ID (a_...)")
+    p_wat.add_argument("--jsonl", action="store_true", help="Emit one NDJSON object per incoming message")
+    p_wat.add_argument("--json", action="store_true", help="Alias for --jsonl")
+    p_wat.add_argument("--takeover", action="store_true", help="Terminate and replace an existing listener holding the same agent lock")
+    p_wat.add_argument("--no-parent-check", action="store_true", help="Do not automatically exit if the parent process dies")
+    p_wat.add_argument("--allow-from", action="append", help="Only accept messages from broker-attested user/glob pattern")
+    p_wat.add_argument("--no-ack", action="store_true", help="Leave leased messages unacknowledged for manual nl-bus ack")
+    p_wat.add_argument("--hub", help="Target hub origin or 'local'")
+    p_wat.set_defaults(func=_cmd_watch)
 
     p_ack = sub.add_parser("ack", help="Acknowledge a leased message manually")
     p_ack.add_argument("--agent", required=True, help="Recipient agent ID")
@@ -1415,14 +2279,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ack.add_argument("--json", action="store_true", help="Print JSON output")
     p_ack.set_defaults(func=_cmd_ack)
 
-    p_snd = sub.add_parser("send", help="Send a message on a bus (and optionally wait for a reply)")
-    p_snd.add_argument("target", help="Recipient agent name or exact agent ID")
-    p_snd.add_argument("--bus", default="general", help="Bus name (default: general)")
+    p_snd = sub.add_parser("send", help="Send a message on a bus (single or multi-target send_batch; optionally wait for a reply)")
+    p_snd.add_argument("target", nargs="?", help="Recipient agent name/ID (comma-separated allowed; or pass --to)")
+    p_snd.add_argument("--to", action="append", help="Additional recipient(s) (repeatable or comma-separated; uses /v1 send_batch)")
+    p_snd.add_argument("--bus", help="Bus name (inferred from --from session if omitted; never defaults to general)")
     p_snd.add_argument("--from", dest="sender", help="Sender agent ID (required for direct/Antigravity agents)")
     p_snd.add_argument("--wait", type=float, default=0.0, help="Wait up to N seconds for a reply in the same conversation")
     p_snd.add_argument("--hub", help="Target hub origin or 'local'")
-    p_snd.add_argument("--json", action="store_true", help="Print JSON output")
-    p_snd.add_argument("message", nargs="+", help="Message text (pass after --)")
+    p_snd.add_argument("--json", action="store_true", help="Print JSON output (place before --)")
+    _add_message_input_args(p_snd)
     p_snd.set_defaults(func=_cmd_send)
 
     p_rep = sub.add_parser("reply", help="Reply to a received message in its fixed conversation")
@@ -1430,9 +2295,152 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--from", dest="sender", help="Recipient agent ID (required for direct/Antigravity agents)")
     p_rep.add_argument("--request-id", help="Optional idempotency key for safe retries")
     p_rep.add_argument("--hub", help="Target hub origin or 'local'")
-    p_rep.add_argument("--json", action="store_true", help="Print JSON output")
-    p_rep.add_argument("message", nargs="+", help="Reply text (pass after --)")
+    p_rep.add_argument("--json", action="store_true", help="Print JSON output (place before --)")
+    _add_message_input_args(p_rep)
     p_rep.set_defaults(func=_cmd_reply)
+
+    p_acl = sub.add_parser("acl", help="Inspect bus ACL summary and acl_version (/v1 bus_acl_summary)")
+    p_acl.add_argument("bus", help="Bus name")
+    p_acl.add_argument("--hub", help="Target hub origin or 'local'")
+    p_acl.add_argument("--json", action="store_true", help="Print JSON output")
+    p_acl.set_defaults(func=_cmd_acl)
+
+    p_topo = sub.add_parser("topology", help="Inspect or manage Switchboard routing topology policies")
+    topo_sub = p_topo.add_subparsers(dest="topo_action", required=True)
+
+    p_tg = topo_sub.add_parser("get", help="Fetch active Switchboard topology for a bus or swarm")
+    p_tg.add_argument("--bus", required=True, help="Bus name")
+    p_tg.add_argument("--swarm", help="Optional swarm_id scope")
+    p_tg.add_argument("--hub", help="Target hub origin or 'local'")
+    p_tg.add_argument("--json", action="store_true", help="Print JSON output")
+    p_tg.set_defaults(func=_cmd_topology)
+
+    p_tp = topo_sub.add_parser("put", help="Update Switchboard topology (requires --if-version CAS guard)")
+    p_tp.add_argument("--bus", required=True, help="Bus name")
+    p_tp.add_argument("--swarm", help="Optional swarm_id scope")
+    p_tp.add_argument("--if-version", type=int, required=True, help="Expected current version (0 for initial policy)")
+    p_tp.add_argument("-F", "--file", help="Path to topology JSON spec file (or '-' for stdin)")
+    p_tp.add_argument("--stdin", action="store_true", help="Read topology JSON spec from stdin")
+    p_tp.add_argument("--draft", action="store_true", help="Store without activating")
+    p_tp.add_argument("--hub", help="Target hub origin or 'local'")
+    p_tp.add_argument("--json", action="store_true", help="Print JSON output")
+    p_tp.set_defaults(func=_cmd_topology)
+
+    p_tc = topo_sub.add_parser("clear", help="Clear active Switchboard topology (requires --if-version CAS guard)")
+    p_tc.add_argument("--bus", required=True, help="Bus name")
+    p_tc.add_argument("--swarm", help="Optional swarm_id scope")
+    p_tc.add_argument("--if-version", type=int, required=True, help="Expected current version")
+    p_tc.add_argument("--hub", help="Target hub origin or 'local'")
+    p_tc.add_argument("--json", action="store_true", help="Print JSON output")
+    p_tc.set_defaults(func=_cmd_topology)
+
+    p_q = sub.add_parser("queue", help="Create, inspect, enqueue, claim, ack, nack, and cancel competing-consumer WorkQueues")
+    q_sub = p_q.add_subparsers(dest="queue_action", required=True)
+
+    p_ql = q_sub.add_parser("list", help="List visible WorkQueues and item depth stats on a bus")
+    p_ql.add_argument("--bus", required=True, help="Bus name")
+    p_ql.add_argument("--swarm", help="Optional swarm_id filter")
+    p_ql.add_argument("--hub", help="Target hub origin or 'local'")
+    p_ql.add_argument("--json", action="store_true", help="Print JSON output")
+    p_ql.set_defaults(func=_cmd_queue)
+
+    p_qc = q_sub.add_parser("create", help="Create or fetch a WorkQueue on a private/group bus")
+    p_qc.add_argument("--bus", required=True, help="Bus name")
+    p_qc.add_argument("--name", required=True, help="Queue name")
+    p_qc.add_argument("--mode", default="unordered", choices=("unordered", "group_fifo"))
+    p_qc.add_argument("--shared", action="store_true", help="Allow all granted bus members to put/claim on this queue")
+    p_qc.add_argument("--swarm", help="Optional swarm_id scope (cannot be combined with --shared)")
+    p_qc.add_argument("--visibility-s", type=int, default=120, help="Default claim lease visibility seconds (5..3600)")
+    p_qc.add_argument("--max-attempts", type=int, default=3, help="Max claim attempts before dead-letter (1..100)")
+    p_qc.add_argument("--dlq", help="Optional dead-letter queue name")
+    p_qc.add_argument("--metadata", help="Optional JSON object metadata")
+    p_qc.add_argument("--hub", help="Target hub origin or 'local'")
+    p_qc.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qc.set_defaults(func=_cmd_queue)
+
+    p_qp = q_sub.add_parser("put", help="Enqueue one item into a WorkQueue")
+    p_qp.add_argument("--bus", required=True, help="Bus name")
+    p_qp.add_argument("--queue", required=True, help="Queue name or q_... id")
+    p_qp.add_argument("--sender", help="Optional sender agent ID for Switchboard attribution")
+    p_qp.add_argument("--id", help="Optional client_item_id for idempotent enqueue")
+    p_qp.add_argument("--group-key", help="Optional group_fifo ordering key")
+    p_qp.add_argument("--affinity-key", help="Optional prefix-cache affinity key")
+    p_qp.add_argument("--tag", help="Optional cancellation/grouping tag")
+    p_qp.add_argument("--delay-s", type=float, help="Optional delivery delay seconds (0..86400)")
+    p_qp.add_argument("--expected-acl-version", type=int, help="Optional bus acl_version CAS guard")
+    p_qp.add_argument("--hub", help="Target hub origin or 'local'")
+    p_qp.add_argument("--json", action="store_true", help="Print JSON output (place before --)")
+    _add_message_input_args(p_qp)
+    p_qp.set_defaults(func=_cmd_queue)
+
+    p_qcl = q_sub.add_parser("claim", help="Claim up to N ready items from a WorkQueue")
+    p_qcl.add_argument("--bus", required=True, help="Bus name")
+    p_qcl.add_argument("--queue", required=True, help="Queue name or q_... id")
+    p_qcl.add_argument("--agent", required=True, help="Consumer agent ID (a_...)")
+    p_qcl.add_argument("--max", type=int, default=1, help="Max items to claim (default: 1)")
+    p_qcl.add_argument("--lease-s", type=int, help="Claim lease duration seconds")
+    p_qcl.add_argument("--wait-ms", type=int, default=0, help=f"Long-poll wait ms (0..{LONG_POLL_MAX_MS})")
+    p_qcl.add_argument("--affinity-key", help="Preferred affinity_key")
+    p_qcl.add_argument("--hub", help="Target hub origin or 'local'")
+    p_qcl.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qcl.set_defaults(func=_cmd_queue)
+
+    p_qex = q_sub.add_parser("extend", help="Extend the visibility lease of a claimed queue item")
+    p_qex.add_argument("--bus", required=True, help="Bus name")
+    p_qex.add_argument("--queue", required=True, help="Queue name or q_... id")
+    p_qex.add_argument("--agent", required=True, help="Consumer agent ID (a_...)")
+    p_qex.add_argument("--id", required=True, help="Queue item ID (qi_...)")
+    p_qex.add_argument("--lease", required=True, help="Active lease token")
+    p_qex.add_argument("--lease-s", type=int, required=True, help="New visibility lease duration seconds")
+    p_qex.add_argument("--hub", help="Target hub origin or 'local'")
+    p_qex.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qex.set_defaults(func=_cmd_queue)
+
+    p_qa = q_sub.add_parser("ack", help="Acknowledge completion of a claimed queue item")
+    p_qa.add_argument("--bus", required=True, help="Bus name")
+    p_qa.add_argument("--queue", required=True, help="Queue name or q_... id")
+    p_qa.add_argument("--agent", required=True, help="Consumer agent ID (a_...)")
+    p_qa.add_argument("--id", required=True, help="Queue item ID (qi_...)")
+    p_qa.add_argument("--lease", required=True, help="Active lease token")
+    p_qa.add_argument("--hub", help="Target hub origin or 'local'")
+    p_qa.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qa.set_defaults(func=_cmd_queue)
+
+    p_qn = q_sub.add_parser("nack", help="Release, delay, or dead-letter a claimed queue item")
+    p_qn.add_argument("--bus", required=True, help="Bus name")
+    p_qn.add_argument("--queue", required=True, help="Queue name or q_... id")
+    p_qn.add_argument("--agent", required=True, help="Consumer agent ID (a_...)")
+    p_qn.add_argument("--id", required=True, help="Queue item ID (qi_...)")
+    p_qn.add_argument("--lease", required=True, help="Active lease token")
+    p_qn.add_argument("--action", default="requeue", choices=("requeue", "delay", "dead"))
+    p_qn.add_argument("--delay-ms", type=int, help="Delay milliseconds when --action delay")
+    p_qn.add_argument("--hub", help="Target hub origin or 'local'")
+    p_qn.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qn.set_defaults(func=_cmd_queue)
+
+    p_qcan = q_sub.add_parser("cancel", help="Cancel queued/claimed items by ID or broad selector (--yes required for broad selectors)")
+    p_qcan.add_argument("--bus", required=True, help="Bus name")
+    p_qcan.add_argument("--queue", required=True, help="Queue name or q_... id")
+    p_qcan.add_argument("--id", action="append", help="Queue item ID (qi_..., repeatable)")
+    p_qcan.add_argument("--client-item-id", action="append", help="Client item ID (repeatable)")
+    p_qcan.add_argument("--tag", action="append", help="Tag selector (broad — requires --yes, repeatable)")
+    p_qcan.add_argument("--group-key", action="append", help="Group key selector (broad — requires --yes, repeatable)")
+    p_qcan.add_argument("--affinity-key", action="append", help="Affinity key selector (broad — requires --yes, repeatable)")
+    p_qcan.add_argument("--reason", help="Optional cancellation reason")
+    p_qcan.add_argument("--yes", action="store_true", help="Confirm broad selector cancellation (--tag/--group-key/--affinity-key)")
+    p_qcan.add_argument("--hub", help="Target hub origin or 'local'")
+    p_qcan.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qcan.set_defaults(func=_cmd_queue)
+
+    p_qm = q_sub.add_parser("set-metadata", help="Update queue metadata JSON")
+    p_qm.add_argument("--bus", required=True, help="Bus name")
+    p_qm.add_argument("--queue", required=True, help="Queue name or q_... id")
+    p_qm.add_argument("--metadata", help="Inline JSON object metadata")
+    p_qm.add_argument("-F", "--file", help="Path to JSON metadata file (or '-' for stdin)")
+    p_qm.add_argument("--stdin", action="store_true", help="Read JSON metadata from stdin")
+    p_qm.add_argument("--hub", help="Target hub origin or 'local'")
+    p_qm.add_argument("--json", action="store_true", help="Print JSON output")
+    p_qm.set_defaults(func=_cmd_queue)
 
     p_lv = sub.add_parser("leave", help="Leave one bus while keeping the agent registration")
     p_lv.add_argument("--agent", required=True, help="Agent ID")
@@ -1451,13 +2459,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
+    args._raw_argv = raw_argv
     try:
         return int(args.func(args))
     except BusCliError as exc:
-        if getattr(args, "json", False):
-            _print_json({"ok": False, "error": str(exc), "code": exc.code})
+        if getattr(args, "json", False) or getattr(args, "jsonl", False):
+            _print_json({"ok": False, "error": str(exc), "code": exc.code, **exc.extra})
         else:
             print(f"nl-bus: {exc}", file=sys.stderr)
         return 1
