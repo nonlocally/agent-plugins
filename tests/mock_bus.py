@@ -407,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
                     "bus": str(body.get("bus") or "research"),
                     "user": str(body.get("user") or "ada"),
                     "invite": "inv_minted_by_cli_987654",
-                    "expires_at": time.time() + float(body.get("ttl_seconds") or 3600),
+                    "expires_at": time.time() + float(body.get("ttl") or 3600),
                 },
             )
         elif op == "register":

@@ -60,9 +60,11 @@ nl-bus login [--bus <bus-name>] [--device <label>] [--open]
   a single-use `commbus1.` invite.
 - **Workshop / guest event code:** A bus owner can mint a time-limited code under
   **Access → Event join codes**; guests do not need a `mit.nonlocally.org` account.
-- **Machine-to-machine from an already-enrolled box:** When this device has invite permission on a
-  bus, `nl-bus invite --bus <bus-name>` prints a bare `commbus1.` token suitable for piping over SSH:
-  `nl-bus invite --bus <bus-name> | ssh other-box '~/.local/bin/nl-bus connect --invite-stdin'`.
+- **Admin / local-hub invite piping:** On a hub where this device holds an admin credential (such as
+  a local broker), `nl-bus invite --bus <bus-name>` prints a bare `commbus1.` token suitable for
+  piping over SSH (`nl-bus invite --bus <bus-name> | ssh other-box '~/.local/bin/nl-bus connect --invite-stdin'`).
+  On `https://bus.nonlocally.org`, standard device tokens cannot mint invites — run `nl-bus login`
+  directly on each new machine (including over SSH) and approve once in your browser.
 
 Always redeem invite/event codes privately via stdin — **never pass invite codes as CLI arguments,
 echo them, or paste them into chat or issues**:

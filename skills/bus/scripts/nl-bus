@@ -771,7 +771,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
 
 def _cmd_invite(args: argparse.Namespace) -> int:
     conn = _get_connection(args.hub)
-    payload: dict[str, Any] = {"bus": args.bus, "ttl_seconds": int(args.ttl)}
+    payload: dict[str, Any] = {"bus": args.bus, "ttl": int(args.ttl)}
     if args.user:
         payload["user"] = args.user
     res, _ = _v1_call(conn["url"], conn["token"], "invite", payload)
