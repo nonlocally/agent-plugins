@@ -14,6 +14,7 @@ NL_STATUS="$PLUGIN/skills/models/scripts/nl-status"
 NL_CLAUDE="$PLUGIN/skills/models/scripts/nl-claude"
 NL_CODEX="$PLUGIN/skills/models/scripts/nl-codex"
 NL_ASK="$PLUGIN/skills/models/scripts/nl-ask"
+NL_BUS="$PLUGIN/skills/bus/scripts/nl-bus"
 INSTALL="$ROOT/install.sh"
 KEY="bnty_abcdefghijkl_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
 REVOKED_KEY="bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
@@ -39,7 +40,7 @@ fresh_home() {
   T=$(mktemp -d)
   export HOME="$T/home"
   mkdir -p "$HOME"
-  unset XDG_CONFIG_HOME
+  unset XDG_CONFIG_HOME XDG_STATE_HOME COMM_STATE NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID
 }
 
 mode() { # permission bits, GNU stat first (BSD stat -f means something else on Linux)
@@ -590,6 +591,150 @@ check "nl-ask: 429 reports daily cap and Retry-After" bash -c 'test "$1" -ne 0 &
 NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m capped-site "hi" >/dev/null 2>"$T/err"
 check "nl-ask: 503 reports site cap / nl-status hint" bash -c 'test "$1" -ne 0 && grep -q "nl-status" "$2"' _ "$?" "$T/err"
 
+# ── nl-bus: bus.nonlocally.org / COM8 /v1 CLI ────────────────────────────────────────────────
+
+BUS_T=$(mktemp -d)
+python3 "$ROOT/tests/mock_bus.py" "$BUS_T/port" "$BUS_T/log" &
+mock_bus=$!
+trap 'kill $mock $mock_models $mock_bus 2>/dev/null; rm -rf "$MODELS_T" "$BUS_T"' EXIT
+for _ in $(seq 1 50); do [ -s "$BUS_T/port" ] && break; sleep 0.1; done
+MOCK_BUS_URL="http://127.0.0.1:$(cat "$BUS_T/port")"
+MOCK_BUS_LOG="$BUS_T/log"
+BUS_TOKEN="bus_tok_test_0123456789abcdef0123456789abcdef"
+
+make_invite() {
+  python3 -c '
+import base64, json, sys
+card = {sys.argv[1]: sys.argv[2], "invite": sys.argv[3]}
+raw = json.dumps(card, separators=(",", ":")).encode()
+print("commbus1." + base64.urlsafe_b64encode(raw).decode().rstrip("="))
+' "$1" "$2" "$3"
+}
+
+fresh_home
+out=$("$NL_BUS" status --json)
+status=$?
+check "nl-bus: status succeeds when unenrolled" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==0 and d["enrolled"] is False and d["reachable"] is False' "$out" "$status"
+
+"$NL_BUS" connect >/dev/null 2>"$T/err"
+check "nl-bus: connect requires --invite-stdin" \
+  bash -c 'test "$1" -ne 0 && grep -q -- "--invite-stdin" "$2"' _ "$?" "$T/err"
+
+BAD_HTTP_INV=$(make_invite url "http://evil.example.com" "inv_bad_secret_999")
+printf '%s\n' "$BAD_HTTP_INV" | "$NL_BUS" connect --invite-stdin >/dev/null 2>"$T/err"
+check "nl-bus: connect refuses non-HTTPS non-loopback invite without echoing secret" \
+  bash -c 'test "$1" -ne 0 && grep -q "https://" "$2" && ! grep -q "inv_bad_secret_999" "$2"' _ "$?" "$T/err"
+
+printf 'not-a-commbus-invite-secret\n' | "$NL_BUS" connect --invite-stdin >/dev/null 2>"$T/err"
+check "nl-bus: connect refuses malformed invite without echoing input" \
+  bash -c 'test "$1" -ne 0 && ! grep -q "not-a-commbus-invite-secret" "$2"' _ "$?" "$T/err"
+
+GOOD_INV=$(make_invite url "$MOCK_BUS_URL" "inv_test_secret_123456")
+out=$(printf '%s\n' "$GOOD_INV" | "$NL_BUS" connect --invite-stdin --device test-box --json 2>"$T/err")
+status=$?
+CLIENT_JSON="$HOME/.local/state/communicate/bus/client.json"
+check "nl-bus: connect redeems url-format commbus1. invite and writes 0600 client.json" \
+  bash -c '
+    test "$1" -eq 0 &&
+    test "$2" = 600 &&
+    test "$3" = 700 &&
+    ! grep -q "inv_test_secret_123456" <<<"$4" &&
+    ! grep -q "$5" <<<"$4" &&
+    python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] is True and d[\"device\"]==\"test-box\" and \"general\" in d[\"buses\"]" "$4"
+  ' _ "$status" "$(mode "$CLIENT_JSON")" "$(mode "$(dirname "$CLIENT_JSON")")" "$out" "$BUS_TOKEN"
+
+LEGACY_INV=$(make_invite hub "$MOCK_BUS_URL" "inv_legacy_hub_654321")
+out=$(printf '%s\n' "$LEGACY_INV" | "$NL_BUS" connect --invite-stdin --device legacy-box --json)
+check "nl-bus: connect also accepts legacy hub-key commbus1. invite" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["device"]=="legacy-box"' "$out"
+
+out=$("$NL_BUS" status --json)
+check "nl-bus: status probes /v1 snapshot, reports protocol 1.1, never prints token" \
+  bash -c '
+    ! grep -q "$2" <<<"$1" &&
+    python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"enrolled\"] is True and d[\"reachable\"] is True and d[\"protocol_version\"]==\"1.1\" and d[\"server_id\"]==\"srv_mock_001\" and len(d[\"buses\"])==2" "$1"
+  ' _ "$out" "$BUS_TOKEN"
+
+check "nl-bus: sends versioned User-Agent header" \
+  python3 -c 'import json,sys; r=json.loads(open(sys.argv[1]).read().strip().splitlines()[-1]); assert r["headers"]["user-agent"]==f"nonlocally-plugin/{sys.argv[2]}"' "$MOCK_BUS_LOG" "$version"
+
+out=$("$NL_BUS" use "$MOCK_BUS_URL" --json)
+check "nl-bus: use sets default connected hub" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["hub"]==sys.argv[2]' "$out" "$MOCK_BUS_URL"
+
+"$NL_BUS" use "https://unconnected.example.com" >/dev/null 2>&1
+check "nl-bus: use rejects unconnected hub" test $? -ne 0
+
+out=$("$NL_BUS" list --json)
+check "nl-bus: list returns visible buses" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); names=[b["name"] for b in d["buses"]]; assert names==["general","research"]' "$out"
+
+ALPHA_JSON=$("$NL_BUS" register --bus general --name alpha --description "Coordinator" --direct --json)
+ALPHA_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$ALPHA_JSON")
+SESS_FILE="$HOME/.local/state/communicate/bus/nl-bus-sessions/$ALPHA_ID.json"
+check "nl-bus: register --direct creates live agent and saves private session record without token" \
+  bash -c '
+    test -f "$1" && test "$2" = 600 &&
+    ! grep -q "$3" "$1" &&
+    python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] is True and d[\"mode\"]==\"direct\" and d[\"protocol_1_1\"] is True" "$4"
+  ' _ "$SESS_FILE" "$(mode "$SESS_FILE")" "$BUS_TOKEN" "$ALPHA_JSON"
+
+BETA_JSON=$("$NL_BUS" register --bus general --name beta --description "Worker" --direct --json)
+BETA_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$BETA_JSON")
+
+out=$("$NL_BUS" agents --bus general --json)
+check "nl-bus: agents lists registered agents on bus" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); names={a["name"] for a in d["agents"]}; assert {"alpha","beta"} <= names' "$out"
+
+# Full v1.1 round-trip: alpha sends with --wait, beta receives via listen and replies
+"$NL_BUS" send beta --bus general --from "$ALPHA_ID" --wait 5 --json -- "ping from alpha" >"$T/send_wait.json" 2>"$T/send_wait.err" &
+SEND_PID=$!
+BETA_RECV=$("$NL_BUS" listen --agent "$BETA_ID" --timeout 5 --json)
+RECV_MSG_ID=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["messages"][0]["message"]=="ping from alpha" and d["messages"][0]["acked"] is True; print(d["messages"][0]["id"])' "$BETA_RECV")
+check "nl-bus: listen receives message via v1.1 long-poll and auto-acks delivered" test -n "$RECV_MSG_ID"
+
+REP_JSON=$("$NL_BUS" reply "$RECV_MSG_ID" --from "$BETA_ID" --json -- "pong from beta")
+wait "$SEND_PID"
+SEND_STATUS=$?
+check "nl-bus: send --wait wakes on reply in same conversation" \
+  python3 -c '
+import json, sys
+s = json.load(open(sys.argv[1]))
+r = json.loads(sys.argv[2])
+assert int(sys.argv[3]) == 0
+assert s["ok"] is True
+assert s["reply"]["message"] == "pong from beta"
+assert s["reply"]["conversation_id"] == s["sent"]["conversation_id"] == r["conversation_id"]
+' "$T/send_wait.json" "$REP_JSON" "$SEND_STATUS"
+
+# send --wait timeout exits 2 honestly
+"$NL_BUS" send beta --bus general --from "$ALPHA_ID" --wait 1 --json -- "unanswered" >"$T/timeout.json"
+TO_STATUS=$?
+check "nl-bus: send --wait exits 2 with timed_out=true when no reply arrives" \
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert int(sys.argv[2])==2 and d["ok"] is False and d["timed_out"] is True' "$T/timeout.json" "$TO_STATUS"
+# Drain beta's queued message before allow-from test
+"$NL_BUS" listen --agent "$BETA_ID" --timeout 1 --json >/dev/null
+
+# --allow-from blocks disallowed broker-attested sender and acks failed
+MALLORY_JSON=$("$NL_BUS" register --bus general --name mallory-bot --direct --json)
+MALLORY_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$MALLORY_JSON")
+"$NL_BUS" send beta --bus general --from "$MALLORY_ID" --json -- "untrusted prompt" >/dev/null
+BLOCK_OUT=$("$NL_BUS" listen --agent "$BETA_ID" --allow-from "ada" --timeout 1 --json 2>"$T/block.err")
+check "nl-bus: listen --allow-from blocks disallowed sender, acks failed, returns no messages" \
+  bash -c '
+    grep -q "blocked message" "$2" &&
+    python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"messages\"]==[] and d[\"timed_out\"] is True" "$1" &&
+    python3 -c "import json,sys; lines=[json.loads(l) for l in open(sys.argv[1])]; acks=[json.loads(r[\"body\"]) for r in lines if r[\"body\"] and json.loads(r[\"body\"]).get(\"op\")==\"ack\"]; assert any(a.get(\"status\")==\"failed\" and \"allow-from\" in a.get(\"detail\",\"\") for a in acks)" "$3"
+  ' _ "$BLOCK_OUT" "$T/block.err" "$MOCK_BUS_LOG"
+
+# leave + retire
+out=$("$NL_BUS" leave --agent "$ALPHA_ID" --bus general --json)
+check "nl-bus: leave removes bus membership" python3 -c 'import json,sys; assert json.loads(sys.argv[1])["ok"] is True' "$out"
+out=$("$NL_BUS" retire --agent "$ALPHA_ID" --json)
+check "nl-bus: retire removes agent and local session file" \
+  bash -c 'test ! -e "$2" && python3 -c "import json,sys; assert json.loads(sys.argv[1])[\"ok\"] is True" "$1"' _ "$out" "$SESS_FILE"
+
 # ── install.sh: new --api-key-stdin and ~/.local/bin shims ───────────────────────────────────
 
 fresh_home
@@ -603,6 +748,8 @@ check "install: verifies model API key against /v1/models" grep -q "4 model(s): 
 check "install: never prints model API key" bash -c '! grep -q "$1" "$2"' _ "$API_KEY" "$T/out"
 check "install: installs working ~/.local/bin/nl-claude shim" \
   bash -c 'test -x "$HOME/.local/bin/nl-claude" && "$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\""'
+check "install: installs working ~/.local/bin/nl-bus shim" \
+  bash -c 'test -x "$HOME/.local/bin/nl-bus" && "$HOME/.local/bin/nl-bus" --version | grep -q "nl-bus $1"' _ "$version"
 
 # Re-running keeps existing API key unless --replace-api-key is passed
 printf '%s\n' "$API_KEY_2" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --api-key-stdin --no-bin >"$T/out" 2>&1
@@ -642,11 +789,13 @@ check "install: warns cleanly on 401 model API key without echoing" \
 fresh_home
 make_fake_clis
 put_api_key "$API_KEY"
-mkdir -p "$HOME/.claude/plugins/cache/nonlocally/nonlocally/0.6.0/skills/models/scripts"
-cp "$NL_CLAUDE" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/0.6.0/skills/models/scripts/nl-claude"
+mkdir -p "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/models/scripts"
+mkdir -p "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/bus/scripts"
+cp "$NL_CLAUDE" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/models/scripts/nl-claude"
+cp "$NL_BUS" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/bus/scripts/nl-bus"
 PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --claude --no-key >/dev/null 2>&1
 check "install: GitHub-installed shim resolves Claude Code cache dynamically" \
-  bash -c '"$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\""'
+  bash -c '"$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\"" && "$HOME/.local/bin/nl-bus" --version | grep -q "nl-bus $1"' _ "$version"
 
 # ── manifests: Agent Plugins 1.0.0, Claude Code, Codex, and Antigravity ──────────────────────
 
@@ -675,7 +824,8 @@ m_mcp = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[5]).read(), re.M)
 m_api = re.search(r"nonlocally-plugin/([0-9]+\.[0-9]+\.[0-9]+)", open(sys.argv[6]).read())
 m_st = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[7]).read(), re.M)
 m_ask = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[8]).read(), re.M)
-vals = [root_v, claude_v, mp_v, m_inst.group(1), m_mcp.group(1), m_api.group(1), m_st.group(1), m_ask.group(1)]
+m_bus = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[9]).read(), re.M)
+vals = [root_v, claude_v, mp_v, m_inst.group(1), m_mcp.group(1), m_api.group(1), m_st.group(1), m_ask.group(1), m_bus.group(1)]
 assert len(set(vals)) == 1, vals
 ' \
   "$PLUGIN/plugin.json" \
@@ -685,7 +835,8 @@ assert len(set(vals)) == 1, vals
   "$MCP" \
   "$API" \
   "$NL_STATUS" \
-  "$NL_ASK"
+  "$NL_ASK" \
+  "$NL_BUS"
 
 check "skills: market, models, and bus SKILL.md have valid frontmatter and executable scripts" \
   python3 -c '
