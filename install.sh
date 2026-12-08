@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install the nonlocally agent plugin for Claude Code, Codex, and Antigravity (agy),
-# optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status), and guide
+# optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status, nl-bus), and guide
 # setup for your model API key (nlm_) and research market key (bnty_).
 #
 #   curl -fsSL https://market.nonlocally.org/install.sh | sh
@@ -18,7 +18,7 @@ case "$API_URL" in
 esac
 MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 MARKET_URL="${MARKET_URL%/}"
-VERSION="0.6.0"
+VERSION="0.7.0"
 
 want_claude=0
 want_codex=0
@@ -49,7 +49,7 @@ Usage: install.sh [options]
   --replace-key       Prompt to replace an existing market key
   --api-key-stdin     Read the model API key (nlm_) non-interactively from stdin
   --key-stdin         Read the market key (bnty_) non-interactively from stdin
-  --no-bin            Skip installing nl-claude/nl-codex/nl-ask/nl-status shims in ~/.local/bin
+  --no-bin            Skip installing nl-claude/nl-codex/nl-ask/nl-status/nl-bus shims in ~/.local/bin
   --from <path>       Install from a local repository checkout instead of GitHub
   -h, --help          Show this help
 EOF
@@ -173,7 +173,7 @@ install_agy() {
 [ "$want_codex" -eq 1 ] && install_codex
 [ "$want_agy" -eq 1 ] && install_agy
 
-# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status) ──────────────────
+# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, nl-bus) ──────────
 
 sh_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -185,19 +185,23 @@ install_shims() {
   pinned_literal=$(sh_quote "$from_dir")
   installed_bins=""
 
-  for name in nl-claude nl-codex nl-ask nl-status; do
+  for name in nl-claude nl-codex nl-ask nl-status nl-bus; do
     dest="$bin_dir/$name"
     if [ -e "$dest" ] && ! grep -q '^# managed by nonlocally/agent-plugins$' "$dest" 2>/dev/null; then
       echo "Note: leaving existing unmanaged command $dest untouched."
       continue
     fi
+    case "$name" in
+      nl-bus) script_rel="skills/bus/scripts/nl-bus" ;;
+      *) script_rel="skills/models/scripts/$name" ;;
+    esac
     tmp="$dest.new.$$"
     cat >"$tmp" <<EOF
 #!/bin/sh
 # managed by nonlocally/agent-plugins
 set -eu
 PINNED_DIR=$pinned_literal
-SCRIPT_REL="skills/models/scripts/$name"
+SCRIPT_REL="$script_rel"
 find_script() {
   for root in "\${NONLOCALLY_PLUGIN_DIR:-}" "\$PINNED_DIR" "\$HOME/.gemini/config/plugins/nonlocally" "\$HOME/.codex/plugins/nonlocally"; do
     if [ -n "\$root" ] && [ -x "\$root/\$SCRIPT_REL" ]; then
@@ -504,5 +508,5 @@ echo ""
 echo "Done! Installed nonlocally for: $clients_clean."
 echo "Start a new session (or run /mcp in Claude Code) to use:"
 echo "  • models — nl-claude / nl-codex / nl-ask / nl-status (mit.nonlocally.org)"
-echo "  • bus    — com8 setup & bus.nonlocally.org coordination"
+echo "  • bus    — nl-bus & com8 setup for bus.nonlocally.org coordination"
 echo "  • market — research.nonlocally.org Lean 4 contracts & TFT balance"
