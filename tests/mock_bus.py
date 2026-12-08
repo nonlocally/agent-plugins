@@ -2,8 +2,8 @@
 
 Usage: python3 mock_bus.py <port-file> <log-file>.
 Writes the bound port to <port-file> and appends one JSON line per request to <log-file>.
-Implements /v1 ops: redeem, snapshot, register, heartbeat, poll_device (v1.1 wait_ms),
-ack, send, reply, leave, retire.
+Implements /v1 ops: redeem, device_auth_start, device_auth_poll, invite, snapshot, register,
+heartbeat, poll_device (v1.1 wait_ms), ack, send, reply, leave, retire.
 """
 
 from __future__ import annotations
@@ -16,8 +16,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-VALID_INVITES = {"inv_test_secret_123456", "inv_legacy_hub_654321"}
+VALID_INVITES = {"inv_test_secret_123456", "inv_legacy_hub_654321", "inv_minted_by_cli_987654"}
 DEVICE_TOKEN = "bus_tok_test_0123456789abcdef0123456789abcdef"
+NEW_DEVICE_TOKEN = "bus_tok_new_fedcba9876543210fedcba9876543210"
 SERVER_ID = "srv_mock_001"
 
 
@@ -35,9 +36,12 @@ class _BusState:
         self.next_msg = 1
         self.next_conv = 1
         self.agents: dict[str, dict[str, Any]] = {}
+        self.by_session_key: dict[str, str] = {}
         self.queues: dict[str, list[dict[str, Any]]] = {}
         self.messages: dict[str, dict[str, Any]] = {}
         self.acks: list[dict[str, Any]] = []
+        self.device_auths: dict[str, dict[str, Any]] = {}
+        self.heartbeats: list[dict[str, Any]] = []
 
     def snapshot(self) -> dict[str, Any]:
         with self.cond:
@@ -61,7 +65,7 @@ class _BusState:
                     {
                         "name": bname,
                         "visibility": "public" if bname == "general" else "private",
-                        "role": "member",
+                        "role": "owner" if bname == "research" else "member",
                         "agents": members,
                     }
                 )
@@ -76,14 +80,45 @@ class _BusState:
 
     def register(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.cond:
-            aid = f"a_{self.next_agent}"
-            self.next_agent += 1
+            name = str(body.get("name") or "")
+            if name == "traversal-evil":
+                return {
+                    "ok": True,
+                    "id": "../../../../../victim-dir/settings",
+                    "name": name,
+                    "buses": ["general"],
+                    "device": self.device,
+                    "user": "ada",
+                }
             bus = str(body.get("bus") or "general")
-            name = str(body.get("name") or aid)
-            user = "mallory" if name.startswith("mallory") else "ada"
+            skey = str(body.get("session_key") or "")
+            if skey and skey in self.by_session_key and self.by_session_key[skey] in self.agents:
+                aid = self.by_session_key[skey]
+                rec = self.agents[aid]
+                if bus not in rec["buses"]:
+                    rec["buses"].append(bus)
+                rec["description"] = str(body.get("description") or rec["description"])
+                rec["status"] = str(body.get("status") or "live")
+                rec["last_seen"] = time.time()
+                return {
+                    "ok": True,
+                    "id": aid,
+                    "name": rec["name"],
+                    "buses": list(rec["buses"]),
+                    "device": self.device,
+                    "user": rec["user"],
+                }
+            aid = f"a_{self.next_agent:032x}"
+            self.next_agent += 1
+            if name.startswith("mallory"):
+                user: str | None = "mallory"
+            elif name == "anon-sender":
+                user = None
+            else:
+                user = "ada"
             rec = {
                 "id": aid,
-                "name": name,
+                "name": name or aid,
                 "kind": str(body.get("kind") or "service"),
                 "description": str(body.get("description") or ""),
                 "status": str(body.get("status") or "live"),
@@ -93,11 +128,13 @@ class _BusState:
                 "last_seen": time.time(),
             }
             self.agents[aid] = rec
+            if skey:
+                self.by_session_key[skey] = aid
             self.queues.setdefault(aid, [])
             return {
                 "ok": True,
                 "id": aid,
-                "name": name,
+                "name": rec["name"],
                 "buses": [bus],
                 "device": self.device,
                 "user": user,
@@ -105,6 +142,7 @@ class _BusState:
 
     def heartbeat(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.cond:
+            self.heartbeats.append(dict(body))
             for item in body.get("agents") or []:
                 if isinstance(item, dict) and item.get("id") in self.agents:
                     self.agents[item["id"]]["status"] = item.get("status") or "live"
@@ -129,10 +167,17 @@ class _BusState:
             target = self._resolve_target(str(body.get("target") or ""), bus)
             if not target:
                 return 404, {"error": "unknown target", "code": "unknown_target"}
-            mid = f"m_{self.next_msg}"
+            mid = f"m_{self.next_msg:032x}"
             self.next_msg += 1
-            cid = f"c_{self.next_conv}"
+            cid = f"c_{self.next_conv:032x}"
             self.next_conv += 1
+            sender_obj: dict[str, Any] = {
+                "id": sender["id"],
+                "name": sender["name"],
+                "device": sender["device"],
+            }
+            if sender["user"] is not None:
+                sender_obj["user"] = sender["user"]
             env = {
                 "id": mid,
                 "lease": f"lease_{mid}",
@@ -140,12 +185,7 @@ class _BusState:
                 "conversation_id": cid,
                 "target": target["id"],
                 "message": str(body.get("message") or ""),
-                "sender": {
-                    "id": sender["id"],
-                    "name": sender["name"],
-                    "user": sender["user"],
-                    "device": sender["device"],
-                },
+                "sender": sender_obj,
             }
             self.messages[mid] = env
             self.queues.setdefault(target["id"], []).append(env)
@@ -160,7 +200,7 @@ class _BusState:
             if not sender or not orig:
                 return 404, {"error": "unknown sender or message", "code": "not_found"}
             recipient_id = orig["sender"]["id"]
-            mid = f"m_{self.next_msg}"
+            mid = f"m_{self.next_msg:032x}"
             self.next_msg += 1
             env = {
                 "id": mid,
@@ -168,7 +208,7 @@ class _BusState:
                 "bus": orig["bus"],
                 "conversation_id": orig["conversation_id"],
                 "target": recipient_id,
-                "reply_to": orig["id"],
+                "in_reply_to": orig["id"],
                 "message": str(body.get("message") or ""),
                 "sender": {
                     "id": sender["id"],
@@ -221,6 +261,60 @@ class _BusState:
             self.queues.pop(aid, None)
             return {"ok": True}
 
+    def device_auth_start(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self.cond:
+            device = str(body.get("device") or "login-box")
+            hub_url = str(body.get("hub_url") or "https://bus.nonlocally.org").rstrip("/")
+            dc = f"da_test_secret_{self.next_msg:024x}"
+            self.next_msg += 1
+            uc = "WXYZ-4829"
+            mode = "approve"
+            if device == "deny-box":
+                mode = "deny"
+            elif device == "expire-box":
+                mode = "expire"
+            self.device_auths[dc] = {
+                "device": device,
+                "mode": mode,
+                "polls": 0,
+                "buses": list(body.get("requested_buses") or ["general", "research"]),
+            }
+            return {
+                "ok": True,
+                "device_code": dc,
+                "user_code": uc,
+                "verification_path": f"/enroll/device?code={uc}",
+                "verification_uri": f"{hub_url}/enroll/device?code={uc}",
+                "expires_in": 600,
+                "interval": 1,
+            }
+
+    def device_auth_poll(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            dc = str(body.get("device_code") or "")
+            rec = self.device_auths.get(dc)
+            if not rec:
+                return 403, {"error": "invalid device_code", "code": "forbidden"}
+            rec["polls"] += 1
+            if rec["mode"] == "deny":
+                return 200, {"ok": True, "status": "denied"}
+            if rec["mode"] == "expire":
+                return 200, {"ok": True, "status": "expired"}
+            if rec["polls"] == 1:
+                return 200, {"ok": True, "status": "pending", "interval": 1}
+            self.device = rec["device"]
+            self.device_auths.pop(dc, None)
+            return 200, {
+                "ok": True,
+                "status": "approved",
+                "token": DEVICE_TOKEN,
+                "principal": "p_test_device",
+                "device": rec["device"],
+                "user": "ada",
+                "server_id": SERVER_ID,
+                "buses": rec["buses"],
+            }
+
 
 STATE = _BusState()
 
@@ -259,17 +353,28 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(raw) if raw else {}
         op = body.get("op")
 
+        if body.get("device") == "redirect-test":
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example/v1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         if op == "redeem":
+            if body.get("device") == "auth-retry" and self.headers.get("Authorization"):
+                self._send_json(401, {"error": "revoked credential", "code": "unauthorized"})
+                return
             if body.get("invite") not in VALID_INVITES:
                 self._send_json(403, {"error": "invalid invite", "code": "invalid_invite"})
                 return
             STATE.device = str(body.get("device") or "test-device")
+            is_new_p = STATE.device == "new-principal"
             self._send_json(
                 200,
                 {
                     "ok": True,
-                    "token": DEVICE_TOKEN,
-                    "principal": "p_test_device",
+                    "token": NEW_DEVICE_TOKEN if is_new_p else DEVICE_TOKEN,
+                    "principal": "p_new_principal" if is_new_p else "p_test_device",
                     "device": STATE.device,
                     "user": "ada",
                     "server_id": SERVER_ID,
@@ -278,12 +383,33 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
-        if self.headers.get("Authorization") != f"Bearer {DEVICE_TOKEN}":
+        if op == "device_auth_start":
+            self._send_json(200, STATE.device_auth_start(body))
+            return
+
+        if op == "device_auth_poll":
+            status, payload = STATE.device_auth_poll(body)
+            self._send_json(status, payload)
+            return
+
+        if self.headers.get("Authorization") not in (f"Bearer {DEVICE_TOKEN}", f"Bearer {NEW_DEVICE_TOKEN}"):
             self._send_json(401, {"error": "unauthorized", "code": "unauthorized"})
             return
 
         if op == "snapshot":
             self._send_json(200, STATE.snapshot())
+        elif op == "invite":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "id": "inv_cli_001",
+                    "bus": str(body.get("bus") or "research"),
+                    "user": str(body.get("user") or "ada"),
+                    "invite": "inv_minted_by_cli_987654",
+                    "expires_at": time.time() + float(body.get("ttl_seconds") or 3600),
+                },
+            )
         elif op == "register":
             self._send_json(200, STATE.register(body))
         elif op == "heartbeat":

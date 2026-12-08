@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import fcntl
 import fnmatch
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -18,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +34,10 @@ LONG_POLL_MAX_MS = 25000
 POLL_V10_INTERVAL = 2.0
 HTTP_TIMEOUT = 15.0
 LONG_POLL_HTTP_TIMEOUT = 35.0
+MAX_TRANSIENT_RETRIES = 3
+AGENT_ID_RE = re.compile(r"a_[0-9a-f]{32}")
+TRANSIENT_STATUSES = frozenset((502, 503, 504))
+TRANSIENT_CODES = frozenset(("unreachable", "timeout", "unavailable"))
 
 
 class BusCliError(Exception):
@@ -56,8 +64,19 @@ def _state_root() -> Path:
     return base / "communicate"
 
 
-def _bus_dir() -> Path:
-    return _state_root() / "bus"
+def _bus_dir(*, create: bool = False) -> Path:
+    bdir = _state_root() / "bus"
+    if create:
+        bdir.mkdir(parents=True, exist_ok=True)
+    if bdir.exists() or bdir.is_symlink():
+        if bdir.is_symlink():
+            raise BusCliError("bus state directory must not be a symlink", code="unsafe_state")
+        st = bdir.stat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise BusCliError("bus state directory is not owned by the current user", code="unsafe_state")
+        if create:
+            os.chmod(bdir, 0o700)
+    return bdir
 
 
 def _client_json_path() -> Path:
@@ -66,6 +85,24 @@ def _client_json_path() -> Path:
 
 def _sessions_dir() -> Path:
     return _bus_dir() / "nl-bus-sessions"
+
+
+@contextlib.contextmanager
+def _locked(name: str) -> Iterator[None]:
+    bdir = _bus_dir(create=True)
+    lock_path = bdir / f"{name}.lock"
+    if lock_path.is_symlink():
+        raise BusCliError(f"refusing symlinked lock file {lock_path.name}", code="unsafe_state")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -77,13 +114,17 @@ def _read_json(path: Path, default: Any) -> Any:
 
 def _write_private_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        raise BusCliError("refusing to write inside a symlinked state directory", code="unsafe_state")
     os.chmod(path.parent, 0o700)
     tmp = path.with_name(f".{path.name}.new.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(value, handle, indent=2, sort_keys=True)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except Exception:
@@ -98,11 +139,14 @@ def _validate_hub_url(raw: str) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise BusCliError("hub URL must be a non-empty origin", code="invalid_url")
     cleaned = raw.strip().rstrip("/")
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        raise BusCliError("hub URL is malformed", code="invalid_url") from None
     host = (parsed.hostname or "").lower()
-    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    is_loopback = host in ("127.0.0.1", "::1")
     if parsed.scheme != "https" and not (parsed.scheme == "http" and is_loopback):
-        raise BusCliError("hub URL must use https:// (http:// is allowed only on loopback)", code="invalid_url")
+        raise BusCliError("hub URL must use https:// (http:// is allowed only on 127.0.0.1 or ::1)", code="invalid_url")
     if not parsed.netloc or parsed.username is not None or parsed.password is not None:
         raise BusCliError("hub URL must not contain userinfo", code="invalid_url")
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
@@ -170,8 +214,8 @@ def _get_connection(hub: str | None, *, require_enrolled: bool = True) -> dict[s
         return {"url": target_url or DEFAULT_HOSTED_HUB, "token": None}
     wanted = target_url or DEFAULT_HOSTED_HUB
     raise BusCliError(
-        f"device is not enrolled on {wanted}. Sign in at {DEFAULT_HOSTED_HUB} (Enrol) to copy a "
-        "one-time invite and run: pbpaste | nl-bus connect --invite-stdin",
+        f"device is not enrolled on {wanted}. Run 'nl-bus login' for one-click browser approval, "
+        f"or sign in at {DEFAULT_HOSTED_HUB} (Enroll) and run: pbpaste | nl-bus connect --invite-stdin",
         code="not_enrolled",
     )
 
@@ -226,6 +270,10 @@ def _v1_call(
         raise BusCliError(f"request to {url} timed out", code="timeout") from None
 
 
+def _is_transient_error(exc: BusCliError) -> bool:
+    return exc.code in TRANSIENT_CODES or (exc.status in TRANSIENT_STATUSES)
+
+
 def _supports_v11(headers: dict[str, str]) -> bool:
     proto = headers.get("x-bus-protocol", "").strip()
     if not proto:
@@ -265,21 +313,106 @@ def _native_com8_session() -> bool:
     )
 
 
+def _session_path(agent_id: str) -> Path:
+    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
+        raise BusCliError("agent ids must be a_ followed by 32 lowercase hex characters", code="invalid_argument")
+    return _sessions_dir() / f"{agent_id}.json"
+
+
 def _save_session_record(agent_id: str, record: dict[str, Any]) -> None:
     safe = {k: v for k, v in record.items() if k != "token"}
-    _write_private_json(_sessions_dir() / f"{agent_id}.json", safe)
+    _write_private_json(_session_path(agent_id), safe)
 
 
 def _load_session_record(agent_id: str) -> dict[str, Any] | None:
-    rec = _read_json(_sessions_dir() / f"{agent_id}.json", None)
+    rec = _read_json(_session_path(agent_id), None)
     return rec if isinstance(rec, dict) else None
 
 
 def _remove_session_record(agent_id: str) -> None:
     try:
-        (_sessions_dir() / f"{agent_id}.json").unlink(missing_ok=True)
+        _session_path(agent_id).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _find_saved_session_key(hub: str, bus: str, name: str) -> str | None:
+    sdir = _sessions_dir()
+    if not sdir.is_dir() or sdir.is_symlink():
+        return None
+    for child in sorted(sdir.iterdir()):
+        if not child.name.endswith(".json"):
+            continue
+        rec = _read_json(child, None)
+        if (
+            isinstance(rec, dict)
+            and rec.get("hub") == hub
+            and rec.get("bus") == bus
+            and rec.get("name") == name
+            and isinstance(rec.get("session_key"), str)
+            and rec["session_key"]
+        ):
+            return str(rec["session_key"])
+    return None
+
+
+def _save_enrollment_connection(
+    hub_url: str,
+    res: dict[str, Any],
+    *,
+    make_default: bool,
+) -> dict[str, Any]:
+    token = res.get("token")
+    principal = res.get("principal")
+    if not isinstance(token, str) or not isinstance(principal, str):
+        raise BusCliError("hub enrollment response missing credential fields", code="bad_response")
+
+    previous_principal: str | None = None
+    with _locked("client"):
+        cfg = _load_config()
+        existing = cfg["connections"].get(hub_url)
+        if isinstance(existing, dict) and isinstance(existing.get("principal"), str):
+            previous_principal = existing["principal"]
+        conn_record: dict[str, Any] = {
+            "url": hub_url,
+            "token": token,
+            "principal": principal,
+            "local": bool(existing.get("local")) if isinstance(existing, dict) else False,
+        }
+        if isinstance(res.get("server_id"), str) and res["server_id"]:
+            conn_record["server_id"] = res["server_id"]
+        if isinstance(res.get("user"), str) and res["user"]:
+            conn_record["user"] = res["user"]
+            if res["user"].startswith("guest-"):
+                prior = (
+                    existing.get("event_buses")
+                    if isinstance(existing, dict) and isinstance(existing.get("event_buses"), list)
+                    else []
+                )
+                conn_record["event_buses"] = sorted(set(prior) | set(res.get("buses") or []))
+        cfg["connections"][hub_url] = conn_record
+        if make_default:
+            cfg["default"] = hub_url
+        _write_private_json(_client_json_path(), cfg)
+
+    if previous_principal and previous_principal != principal:
+        with _locked("registrations"):
+            reg_path = _bus_dir() / "registrations.json"
+            regs = _read_json(reg_path, None)
+            if isinstance(regs, dict):
+                kept = {k: v for k, v in regs.items() if not (isinstance(v, dict) and v.get("url") == hub_url)}
+                if len(kept) != len(regs):
+                    _write_private_json(reg_path, kept)
+
+    return {
+        "ok": True,
+        "hub": hub_url,
+        "device": res.get("device"),
+        "user": res.get("user"),
+        "principal": principal,
+        "server_id": res.get("server_id"),
+        "buses": res.get("buses") or [],
+    }
 
 
 def _parse_allow_from(raw_values: list[str] | None) -> list[str]:
@@ -310,6 +443,24 @@ def _sender_allowed(patterns: list[str], envelope: dict[str, Any]) -> bool:
     return any(fnmatch.fnmatchcase(user, pat) for pat in patterns)
 
 
+def _shown(value: Any) -> str:
+    text = value if isinstance(value, str) else ("" if value is None else str(value))
+    return "".join(
+        ch if ch == "\n" or not (ord(ch) < 32 or 127 <= ord(ch) < 160) else f"\\x{ord(ch):02x}" for ch in text
+    )
+
+
+def _print_envelope(label: str, env: dict[str, Any]) -> None:
+    s = env.get("sender") if isinstance(env.get("sender"), dict) else {}
+    head = (
+        f"{label} {env.get('id')} on [{env.get('bus')}] from {s.get('name')} "
+        f"({s.get('user')}@{s.get('device')}, attested):"
+    )
+    print(_shown(head).replace("\n", " "))
+    for line in _shown(env.get("message", "")).split("\n"):
+        print(f"  | {line}")
+
+
 def _print_json(obj: Any) -> None:
     print(json.dumps(obj, indent=2))
 
@@ -333,6 +484,22 @@ def _decode_invite(raw_code: str) -> tuple[str, str]:
         raise
     except Exception:
         raise BusCliError("invalid commbus1 invitation code", code="invalid_invite") from None
+
+
+def _encode_invite(hub_url: str, secret: str) -> str:
+    origin = _validate_hub_url(hub_url)
+    raw = json.dumps({"url": origin, "invite": secret}, separators=(",", ":")).encode("utf-8")
+    return "commbus1." + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _maybe_open_browser(url: str) -> None:
+    opener = "open" if platform.system() == "Darwin" else ("xdg-open" if shutil.which("xdg-open") else None)
+    if not opener or not shutil.which(opener):
+        return
+    try:
+        subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -404,8 +571,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(f"nl-bus {VERSION}  |  com8: {com8_version or ('installed' if com8_path else 'not installed')}")
         print(f"hub: {hub_url}  (default: {cfg.get('default') or 'none'})")
         if not enrolled:
-            print(f"status: not enrolled — sign in at {DEFAULT_HOSTED_HUB} (Enrol) and run:")
-            print("        pbpaste | nl-bus connect --invite-stdin")
+            print("status: not enrolled — run 'nl-bus login' for one-click browser approval,")
+            print(f"        or sign in at {DEFAULT_HOSTED_HUB} (Enroll) and run: pbpaste | nl-bus connect --invite-stdin")
         elif out["reachable"]:
             proto = f"protocol {out['protocol_version']}" if out["protocol_version"] else "protocol 1.0"
             print(
@@ -422,6 +589,134 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if target_url and enrolled and not out["reachable"]:
         return 1
     return 0
+
+
+def _cmd_login(args: argparse.Namespace) -> int:
+    cfg = _load_config()
+    raw_hub = args.hub or os.environ.get("NONLOCALLY_BUS_URL", "").strip() or DEFAULT_HOSTED_HUB
+    hub_url = _canonical_hub(cfg, _validate_hub_url(raw_hub))
+    existing = cfg["connections"].get(hub_url)
+    existing_token = existing.get("token") if isinstance(existing, dict) and isinstance(existing.get("token"), str) else None
+    device_name = (args.device or _default_device_name()).strip()[:128] or "device"
+    metadata = _device_metadata()
+    requested_buses: list[str] = []
+    for item in args.bus or []:
+        for part in item.split(","):
+            b = part.strip()
+            if b and b not in requested_buses:
+                requested_buses.append(b)
+
+    payload: dict[str, Any] = {
+        "device": device_name,
+        "device_metadata": metadata,
+        "requested_buses": requested_buses,
+        "hub_url": hub_url,
+    }
+    used_token: str | None = existing_token
+    try:
+        started, _ = _v1_call(hub_url, used_token, "device_auth_start", payload)
+    except BusCliError as exc:
+        if exc.code != "unauthorized" or not used_token:
+            raise
+        used_token = None
+        started, _ = _v1_call(hub_url, None, "device_auth_start", payload)
+
+    device_code = started.get("device_code")
+    user_code = started.get("user_code")
+    if not isinstance(device_code, str) or not isinstance(user_code, str):
+        raise BusCliError("hub device_auth_start response missing required fields", code="bad_response")
+    verification_uri = started.get("verification_uri")
+    if not isinstance(verification_uri, str) or not verification_uri.startswith(hub_url):
+        verification_uri = f"{hub_url}/enroll/device?code={urllib.parse.quote(user_code)}"
+    expires_in = int(started.get("expires_in") or 600)
+    interval = max(1.0, float(started.get("interval") or 2.0))
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "event": "authorization_required",
+                    "hub": hub_url,
+                    "device": device_name,
+                    "user_code": user_code,
+                    "verification_uri": verification_uri,
+                    "requested_buses": requested_buses,
+                    "expires_in": expires_in,
+                }
+            ),
+            flush=True,
+        )
+    else:
+        print(f'Approve this device ("{_shown(device_name)}") in your browser:', flush=True)
+        print(f"  {verification_uri}", flush=True)
+        print(f"Verification code: {user_code}   (expires in {max(1, expires_in // 60)} min)", flush=True)
+        print("Waiting for approval...", flush=True)
+
+    if args.open:
+        _maybe_open_browser(verification_uri)
+
+    timeout_sec = float(args.timeout) if args.timeout is not None else float(expires_in)
+    deadline = time.monotonic() + max(1.0, min(timeout_sec, float(expires_in) + 30.0))
+    transient_failures = 0
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+        try:
+            polled, _ = _v1_call(hub_url, used_token, "device_auth_poll", {"device_code": device_code})
+            transient_failures = 0
+        except BusCliError as exc:
+            if exc.code == "limit" or exc.status == 429:
+                interval = min(10.0, interval + 1.0)
+                continue
+            if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES:
+                transient_failures += 1
+                continue
+            raise
+
+        state = polled.get("status")
+        if state == "pending":
+            srv_interval = polled.get("interval")
+            if isinstance(srv_interval, (int, float)) and srv_interval > 0:
+                interval = max(interval, float(srv_interval))
+            continue
+        if state == "approved":
+            summary = _save_enrollment_connection(hub_url, polled, make_default=not args.no_default)
+            summary["device"] = summary["device"] or device_name
+            summary["status"] = "approved"
+            if args.json:
+                print(json.dumps(summary), flush=True)
+            else:
+                buses_txt = ", ".join(summary["buses"]) if summary["buses"] else "none"
+                print(
+                    f"Connected {summary['device']} ({summary['user']}) to {hub_url}  [buses: {buses_txt}]",
+                    flush=True,
+                )
+            return 0
+        if state == "denied":
+            err = {"ok": False, "status": "denied", "error": "device authorization was denied", "code": "denied"}
+            if args.json:
+                print(json.dumps(err), flush=True)
+            else:
+                print("nl-bus: device authorization was denied.", file=sys.stderr)
+            return 1
+        if state == "expired":
+            err = {"ok": False, "status": "expired", "error": "device authorization expired before approval", "code": "expired"}
+            if args.json:
+                print(json.dumps(err), flush=True)
+            else:
+                print("nl-bus: device authorization expired before approval.", file=sys.stderr)
+            return 2
+        raise BusCliError(f"unexpected device authorization state: {state}", code="bad_response")
+
+    err = {"ok": False, "status": "expired", "error": "timed out waiting for browser approval", "code": "timeout"}
+    if args.json:
+        print(json.dumps(err), flush=True)
+    else:
+        print("nl-bus: timed out waiting for browser approval.", file=sys.stderr)
+    return 2
 
 
 def _cmd_connect(args: argparse.Namespace) -> int:
@@ -464,39 +759,8 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             {"invite": invite, "device": device_name, "device_metadata": metadata},
         )
 
-    token = res.get("token")
-    principal = res.get("principal")
-    if not isinstance(token, str) or not isinstance(principal, str):
-        raise BusCliError("hub redeem response missing credential fields", code="bad_response")
-
-    conn_record: dict[str, Any] = {
-        "url": hub_url,
-        "token": token,
-        "principal": principal,
-        "local": bool(existing.get("local")) if isinstance(existing, dict) else False,
-    }
-    if isinstance(res.get("server_id"), str) and res["server_id"]:
-        conn_record["server_id"] = res["server_id"]
-    if isinstance(res.get("user"), str) and res["user"]:
-        conn_record["user"] = res["user"]
-        if res["user"].startswith("guest-"):
-            prior = existing.get("event_buses") if isinstance(existing, dict) and isinstance(existing.get("event_buses"), list) else []
-            conn_record["event_buses"] = sorted(set(prior) | set(res.get("buses") or []))
-
-    cfg["connections"][hub_url] = conn_record
-    if not args.no_default:
-        cfg["default"] = hub_url
-    _write_private_json(_client_json_path(), cfg)
-
-    summary = {
-        "ok": True,
-        "hub": hub_url,
-        "device": res.get("device") or device_name,
-        "user": res.get("user"),
-        "principal": principal,
-        "server_id": res.get("server_id"),
-        "buses": res.get("buses") or [],
-    }
+    summary = _save_enrollment_connection(hub_url, res, make_default=not args.no_default)
+    summary["device"] = summary["device"] or device_name
     if args.json:
         _print_json(summary)
     else:
@@ -505,13 +769,41 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_invite(args: argparse.Namespace) -> int:
+    conn = _get_connection(args.hub)
+    payload: dict[str, Any] = {"bus": args.bus, "ttl_seconds": int(args.ttl)}
+    if args.user:
+        payload["user"] = args.user
+    res, _ = _v1_call(conn["url"], conn["token"], "invite", payload)
+    secret = res.get("invite")
+    if not isinstance(secret, str) or not secret:
+        raise BusCliError("hub invite response missing invitation secret", code="bad_response")
+    token_blob = _encode_invite(conn["url"], secret)
+    if args.json:
+        _print_json(
+            {
+                "ok": True,
+                "hub": conn["url"],
+                "bus": res.get("bus") or args.bus,
+                "id": res.get("id"),
+                "user": res.get("user"),
+                "expires_at": res.get("expires_at"),
+                "invite_token": token_blob,
+            }
+        )
+    else:
+        print(token_blob)
+    return 0
+
+
 def _cmd_use(args: argparse.Namespace) -> int:
-    cfg = _load_config()
-    target = _default_hub_url(cfg, args.hub)
-    if not target or target not in cfg["connections"]:
-        raise BusCliError("hub is not connected; redeem its invitation first", code="not_enrolled")
-    cfg["default"] = target
-    _write_private_json(_client_json_path(), cfg)
+    with _locked("client"):
+        cfg = _load_config()
+        target = _default_hub_url(cfg, args.hub)
+        if not target or target not in cfg["connections"]:
+            raise BusCliError("hub is not connected; enroll via 'nl-bus login' or an invite first", code="not_enrolled")
+        cfg["default"] = target
+        _write_private_json(_client_json_path(), cfg)
     out = {"ok": True, "hub": target}
     if args.json:
         _print_json(out)
@@ -577,10 +869,10 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         if not rows:
             print(f"No agents found on {args.bus or 'any visible bus'} ({conn['url']}).")
         for r in rows:
-            desc = f" — {r['description']}" if r["description"] else ""
+            desc = f" — {_shown(r['description']).replace(chr(10), ' ')}" if r["description"] else ""
             print(
-                f"  [{r['bus']}] {r['name']} ({r['id']})  {r['status']:9s}  "
-                f"{r['kind']:7s}  {r['user']}@{r['device']}{desc}"
+                f"  [{_shown(r['bus'])}] {_shown(r['name'])} ({_shown(r['id'])})  {str(r['status']):9s}  "
+                f"{str(r['kind']):7s}  {_shown(r['user'])}@{_shown(r['device'])}{desc}"
             )
     return 0
 
@@ -601,12 +893,15 @@ def _cmd_register(args: argparse.Namespace) -> int:
             argv.append("--allow-untrusted")
         if args.json:
             argv.append("--json")
-        proc = subprocess.run(argv)
-        return proc.returncode
+        return subprocess.run(argv).returncode
 
     conn = _get_connection(args.hub)
     kind = args.kind or "service"
-    session_key = args.session_key or f"nlbus:{args.name}:{uuid.uuid4().hex[:12]}"
+    session_key = (
+        args.session_key
+        or _find_saved_session_key(conn["url"], args.bus, args.name)
+        or f"nlbus:{args.bus}:{args.name}"
+    )
     if session_key.startswith("service:"):
         raise BusCliError("session_key prefix 'service:' is reserved for fenced services", code="invalid_argument")
 
@@ -624,8 +919,8 @@ def _cmd_register(args: argparse.Namespace) -> int:
         },
     )
     agent_id = res.get("id")
-    if not isinstance(agent_id, str):
-        raise BusCliError("hub register response missing agent id", code="bad_response")
+    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
+        raise BusCliError("hub register response has no valid agent id", code="bad_response")
 
     rec = {
         "id": agent_id,
@@ -647,7 +942,7 @@ def _cmd_register(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(out)
     else:
-        print(f"Registered {rec['name']} ({agent_id}) on {args.bus} @ {conn['url']} [mode=direct, status=live]")
+        print(f"Registered {_shown(rec['name'])} ({agent_id}) on {args.bus} @ {conn['url']} [mode=direct, status=live]")
         print(f"  listen: nl-bus listen --agent {agent_id} --timeout 300")
         print(f"  send:   nl-bus send <target> --bus {args.bus} --from {agent_id} -- \"<message>\"")
         print(f"  retire: nl-bus retire --agent {agent_id}")
@@ -686,19 +981,28 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     use_v11 = bool(sess.get("protocol_1_1")) if sess else False
     deadline = time.monotonic() + max(1.0, float(args.timeout))
     last_hb = 0.0
+    transient_failures = 0
 
     while True:
         now_m = time.monotonic()
         if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
-            _, hb_hdrs = _v1_call(
-                conn["url"],
-                conn["token"],
-                "heartbeat",
-                {"agents": [{"id": args.agent, "status": "live"}]},
-            )
-            if _supports_v11(hb_hdrs):
-                use_v11 = True
-            last_hb = time.monotonic()
+            try:
+                _, hb_hdrs = _v1_call(
+                    conn["url"],
+                    conn["token"],
+                    "heartbeat",
+                    {"agents": [{"id": args.agent, "status": "live"}]},
+                )
+                transient_failures = 0
+                if _supports_v11(hb_hdrs):
+                    use_v11 = True
+                last_hb = time.monotonic()
+            except BusCliError as exc:
+                if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
+                    transient_failures += 1
+                    time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+                    continue
+                raise
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -707,7 +1011,15 @@ def _cmd_listen(args: argparse.Namespace) -> int:
         wait_window = min(HEARTBEAT_INTERVAL, remaining)
         wait_ms = int(wait_window * 1000) if use_v11 else None
         did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
-        msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=wait_ms)
+        try:
+            msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=wait_ms)
+            transient_failures = 0
+        except BusCliError as exc:
+            if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
+                transient_failures += 1
+                time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+                continue
+            raise
 
         accepted: list[dict[str, Any]] = []
         for env in msgs:
@@ -732,9 +1044,8 @@ def _cmd_listen(args: argparse.Namespace) -> int:
                         )
                     except BusCliError:
                         pass
-                sender = env.get("sender") if isinstance(env.get("sender"), dict) else {}
                 print(
-                    f"nl-bus: blocked message {mid} from {sender.get('user')} (local allow-from policy)",
+                    f"nl-bus: blocked message {_shown(mid)} (local allow-from policy)",
                     file=sys.stderr,
                 )
                 continue
@@ -754,13 +1065,8 @@ def _cmd_listen(args: argparse.Namespace) -> int:
                 _print_json(out)
             else:
                 for env in accepted:
-                    s = env.get("sender") if isinstance(env.get("sender"), dict) else {}
-                    print(
-                        f"MESSAGE {env.get('id')} on [{env.get('bus')}] from "
-                        f"{s.get('name')} ({s.get('user')}@{s.get('device')}, attested):"
-                    )
-                    print(env.get("message", ""))
-                    print(f"  reply: nl-bus reply {env.get('id')} --from {args.agent} -- \"<answer>\"")
+                    _print_envelope("MESSAGE", env)
+                    print(f"  reply: nl-bus reply {_shown(env.get('id'))} --from {args.agent} -- \"<answer>\"")
             return 0
 
         if not did_long_poll:
@@ -790,7 +1096,7 @@ def _cmd_ack(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(res)
     else:
-        print(f"Acknowledged {args.id} as {args.status}.")
+        print(f"Acknowledged {_shown(args.id)} as {args.status}.")
     return 0
 
 
@@ -804,6 +1110,11 @@ def _join_message(parts: list[str]) -> str:
 def _cmd_send(args: argparse.Namespace) -> int:
     message = _join_message(args.message)
     if not args.sender and _native_com8_session():
+        if float(args.wait or 0) > 0 or args.json:
+            raise BusCliError(
+                "pass --from <agent-id> (direct mode) when using --wait or --json; native com8 send pushes replies asynchronously",
+                code="invalid_argument",
+            )
         argv = ["com8", "bus"]
         hub_arg = args.hub or os.environ.get("NONLOCALLY_BUS_URL", "").strip() or None
         if hub_arg:
@@ -832,29 +1143,40 @@ def _cmd_send(args: argparse.Namespace) -> int:
             _print_json(out)
         else:
             print(
-                f"Queued {sent.get('id')} to {sent.get('target')} on [{args.bus}] "
-                f"(conversation {sent.get('conversation_id')})."
+                f"Queued {_shown(sent.get('id'))} to {_shown(sent.get('target'))} on [{args.bus}] "
+                f"(conversation {_shown(sent.get('conversation_id'))})."
             )
         return 0
 
     conv_id = sent.get("conversation_id")
+    sent_id = sent.get("id")
+    allow_patterns = [str(p) for p in (sess.get("allow_from") or []) if isinstance(p, str)] if sess else []
     use_v11 = _supports_v11(hdrs) or bool(sess.get("protocol_1_1") if sess else False)
     deadline = time.monotonic() + wait_sec
     last_hb = 0.0
+    transient_failures = 0
     other_messages: list[dict[str, Any]] = []
 
     while True:
         now_m = time.monotonic()
         if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
-            _, hb_hdrs = _v1_call(
-                conn["url"],
-                conn["token"],
-                "heartbeat",
-                {"agents": [{"id": args.sender, "status": "live"}]},
-            )
-            if _supports_v11(hb_hdrs):
-                use_v11 = True
-            last_hb = time.monotonic()
+            try:
+                _, hb_hdrs = _v1_call(
+                    conn["url"],
+                    conn["token"],
+                    "heartbeat",
+                    {"agents": [{"id": args.sender, "status": "live"}]},
+                )
+                transient_failures = 0
+                if _supports_v11(hb_hdrs):
+                    use_v11 = True
+                last_hb = time.monotonic()
+            except BusCliError as exc:
+                if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
+                    transient_failures += 1
+                    time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+                    continue
+                raise
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -863,20 +1185,45 @@ def _cmd_send(args: argparse.Namespace) -> int:
         wait_window = min(HEARTBEAT_INTERVAL, remaining)
         wait_ms = int(wait_window * 1000) if use_v11 else None
         did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
-        msgs, use_v11 = _poll_once(conn, args.sender, use_v11=use_v11, wait_ms=wait_ms)
+        try:
+            msgs, use_v11 = _poll_once(conn, args.sender, use_v11=use_v11, wait_ms=wait_ms)
+            transient_failures = 0
+        except BusCliError as exc:
+            if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
+                transient_failures += 1
+                time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+                continue
+            raise
+
         for env in msgs:
             if not isinstance(env, dict):
                 continue
             mid = env.get("id")
             lease = env.get("lease")
+            allowed = _sender_allowed(allow_patterns, env)
             if isinstance(mid, str) and isinstance(lease, str):
-                _v1_call(
-                    conn["url"],
-                    conn["token"],
-                    "ack",
-                    {"agent": args.sender, "id": mid, "lease": lease, "status": "delivered"},
+                ack_payload: dict[str, Any] = {
+                    "agent": args.sender,
+                    "id": mid,
+                    "lease": lease,
+                    "status": "delivered" if allowed else "failed",
+                }
+                if not allowed:
+                    ack_payload["detail"] = "blocked by recipient local allow-from policy"
+                _v1_call(conn["url"], conn["token"], "ack", ack_payload)
+            if not allowed:
+                print(
+                    f"nl-bus: blocked message {_shown(mid)} (local allow-from policy)",
+                    file=sys.stderr,
                 )
-            if env.get("conversation_id") == conv_id:
+                continue
+            reply_ref = env.get("in_reply_to") if "in_reply_to" in env else env.get("reply_to")
+            is_reply = (
+                env.get("conversation_id") == conv_id
+                and mid != sent_id
+                and (reply_ref is None or reply_ref == sent_id)
+            )
+            if is_reply:
                 out = {
                     "ok": True,
                     "hub": conn["url"],
@@ -887,12 +1234,9 @@ def _cmd_send(args: argparse.Namespace) -> int:
                 if args.json:
                     _print_json(out)
                 else:
-                    s = env.get("sender") if isinstance(env.get("sender"), dict) else {}
-                    print(
-                        f"REPLY {env.get('id')} from {s.get('name')} "
-                        f"({s.get('user')}@{s.get('device')}, attested):"
-                    )
-                    print(env.get("message", ""))
+                    for other in other_messages:
+                        _print_envelope("MESSAGE", other)
+                    _print_envelope("REPLY", env)
                 return 0
             other_messages.append(env)
 
@@ -903,7 +1247,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
 
     out = {
         "ok": False,
-        "error": f"message {sent.get('id')} was queued, but no reply arrived within {int(wait_sec)}s",
+        "error": f"message {sent_id} was queued, but no reply arrived within {int(wait_sec)}s",
         "timed_out": True,
         "hub": conn["url"],
         "sent": sent,
@@ -912,6 +1256,8 @@ def _cmd_send(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(out)
     else:
+        for other in other_messages:
+            _print_envelope("MESSAGE", other)
         print(out["error"], file=sys.stderr)
     return 2
 
@@ -919,6 +1265,11 @@ def _cmd_send(args: argparse.Namespace) -> int:
 def _cmd_reply(args: argparse.Namespace) -> int:
     message = _join_message(args.message)
     if not args.sender and _native_com8_session():
+        if args.json:
+            raise BusCliError(
+                "pass --from <agent-id> (direct mode) when using --json on reply",
+                code="invalid_argument",
+            )
         argv = ["com8", "bus"]
         hub_arg = args.hub or os.environ.get("NONLOCALLY_BUS_URL", "").strip() or None
         if hub_arg:
@@ -943,7 +1294,7 @@ def _cmd_reply(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(out)
     else:
-        print(f"Replied ({res.get('id')}) to {args.msg_id} (conversation {res.get('conversation_id')}).")
+        print(f"Replied ({_shown(res.get('id'))}) to {_shown(args.msg_id)} (conversation {_shown(res.get('conversation_id'))}).")
     return 0
 
 
@@ -981,12 +1332,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help="Print JSON output")
     p_st.set_defaults(func=_cmd_status)
 
-    p_conn = sub.add_parser("connect", help="Enroll this device via a one-time commbus1. invite on stdin")
+    p_login = sub.add_parser(
+        "login",
+        aliases=["enroll"],
+        help="Enroll this device via one-click browser approval (no copy-pasting invite tokens)",
+    )
+    p_login.add_argument("--hub", help=f"Hub origin (default: {DEFAULT_HOSTED_HUB})")
+    p_login.add_argument("--bus", action="append", help="Pre-select bus name(s) on the approval page (repeatable)")
+    p_login.add_argument("--device", help="Device label shown on the bus (default: hostname)")
+    p_login.add_argument("--open", action="store_true", help="Attempt to open the approval URL in the local browser")
+    p_login.add_argument("--timeout", type=float, help="Seconds to wait for approval (default: server expiry)")
+    p_login.add_argument("--no-default", action="store_true", help="Do not switch default hub in client.json")
+    p_login.add_argument("--json", action="store_true", help="Emit NDJSON progress + final result")
+    p_login.set_defaults(func=_cmd_login)
+
+    p_conn = sub.add_parser("connect", help="Enroll this device via a one-time commbus1. invite or event code on stdin")
     p_conn.add_argument("--invite-stdin", action="store_true", help="Read commbus1. invitation from stdin (required)")
     p_conn.add_argument("--device", help="Device label shown on the bus (default: hostname)")
     p_conn.add_argument("--no-default", action="store_true", help="Do not switch default hub in client.json")
     p_conn.add_argument("--json", action="store_true", help="Print JSON output")
     p_conn.set_defaults(func=_cmd_connect)
+
+    p_inv = sub.add_parser("invite", help="Mint a single-use commbus1. device invitation for a bus (outputs bare token for piping)")
+    p_inv.add_argument("--bus", required=True, help="Bus name to invite into")
+    p_inv.add_argument("--user", help="Target user handle (defaults to current account)")
+    p_inv.add_argument("--ttl", type=int, default=3600, help="Invite lifetime in seconds (default: 3600)")
+    p_inv.add_argument("--hub", help="Target hub origin or 'local'")
+    p_inv.add_argument("--json", action="store_true", help="Print JSON output")
+    p_inv.set_defaults(func=_cmd_invite)
 
     p_use = sub.add_parser("use", help="Select a connected hub as default")
     p_use.add_argument("hub", help="Connected hub origin (e.g. https://bus.nonlocally.org) or 'local'")
