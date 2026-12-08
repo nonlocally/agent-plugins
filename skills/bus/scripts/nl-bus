@@ -626,7 +626,13 @@ def _cmd_login(args: argparse.Namespace) -> int:
     if not isinstance(device_code, str) or not isinstance(user_code, str):
         raise BusCliError("hub device_auth_start response missing required fields", code="bad_response")
     verification_uri = started.get("verification_uri")
-    if not isinstance(verification_uri, str) or not verification_uri.startswith(hub_url):
+    if isinstance(verification_uri, str):
+        parsed_v = urllib.parse.urlsplit(verification_uri)
+        parsed_h = urllib.parse.urlsplit(hub_url)
+        valid_origin = (parsed_v.scheme, parsed_v.netloc) == (parsed_h.scheme, parsed_h.netloc)
+    else:
+        valid_origin = False
+    if not valid_origin:
         verification_uri = f"{hub_url}/enroll/device?code={urllib.parse.quote(user_code)}"
     expires_in = int(started.get("expires_in") or 600)
     interval = max(1.0, float(started.get("interval") or 2.0))
@@ -785,7 +791,7 @@ def _cmd_invite(args: argparse.Namespace) -> int:
                 "ok": True,
                 "hub": conn["url"],
                 "bus": res.get("bus") or args.bus,
-                "id": res.get("id"),
+                "id": res.get("invite_id") or res.get("id"),
                 "user": res.get("user"),
                 "expires_at": res.get("expires_at"),
                 "invite_token": token_blob,
@@ -1217,7 +1223,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 continue
-            reply_ref = env.get("in_reply_to") if "in_reply_to" in env else env.get("reply_to")
+            reply_ref = env.get("in_reply_to")
             is_reply = (
                 env.get("conversation_id") == conv_id
                 and mid != sent_id
