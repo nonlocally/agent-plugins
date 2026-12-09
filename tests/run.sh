@@ -1401,8 +1401,8 @@ assert "--since-seq 1" in fwd_out, fwd_out
 
 # Unicode bidi/ZWSP/separator escaping in listen DM text output as well
 HOSTILE_DM_BODY=$(python3 -c 'print("bidi \u202egnp.exe zwsp \u200b lsep \u2028 psep \u2029", end="")')
-"$NL_BUS" send "$BETA_ID" --bus general --from "$ALPHA_ID" --json -m "$HOSTILE_DM_BODY" >/dev/null
-HOSTILE_DM_OUT=$("$NL_BUS" listen --agent "$BETA_ID" --timeout 2)
+"$NL_BUS" send "$GAMMA_ID" --bus general --from "$ALPHA_ID" --json -m "$HOSTILE_DM_BODY" >/dev/null
+HOSTILE_DM_OUT=$("$NL_BUS" listen --agent "$GAMMA_ID" --timeout 2)
 check "nl-bus: listen text output escapes U+202E / U+200B / U+2028 / U+2029 in DM bodies" \
   python3 -c '
 import sys

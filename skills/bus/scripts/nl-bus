@@ -2051,7 +2051,6 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                                 "channels_dirty": batch_out,
                             },
                             separators=(",", ":"),
-                            ensure_ascii=False,
                         )
                     )
                 else:
