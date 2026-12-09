@@ -88,23 +88,13 @@ BACKEND_DEFAULT_ZONE: dict[str, str] = {
     "cloud-run-job": "cloud-isolated",
 }
 
-DEFAULT_CURATED_IMAGES: dict[str, str] = {
-    "python-sci-cpu": (
-        "us-east1-docker.pkg.dev/nonlocally-platform/propagator/python-sci-cpu@sha256:" + "1" * 64
-    ),
-    "pytorch-cu128": (
-        "us-east1-docker.pkg.dev/nonlocally-platform/propagator/pytorch-cu128@sha256:" + "2" * 64
-    ),
-    "photonics-gds": (
-        "us-east1-docker.pkg.dev/nonlocally-platform/propagator/photonics-gds@sha256:" + "3" * 64
-    ),
-    "nlop-train": (
-        "us-east1-docker.pkg.dev/nonlocally-platform/propagator/nlop-train@sha256:" + "4" * 64
-    ),
-    "lean-4.35": (
-        "us-east1-docker.pkg.dev/nonlocally-platform/propagator/lean-4.35@sha256:" + "5" * 64
-    ),
-}
+KNOWN_IMAGE_ALIASES: tuple[str, ...] = (
+    "python-sci-cpu",
+    "pytorch-cu128",
+    "photonics-gds",
+    "nlop-train",
+    "lean-4.35",
+)
 DEFAULT_ALLOWED_IMAGE_PREFIXES: tuple[str, ...] = (
     "us-east1-docker.pkg.dev/nonlocally-platform/propagator/",
     "ghcr.io/nonlocally/",
@@ -1680,8 +1670,6 @@ def _print_detach_hint(job_id: str) -> None:
 
 
 def _is_placeholder_digest(ref: str) -> bool:
-    if ref in DEFAULT_CURATED_IMAGES.values():
-        return True
     _, sep, digest_hex = ref.partition("@sha256:")
     if not sep or not _SHA256_HEX_RE.fullmatch(digest_hex):
         return False
@@ -1876,25 +1864,45 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
 
 
 def _cmd_images(args: argparse.Namespace) -> int:
-    registry = dict(DEFAULT_CURATED_IMAGES)
+    registry: dict[str, str] = {}
     allowed_prefixes = list(DEFAULT_ALLOWED_IMAGE_PREFIXES)
+    source = "fallback"
+    fallback_reason = "no API key configured"
 
-    # Check if /v1/whoami exposes server-curated images when authenticated; fall back cleanly.
-    with contextlib.suppress(PropagatorError, OSError):
+    # Fetch live server curated_images from GET /v1/whoami when credentials are available.
+    try:
         url, key = resolve_connection(url=args.url, require_auth=False)
-        if key:
+    except PropagatorError:
+        url, key = DEFAULT_URL, None
+
+    if key:
+        try:
             who = PropagatorClient(url, key, timeout=5.0).whoami(timeout=5.0)
+        except (PropagatorError, OSError):
+            fallback_reason = "could not reach /v1/whoami"
+        else:
             srv_images = who.get("curated_images")
-            if isinstance(srv_images, dict) and all(
-                isinstance(k, str) and isinstance(v, str) for k, v in srv_images.items()
-            ):
-                registry.update({k.strip(): v.strip() for k, v in srv_images.items()})
+            parsed_srv: dict[str, str] = {}
+            if isinstance(srv_images, dict):
+                for k, v in srv_images.items():
+                    if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                        parsed_srv[k.strip()] = v.strip()
             elif isinstance(srv_images, list):
                 for item in srv_images:
-                    if isinstance(item, dict) and isinstance(item.get("alias"), str) and isinstance(
-                        item.get("ref"), str
+                    if (
+                        isinstance(item, dict)
+                        and isinstance(item.get("alias"), str)
+                        and isinstance(item.get("ref"), str)
+                        and item["alias"].strip()
+                        and item["ref"].strip()
                     ):
-                        registry[item["alias"].strip()] = item["ref"].strip()
+                        parsed_srv[item["alias"].strip()] = item["ref"].strip()
+            if parsed_srv:
+                registry.update(parsed_srv)
+                source = "server"
+                fallback_reason = ""
+            else:
+                fallback_reason = "server /v1/whoami did not return curated_images"
             srv_prefixes = who.get("allowed_image_prefixes")
             if isinstance(srv_prefixes, list) and all(isinstance(p, str) for p in srv_prefixes):
                 allowed_prefixes = list(srv_prefixes)
@@ -1918,30 +1926,83 @@ def _cmd_images(args: argparse.Namespace) -> int:
                 http_status=400,
             )
         for alias, ref in parsed.items():
-            registry[alias.strip()] = ref.strip()
+            if alias.strip() and ref.strip():
+                registry[alias.strip()] = ref.strip()
+        if registry and source == "fallback":
+            source = "env"
+            fallback_reason = ""
 
-    entries: list[dict[str, Any]] = []
-    for alias in sorted(registry):
-        ref = registry[alias]
-        _, sep, digest_part = ref.partition("@")
-        entries.append(
-            {
-                "alias": alias,
-                "ref": ref,
-                "digest": digest_part if sep else "",
-                "placeholder": _is_placeholder_digest(ref),
-            }
-        )
+    if registry:
+        entries: list[dict[str, Any]] = []
+        for alias in sorted(registry):
+            ref = registry[alias]
+            _, sep, digest_part = ref.partition("@")
+            is_placeholder = _is_placeholder_digest(ref)
+            entries.append(
+                {
+                    "alias": alias,
+                    "ref": ref,
+                    "digest": digest_part if sep else "",
+                    "placeholder": is_placeholder,
+                    "status": "placeholder" if is_placeholder else "pinned",
+                }
+            )
 
-    if args.json:
-        print(json.dumps({"images": entries, "allowed_prefixes": allowed_prefixes}, indent=2))
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "source": source,
+                        "curated_images": dict(sorted(registry.items())),
+                        "images": entries,
+                        "allowed_prefixes": allowed_prefixes,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        print(f"{'ALIAS':<18} {'STATUS':<12} {'IMAGE_REF'}")
+        for entry in entries:
+            print(f"{entry['alias']:<18} {entry['status']:<12} {entry['ref']}")
+        print("Allowed prefixes: " + ", ".join(allowed_prefixes))
         return 0
 
-    print(f"{'ALIAS':<18} {'STATUS':<12} {'IMAGE_REF'}")
-    for entry in entries:
-        status = "placeholder" if entry["placeholder"] else "pinned"
-        print(f"{entry['alias']:<18} {status:<12} {entry['ref']}")
+    # Fallback: never print fabricated placeholder digests (e.g. sha256:1111...).
+    fallback_entries: list[dict[str, Any]] = [
+        {
+            "alias": alias,
+            "ref": None,
+            "digest": None,
+            "status": "server-resolved",
+        }
+        for alias in sorted(KNOWN_IMAGE_ALIASES)
+    ]
+    note = (
+        f"Showing known aliases only ({fallback_reason}). "
+        "Run 'nlprop login' (or check 'nlprop whoami --json') once your server exposes "
+        "curated_images for live server-pinned digests."
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "source": "fallback",
+                    "note": note,
+                    "curated_images": {},
+                    "images": fallback_entries,
+                    "allowed_prefixes": allowed_prefixes,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"{'ALIAS':<18} {'STATUS':<16} {'IMAGE_REF'}")
+    for entry in fallback_entries:
+        print(f"{entry['alias']:<18} {'server-resolved':<16} (digest resolved by server)")
     print("Allowed prefixes: " + ", ".join(allowed_prefixes))
+    print(f"Note: {note}")
     return 0
 
 

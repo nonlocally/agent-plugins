@@ -423,7 +423,14 @@ def make_cp_handler(state: MockState):
                 }
                 if self.headers.get("Authorization") == CURATED_AUTH:
                     payload["curated_images"] = {
-                        "custom-sci": "ghcr.io/nonlocally/custom-sci@sha256:" + "a" * 64,
+                        "python-sci-cpu": (
+                            "us-east1-docker.pkg.dev/nonlocally-platform/propagator/"
+                            "python-sci-cpu@sha256:0123456789abcdef0123456789abcdef112233445566778899aabbccddeeff00"
+                        ),
+                        "custom-sci": (
+                            "ghcr.io/nonlocally/custom-sci@sha256:"
+                            "fedcba9876543210fedcba987654321000112233445566778899aabbccddeeff"
+                        ),
                     }
                 self._send_json(200, payload)
                 return

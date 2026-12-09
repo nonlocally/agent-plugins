@@ -3292,14 +3292,49 @@ out=$("$NLPROP" fleet --url "$MOCK_COMPUTE_URL" --json)
 check "nlprop: fleet works without saved key (--json)" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["workers_online"] == 2 and d["gpus_total"] == 2' "$out"
 
-# images lists curated defaults offline AND picks up server-curated images when /v1/whoami provides them
+# images: clean fallback without fabricated 1111/2222 digests when unauthenticated OR server omits curated_images;
+# displays exact live server aliases & pinned digests when /v1/whoami returns curated_images!
 out=$("$NLPROP" images --json)
-check "nlprop: images lists default curated aliases offline" \
-  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); aliases={i["alias"] for i in d["images"]}; assert {"python-sci-cpu","pytorch-cu128","photonics-gds","nlop-train","lean-4.35"} <= aliases' "$out"
+txt_out=$("$NLPROP" images)
+check "nlprop: images without key prints known aliases with (digest resolved by server) and zero fabricated digests" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+txt = sys.argv[2]
+assert d["source"] == "fallback" and d["curated_images"] == {}, d
+aliases = {i["alias"] for i in d["images"]}
+assert {"python-sci-cpu", "pytorch-cu128", "photonics-gds", "nlop-train", "lean-4.35"} == aliases, aliases
+assert all(i["ref"] is None and i["digest"] is None and i["status"] == "server-resolved" for i in d["images"]), d
+assert "(digest resolved by server)" in txt and "nlprop login" in txt and "nlprop whoami" in txt, txt
+for fake in ("11111111", "22222222", "33333333", "44444444", "55555555"):
+    assert fake not in sys.argv[1] and fake not in txt, fake
+' "$out" "$txt_out"
 
-out=$(NLPROP_API_KEY="$CURATED_COMPUTE_KEY" "$NLPROP" images --url "$MOCK_COMPUTE_URL" --json)
-check "nlprop: images merges server-curated images from /v1/whoami" \
-  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); aliases={i["alias"] for i in d["images"]}; assert "custom-sci" in aliases' "$out"
+out_older=$(NLPROP_API_KEY="$COMPUTE_KEY" "$NLPROP" images --url "$MOCK_COMPUTE_URL" --json)
+txt_older=$(NLPROP_API_KEY="$COMPUTE_KEY" "$NLPROP" images --url "$MOCK_COMPUTE_URL")
+check "nlprop: images falls back cleanly without fabricated digests when /v1/whoami omits curated_images" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+txt = sys.argv[2]
+assert d["source"] == "fallback" and "did not return curated_images" in d["note"], d
+assert "(digest resolved by server)" in txt and "11111111" not in txt and "22222222" not in txt, txt
+' "$out_older" "$txt_older"
+
+out_live=$(NLPROP_API_KEY="$CURATED_COMPUTE_KEY" "$NLPROP" images --url "$MOCK_COMPUTE_URL" --json)
+txt_live=$(NLPROP_API_KEY="$CURATED_COMPUTE_KEY" "$NLPROP" images --url "$MOCK_COMPUTE_URL")
+check "nlprop: images displays exact live server aliases & pinned digests from /v1/whoami" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+txt = sys.argv[2]
+assert d["source"] == "server", d
+aliases = {i["alias"] for i in d["images"]}
+assert aliases == {"python-sci-cpu", "custom-sci"}, aliases
+assert all(i["status"] == "pinned" and i["placeholder"] is False for i in d["images"]), d
+assert "0123456789abcdef0123456789abcdef112233445566778899aabbccddeeff00" in d["curated_images"]["python-sci-cpu"]
+assert "custom-sci" in txt and "pinned" in txt and "11111111" not in txt and "(digest resolved by server)" not in txt, txt
+' "$out_live" "$txt_live"
 
 # Legacy ~/.config/nlprop/config.json fallback
 fresh_home
