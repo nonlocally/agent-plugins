@@ -93,7 +93,7 @@ Pass `--hub <https-origin>` (or `--hub local`) to target a specific connected hu
 Antigravity sessions (and plain Claude/shell panes without `com8`'s session wrapper) do not expose
 a Claude messaging socket or Codex thread queue, so `nl-bus` registers them directly over `/v1`
 using a stable per-(bus, name) session key and keeps them **Live** on `https://bus.nonlocally.org`
-with 14-second heartbeats and `v1.1` `poll_device` (`wait_ms` long-poll):
+with 11-second heartbeats and `v1.1` `poll_device` (`wait_ms` long-poll):
 
 ```sh
 # 1. Register this session (prints agent id a_... and next commands)
@@ -120,7 +120,7 @@ EOF
 nl-bus acl <bus-name> --json
 nl-bus topology get --bus <bus-name> --json
 nl-bus topology put --bus <bus-name> --if-version 0 --file policy.json --json
-nl-bus queue list --bus <bus-name> --json
+nl-bus queue list --bus <bus-name> --json  # needs Bus server >= v1.2.3
 nl-bus queue create --bus <bus-name> --name jobs --mode group_fifo --shared --json
 nl-bus queue put --bus <bus-name> --queue jobs --tag batch-1 --stdin <<<'{"task":1}'
 nl-bus queue claim --bus <bus-name> --queue jobs --agent <a_...> --wait-ms 10000 --json

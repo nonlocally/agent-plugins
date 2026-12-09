@@ -956,7 +956,19 @@ assert any((p.get("max_per_target") or 1) == 16 for p in polls), polls
 # 4. Single-consumer per-(hub, agent) lock + B1 send --wait fails BEFORE sending + --takeover + --timeout 0
 "$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 0 --json >"$T/lock1.out" 2>"$T/lock1.err" &
 LOCK1_PID=$!
-sleep 0.4
+python3 -c '
+import glob, json, sys, time
+pid, sdir = int(sys.argv[1]), sys.argv[2]
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    for p in glob.glob(sdir + "/*.lock"):
+        try:
+            if json.loads(open(p).read()).get("pid") == pid:
+                sys.exit(0)
+        except Exception:
+            pass
+    time.sleep(0.05)
+' "$LOCK1_PID" "$HOME/.local/state/communicate/bus/nl-bus-sessions"
 LOCK2_OUT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 2 --json 2>"$T/lock2.err")
 LOCK2_RC=$?
 check "nl-bus: second concurrent consumer on same (hub,agent) fails with already_listening and holder pid" \
@@ -1030,6 +1042,15 @@ print(line)
 ' "$NL_BUS" "$RES_BETA_ID")
 check "nl-bus: watch --jsonl emits NDJSON envelope and flushes cleanly" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["event"]=="message" and d["message"]["message"]=="watch-live-msg"' "$WATCH_LINE"
+
+check "nl-bus: watch long-polls at the gateway-safe cap (wait_ms == 11000, never above)" \
+  python3 -c '
+import json, sys
+bodies = [json.loads(l)["body"] for l in open(sys.argv[1])]
+polls = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "poll_device"]
+assert polls and all((p.get("wait_ms") or 0) <= 11000 for p in polls), [p.get("wait_ms") for p in polls]
+assert any(p.get("wait_ms") == 11000 for p in polls), [p.get("wait_ms") for p in polls]
+' "$MOCK_BUS_LOG"
 
 # 5b. B5: dropped connections (RemoteDisconnected) retry cleanly with same client id on send and back off in watch
 DROP_W_JSON=$("$NL_BUS" register --bus research --name drop-watch --direct --json)
@@ -1116,6 +1137,100 @@ Q_CAN=$("$NL_BUS" queue cancel --bus research --queue jobs --tag ct-2 --yes --js
 Q_CAN_TXT=$("$NL_BUS" queue cancel --bus research --queue jobs --tag ct-2 --yes)
 check "nl-bus: queue cancel executes broad selector with --yes and prints clean integer count in text mode" \
   bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] is True and d[\"cancelled_count\"]==1 and len(d[\"cancelled\"])==1" "$1" && grep -q "^Cancelled 0 item(s)" <<<"$2"' _ "$Q_CAN" "$Q_CAN_TXT"
+
+# send --wait prints the reply before acking it: with stdout already closed, the reply must stay unacked
+( "$NL_BUS" send beta --bus general --from "$ALPHA_ID" --wait 10 --json -- "reply-pipe-check" | true ) 2>/dev/null &
+RP_PID=$!
+RP_Q=$("$NL_BUS" listen --agent "$BETA_ID" --timeout 5 --drain --json)
+RP_QID=$(python3 -c 'import json,sys; print([m for m in json.loads(sys.argv[1])["messages"] if m["message"]=="reply-pipe-check"][0]["id"])' "$RP_Q")
+RP_R=$("$NL_BUS" reply "$RP_QID" --from "$BETA_ID" --json -- "reply into a closed pipe")
+RP_RID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$RP_R")
+wait "$RP_PID"
+check "nl-bus: send --wait never acks a reply it could not print (stdout closed)" \
+  python3 -c '
+import json, sys
+bodies = [json.loads(l)["body"] for l in open(sys.argv[2])]
+acks = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "ack"]
+assert not any(a.get("id") == sys.argv[1] for a in acks), sys.argv[1]
+' "$RP_RID" "$MOCK_BUS_LOG"
+
+# listen prints before it acks: with stdout already closed, the polled message must stay unacked
+LP_SENT=$("$NL_BUS" send beta --bus general --from "$GAMMA_ID" --json -- "listen-pipe-check")
+LP_MID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$LP_SENT")
+python3 -c '
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "listen", "--agent", sys.argv[2], "--timeout", "5", "--drain", "--json"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+p.stdout.close()
+p.wait(timeout=10)
+' "$NL_BUS" "$BETA_ID"
+check "nl-bus: listen never acks a message it could not print (stdout closed)" \
+  python3 -c '
+import json, sys
+bodies = [json.loads(l)["body"] for l in open(sys.argv[2])]
+acks = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "ack"]
+assert not any(a.get("id") == sys.argv[1] for a in acks), sys.argv[1]
+' "$LP_MID" "$MOCK_BUS_LOG"
+
+# send --wait must not ack an unrelated message it has not printed yet (killed before the reply arrives)
+KILLED_SENT=$("$NL_BUS" send alpha --bus general --from "$GAMMA_ID" --json -- "note before kill")
+KILLED_MID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$KILLED_SENT")
+"$NL_BUS" send beta --bus general --from "$ALPHA_ID" --wait 30 --json -- "killed while waiting" >"$T/killed.json" 2>/dev/null &
+KILLED_PID=$!
+sleep 2
+kill -TERM "$KILLED_PID"
+wait "$KILLED_PID" 2>/dev/null
+check "nl-bus: send --wait never acks an unrelated message before printing it (SIGTERM before the reply)" \
+  python3 -c '
+import json, sys
+mid = sys.argv[1]
+bodies = [json.loads(l)["body"] for l in open(sys.argv[2])]
+acks = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "ack"]
+assert not any(a.get("id") == mid for a in acks), mid
+assert mid not in open(sys.argv[3]).read()
+' "$KILLED_MID" "$MOCK_BUS_LOG" "$T/killed.json"
+
+# listen/watch exit when the parent dies AFTER they start (the in-loop check, not the start-time ppid=1 refusal):
+# the next message must be left unprinted and unacked for redelivery
+for PD_MODE in listen watch; do
+  PD_JSON=$("$NL_BUS" register --bus research --name "pd-$PD_MODE" --direct --json)
+  PD_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$PD_JSON")
+  python3 -c '
+import os, subprocess, sys, time
+pid = os.fork()
+if pid == 0:
+    extra = ["--timeout", "0", "--json"] if sys.argv[2] == "listen" else ["--jsonl"]
+    p = subprocess.Popen([sys.argv[1], sys.argv[2], "--agent", sys.argv[3]] + extra,
+                         stdout=open(sys.argv[4], "w"), stderr=subprocess.DEVNULL)
+    open(sys.argv[5], "w").write(str(p.pid))
+    time.sleep(1.5)  # the consumer starts under a live parent, then the parent dies
+    os._exit(0)
+os.waitpid(pid, 0)
+' "$NL_BUS" "$PD_MODE" "$PD_ID" "$T/pd-$PD_MODE.out" "$T/pd-$PD_MODE.pid"
+  PD_SENT=$("$NL_BUS" send "$PD_ID" --from "$RES_ID" --json -m "after parent death $PD_MODE")
+  PD_MID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$PD_SENT")
+  check "nl-bus: $PD_MODE exits without printing or acking once its parent dies after start" \
+    python3 -c '
+import json, os, sys, time
+mid, log, out, pidf = sys.argv[1:5]
+pid = int(open(pidf).read())
+deadline = time.monotonic() + 5
+alive = True
+while time.monotonic() < deadline:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.1)
+    except ProcessLookupError:
+        alive = False
+        break
+if alive:
+    os.kill(pid, 15)
+bodies = [json.loads(l)["body"] for l in open(log)]
+acks = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "ack"]
+assert not alive, "consumer still running"
+assert not any(a.get("id") == mid for a in acks), "acked after parent death"
+assert mid not in open(out).read(), "printed after parent death"
+' "$PD_MID" "$MOCK_BUS_LOG" "$T/pd-$PD_MODE.out" "$T/pd-$PD_MODE.pid"
+done
 
 # leave + retire
 out=$("$NL_BUS" leave --agent "$ALPHA_ID" --bus general --json)

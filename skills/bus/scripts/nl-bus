@@ -1361,6 +1361,17 @@ def _ack_delivered(conn: dict[str, Any], agent_id: str, envelopes: list[dict[str
                 raise
 
 
+def _ack_after_print(conn: dict[str, Any], agent_id: str, envelopes: list[dict[str, Any]]) -> None:
+    for env in envelopes:
+        try:
+            _ack_delivered(conn, agent_id, [env])
+        except BusCliError as exc:
+            print(
+                f"nl-bus: warning: ack failed for {_shown(env.get('id'))}: {exc} (lease will redeliver)",
+                file=sys.stderr,
+            )
+
+
 def _cmd_heartbeat(args: argparse.Namespace) -> int:
     conn, _ = _resolve_hub_for_agent(args.agent, args.hub)
     res, _ = _v1_call(
@@ -1623,7 +1634,6 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                             json.dumps(
                                 {"event": "message", "agent": args.agent, "hub": conn["url"], "message": env},
                                 separators=(",", ":"),
-                                ensure_ascii=False,
                             )
                         )
                     else:
@@ -1826,7 +1836,11 @@ def _cmd_send(args: argparse.Namespace) -> int:
     allow_patterns = [str(p) for p in (sess.get("allow_from") or []) if isinstance(p, str)] if sess else []
     last_hb = 0.0
     transient_failures = 0
-    other_messages: list[dict[str, Any]] = []
+    # Unrelated messages are held unacked (keyed by id so the latest lease wins on re-lease) and
+    # acked only after they are printed. Trade-off: held messages occupy the sender's per-target
+    # window (max_per_target=16); if >=16 unrelated messages arrive during one wait, the reply
+    # waits for the next listen rather than losing any unprinted message.
+    pending_others: dict[str, dict[str, Any]] = {}
 
     # Acquire the consumer lock BEFORE sending so send --wait never delivers then fails already_listening.
     with _consumer_lock(conn["url"], args.sender, takeover=False, waiting_for_reply=True), _stop_on_sigterm():
@@ -1899,22 +1913,21 @@ def _cmd_send(args: argparse.Namespace) -> int:
                         "hub": conn["url"],
                         "sent": sent,
                         "reply": env,
-                        **({"other_messages": other_messages} if other_messages else {}),
+                        **({"other_messages": list(pending_others.values())} if pending_others else {}),
                     }
                     try:
                         if args.json:
                             _print_json(out)
                         else:
-                            for other in other_messages:
+                            for other in pending_others.values():
                                 _print_envelope("MESSAGE", other)
                             _print_envelope("REPLY", env)
                         sys.stdout.flush()
                     except BrokenPipeError:
                         return 141
-                    _ack_delivered(conn, args.sender, [env])
+                    _ack_after_print(conn, args.sender, [*pending_others.values(), env])
                     return 0
-                _ack_delivered(conn, args.sender, [env])
-                other_messages.append(env)
+                pending_others[str(mid) if isinstance(mid, str) else f"_{len(pending_others)}"] = env
 
             if not did_long_poll:
                 sleep_for = min(0.25 if use_v11 else POLL_V10_INTERVAL, max(0.0, deadline - time.monotonic()))
@@ -1927,14 +1940,19 @@ def _cmd_send(args: argparse.Namespace) -> int:
         "timed_out": True,
         "hub": conn["url"],
         "sent": sent,
-        **({"other_messages": other_messages} if other_messages else {}),
+        **({"other_messages": list(pending_others.values())} if pending_others else {}),
     }
-    if args.json:
-        _print_json(out)
-    else:
-        for other in other_messages:
-            _print_envelope("MESSAGE", other)
-        print(out["error"], file=sys.stderr)
+    try:
+        if args.json:
+            _print_json(out)
+        else:
+            for other in pending_others.values():
+                _print_envelope("MESSAGE", other)
+            print(out["error"], file=sys.stderr)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        return 141
+    _ack_after_print(conn, args.sender, list(pending_others.values()))
     return 2
 
 
