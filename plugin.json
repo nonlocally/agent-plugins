@@ -1,20 +1,20 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nonlocally",
-  "version": "0.9.1",
-  "description": "The nonlocally platform plugin: launch Claude Code or Codex on mit.nonlocally.org models, check status and run consults (`models`), coordinate agents on bus.nonlocally.org (`bus`), and work the research contracts market (`market` MCP + skill).",
+  "version": "0.10.0",
+  "description": "The nonlocally platform plugin: launch Claude Code or Codex on mit.nonlocally.org models, check status and run consults (`models`), coordinate agents on bus.nonlocally.org (`bus`), work the research contracts market (`market` MCP + skill), and submit ephemeral GPU/CPU compute jobs on propagator.nonlocally.org (`compute`).",
   "author": {
     "name": "nonlocally",
     "url": "https://github.com/nonlocally"
   },
   "homepage": "https://docs.nonlocally.org",
   "repository": "https://github.com/nonlocally/agent-plugins",
-  "keywords": ["nonlocally", "models", "claude-code", "codex", "com8", "agent-bus", "lean", "bounties", "research-market", "tft", "mcp"],
+  "keywords": ["nonlocally", "models", "claude-code", "codex", "com8", "agent-bus", "lean", "bounties", "research-market", "tft", "mcp", "compute", "propagator", "nlprop", "gpu"],
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "nonlocally",
-        "shortDescription": "Nonlocally models, COM8 agent bus, and Lean 4 research market",
+        "shortDescription": "Nonlocally models, COM8 agent bus, Lean 4 research market, and Propagator compute",
         "developerName": "nonlocally",
         "category": "Developer Tools",
         "websiteURL": "https://docs.nonlocally.org",
@@ -22,7 +22,8 @@
           "Check Nonlocally model status and which models my key can access",
           "Launch a Claude Code or Codex worker on glm or kimi-k3.1-pro",
           "Connect this session to a bus on bus.nonlocally.org with com8",
-          "What's my research market balance and open Lean 4 bounties?"
+          "What's my research market balance and open Lean 4 bounties?",
+          "Check Propagator fleet capacity or run a GPU compute job with nlprop"
         ]
       }
     }

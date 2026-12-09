@@ -1,0 +1,132 @@
+#!/bin/sh
+# Thin wrapper calling nonlocally/propagator's /v1/* API via curl -K - (stdin config)
+# so the saved API key never appears in process listings (ps argv).
+#
+#   nlprop-api GET /v1/whoami
+#   nlprop-api GET /v1/fleet/summary
+#   nlprop-api POST /v1/jobs @job_spec.json
+#   nlprop-api POST /v1/jobs/<job_id>/cancel
+set -eu
+
+usage() {
+  echo "usage: nlprop-api GET|POST|PUT|DELETE /v1/<path> [JSON | @file]" >&2
+}
+
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+  usage
+  exit 2
+fi
+
+raw_base="${PROPAGATOR_URL:-${NLPROP_URL:-https://propagator.nonlocally.org}}"
+if [ "$(printf '%sX' "$raw_base" | LC_ALL=C tr -d '[:space:][:cntrl:]')" != "${raw_base}X" ]; then
+  echo "nlprop-api: PROPAGATOR_URL must not contain whitespace or control characters" >&2
+  exit 2
+fi
+base=$(printf '%s' "$raw_base" | sed -e 's#/*$##')
+case "$base" in
+  https://?*)
+    base_scheme=https
+    base_rest=${base#https://}
+    ;;
+  http://?*)
+    base_scheme=http
+    base_rest=${base#http://}
+    ;;
+  *)
+    echo "nlprop-api: PROPAGATOR_URL must start with https:// (or http:// for loopback)" >&2
+    exit 2
+    ;;
+esac
+
+base_authority=${base_rest%%/*}
+case "$base_authority" in
+  "" | *@*)
+    echo "nlprop-api: PROPAGATOR_URL must include a valid host without userinfo" >&2
+    exit 2
+    ;;
+esac
+case "$base_rest" in
+  *\?* | *#*)
+    echo "nlprop-api: PROPAGATOR_URL must not contain a query string or fragment" >&2
+    exit 2
+    ;;
+esac
+if [ "$base_scheme" = http ]; then
+  case "$base_authority" in
+    127.0.0.1 | 127.0.0.1:* | localhost | localhost:* | "[::1]" | "[::1]:"*) ;;
+    *)
+      echo "nlprop-api: plain http:// PROPAGATOR_URL is only allowed for loopback (127.0.0.1, localhost, [::1]); use https://" >&2
+      exit 2
+      ;;
+  esac
+fi
+
+method=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+path=$2
+body=${3:-}
+
+case "$method" in
+  GET | POST | PUT | DELETE) ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
+
+case "$path" in
+  /v1/*) ;;
+  *)
+    echo "nlprop-api: path must start with /v1/, for example /v1/fleet/summary" >&2
+    exit 2
+    ;;
+esac
+
+if [ "$(printf '%sX' "$path" | LC_ALL=C tr -d '[:space:][:cntrl:]')" != "${path}X" ]; then
+  echo "nlprop-api: path must not contain whitespace or control characters" >&2
+  exit 2
+fi
+
+path_only=${path%%[?#]*}
+lower_path_only=$(printf '%s' "$path_only" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+case "$lower_path_only/" in
+  */../* | */%2e%2e/* | */.%2e/* | */%2e./* | */..%2f* | *%2f../* | *%2f..%2f* | *\\*)
+    echo "nlprop-api: path must not contain '..' segments" >&2
+    exit 2
+    ;;
+esac
+
+file="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/propagator-key"
+if [ ! -r "$file" ]; then
+  echo "nlprop-api: no saved key at $file. Get an nlprop_ key at https://propagator.nonlocally.org and save it with save-compute-key first." >&2
+  exit 1
+fi
+
+key=$(tr -d '\r\n' <"$file" | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
+if ! printf '%s\n' "$key" | grep -Eq '^nlprop_[A-Za-z0-9_-]+$'; then
+  echo "nlprop-api: $file does not hold a valid nlprop_ API key." >&2
+  exit 1
+fi
+
+curl_cfg=$(printf 'header = "Authorization: Bearer %s"\n' "$key")
+
+if [ -n "${PROP_SERVERLESS_ID_TOKEN:-}" ]; then
+  id_token=$(printf '%s' "$PROP_SERVERLESS_ID_TOKEN" | tr -d '\r\n' | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
+  if [ -n "$id_token" ]; then
+    if ! printf '%s\n' "$id_token" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+      echo "nlprop-api: PROP_SERVERLESS_ID_TOKEN contains invalid header characters." >&2
+      exit 1
+    fi
+    curl_cfg=$(printf '%s\nheader = "X-Serverless-Authorization: Bearer %s"\n' "$curl_cfg" "$id_token")
+  fi
+fi
+
+set -- --silent --show-error --fail-with-body --write-out '\n' \
+  --request "$method" \
+  --user-agent "nonlocally-plugin/0.10.0" \
+  --header "Accept: application/json"
+
+if [ -n "$body" ]; then
+  set -- "$@" --header "Content-Type: application/json" --data-binary "$body"
+fi
+
+printf '%s\n' "$curl_cfg" | curl -q -g --proto =https,http --max-redirs 0 -K - "$@" "$base$path"
