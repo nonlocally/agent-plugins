@@ -3,7 +3,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 -S \"${PLUGIN_ROOT:-.}/scripts/bus-unread-hook\"",
+        "command": "python3 -S ./scripts/bus-unread-hook",
         "timeout": 5
       }
     ]

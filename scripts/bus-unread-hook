@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast (<2 ms) fail-open Antigravity PreInvocation hook for nl-bus/com8 unread mail.
+"""Fast (<2 ms in-process) fail-open Antigravity PreInvocation hook for nl-bus unread mail.
 
 Reads ONLY mailboxes/summary.json using O_NONBLOCK|O_NOFOLLOW + S_ISREG + 256 KiB
 size cap, debounces per conversationId (failing silent if debounce state cannot be
@@ -168,6 +168,24 @@ def _sanitize_label(value: object, max_len: int = _MAX_LABEL_LEN) -> str:
     return cleaned
 
 
+def _format_sender_label(raw_sender: object) -> str:
+    """Format a sender entry with verified user first and peer display name truncated separately."""
+    if isinstance(raw_sender, str):
+        text = raw_sender.strip()
+        if text.endswith(")"):
+            idx = text.rfind(" (")
+            if idx > 0:
+                raw_name = text[:idx].strip()
+                raw_user = text[idx + 2 : -1].strip()
+                clean_user = _sanitize_label(raw_user, max_len=24)
+                clean_name = _sanitize_label(raw_name, max_len=24)
+                if clean_user and clean_user != "unknown":
+                    if clean_name and clean_name != "unknown" and clean_name != clean_user:
+                        return f"{clean_user}:{clean_name}"
+                    return clean_user
+    return _sanitize_label(raw_sender, max_len=_MAX_LABEL_LEN)
+
+
 def _coerce_nonneg_int(val: object) -> int:
     if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
         return val
@@ -318,7 +336,7 @@ def _run() -> dict:
         sub: list[str] = []
         if uc_i > 0:
             raw_senders = info.get("unread_senders") if isinstance(info.get("unread_senders"), list) else []
-            safe_senders = [_sanitize_label(s) for s in raw_senders[:_MAX_SENDERS_SHOWN] if s]
+            safe_senders = [_format_sender_label(s) for s in raw_senders[:_MAX_SENDERS_SHOWN] if s]
             if safe_senders:
                 more_s = f"+{len(raw_senders) - len(safe_senders)}" if len(raw_senders) > len(safe_senders) else ""
                 sub.append(f"{uc_i} unread DM(s) from [{', '.join(safe_senders)}{more_s}]")

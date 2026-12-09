@@ -655,7 +655,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "bus_inbox",
-        "description": "Non-destructively peek local mailbox messages and dirty #channels (reads both nl-bus and com8 mailboxes without advancing cursor.json).",
+        "description": "Non-destructively peek local mailbox messages and dirty #channels under bus/mailboxes/ without advancing cursor.json.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -895,120 +895,122 @@ def main() -> int:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         futures: set[concurrent.futures.Future[None]] = set()
-        for raw_bytes in sys.stdin.buffer:
-            try:
-                line = raw_bytes.decode("utf-8").strip()
-            except UnicodeDecodeError as exc:
-                _emit(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": f"Parse error (invalid UTF-8): {exc}"},
-                    }
-                )
-                continue
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except (json.JSONDecodeError, ValueError) as exc:
-                _emit(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                    }
-                )
-                continue
-
-            if not isinstance(msg, dict):
-                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
-                continue
-
-            has_id = "id" in msg
-            msg_id = msg.get("id")
-            if has_id and not _is_valid_rpc_id(msg_id):
-                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: id must be string, integer, or null"}})
-                continue
-
-            method = msg.get("method")
-            if not isinstance(method, str) or not method:
-                if msg_id is not None:
-                    _emit_error(msg_id, -32600, "Invalid Request: method must be a non-empty string")
-                continue
-            params = msg.get("params")
-
-            if method == "initialize":
-                req_proto = (
-                    params.get("protocolVersion")
-                    if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str)
-                    else DEFAULT_PROTOCOL_VERSION
-                )
-                if msg_id is not None:
+        try:
+            for raw_bytes in sys.stdin.buffer:
+                try:
+                    line = raw_bytes.decode("utf-8").strip()
+                except UnicodeDecodeError as exc:
                     _emit(
                         {
                             "jsonrpc": "2.0",
-                            "id": msg_id,
-                            "result": {
-                                "protocolVersion": req_proto or DEFAULT_PROTOCOL_VERSION,
-                                "capabilities": {"tools": {}},
-                                "serverInfo": {"name": "nonlocally-bus", "version": VERSION},
-                            },
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error (invalid UTF-8): {exc}"},
                         }
                     )
-                continue
+                    continue
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                    _emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                        }
+                    )
+                    continue
 
-            if method == "notifications/initialized":
-                continue
+                if not isinstance(msg, dict):
+                    _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                    continue
 
-            if method == "notifications/cancelled":
-                req_id = params.get("requestId") if isinstance(params, dict) else None
-                if req_id is not None and _is_valid_rpc_id(req_id):
+                has_id = "id" in msg
+                msg_id = msg.get("id")
+                if has_id and not _is_valid_rpc_id(msg_id):
+                    _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: id must be string, integer, or null"}})
+                    continue
+
+                method = msg.get("method")
+                if not isinstance(method, str) or not method:
+                    if msg_id is not None:
+                        _emit_error(msg_id, -32600, "Invalid Request: method must be a non-empty string")
+                    continue
+                params = msg.get("params")
+
+                if method == "initialize":
+                    req_proto = (
+                        params.get("protocolVersion")
+                        if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str)
+                        else DEFAULT_PROTOCOL_VERSION
+                    )
+                    if msg_id is not None:
+                        _emit(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "protocolVersion": req_proto or DEFAULT_PROTOCOL_VERSION,
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "nonlocally-bus", "version": VERSION},
+                                },
+                            }
+                        )
+                    continue
+
+                if method == "notifications/initialized":
+                    continue
+
+                if method == "notifications/cancelled":
+                    req_id = params.get("requestId") if isinstance(params, dict) else None
+                    if req_id is not None and _is_valid_rpc_id(req_id):
+                        with _inflight_lock:
+                            st = _inflight.get(req_id)
+                            if st is None:
+                                _early_cancelled.append(req_id)
+                                if len(_early_cancelled) > 128:
+                                    del _early_cancelled[:64]
+                        if st is not None:
+                            st.cancel()
+                    continue
+
+                if method == "ping":
+                    if msg_id is not None:
+                        _emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+                    continue
+
+                if method == "tools/list":
+                    if msg_id is not None:
+                        _emit({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOL_DEFINITIONS}})
+                    continue
+
+                if method == "tools/call":
+                    # Never execute tools on notifications without a scalar request id.
+                    if msg_id is None:
+                        continue
+                    st = _RequestState(msg_id)
                     with _inflight_lock:
-                        st = _inflight.get(req_id)
-                        if st is None:
-                            _early_cancelled.append(req_id)
-                            if len(_early_cancelled) > 128:
-                                del _early_cancelled[:64]
-                    if st is not None:
-                        st.cancel()
-                continue
-
-            if method == "ping":
-                if msg_id is not None:
-                    _emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
-                continue
-
-            if method == "tools/list":
-                if msg_id is not None:
-                    _emit({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOL_DEFINITIONS}})
-                continue
-
-            if method == "tools/call":
-                # Never execute tools on notifications without a scalar request id.
-                if msg_id is None:
+                        if msg_id in _early_cancelled:
+                            _early_cancelled.remove(msg_id)
+                            st.cancelled.set()
+                        else:
+                            _inflight[msg_id] = st
+                    if st.cancelled.is_set():
+                        continue
+                    fut = pool.submit(_handle_tool_call, msg_id, params, st)
+                    futures.add(fut)
+                    futures = {f for f in futures if not f.done()}
                     continue
-                st = _RequestState(msg_id)
-                with _inflight_lock:
-                    if msg_id in _early_cancelled:
-                        _early_cancelled.remove(msg_id)
-                        st.cancelled.set()
-                    else:
-                        _inflight[msg_id] = st
-                if st.cancelled.is_set():
-                    continue
-                fut = pool.submit(_handle_tool_call, msg_id, params, st)
-                futures.add(fut)
-                futures = {f for f in futures if not f.done()}
-                continue
 
-            if msg_id is not None:
-                _emit_error(msg_id, -32601, f"Method not found: {method}")
-
-        # Stdin closed (client disconnected): cancel all in-flight calls immediately so
-        # nl-bus wait releases wait.lock and never acks mail into a dead pipe.
-        _cancel_all_inflight()
-        concurrent.futures.wait(futures)
+                if msg_id is not None:
+                    _emit_error(msg_id, -32601, f"Method not found: {method}")
+        finally:
+            # Stdin closed or reader failed: cancel all in-flight calls immediately so
+            # nl-bus wait releases wait.lock and never acks mail into a dead pipe.
+            _cancel_all_inflight()
+            if futures:
+                concurrent.futures.wait(futures)
     return 0
 
 

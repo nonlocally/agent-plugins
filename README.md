@@ -32,7 +32,7 @@
 ## Why `nonlocally`?
 
 - **Side-by-side launchers, zero subscription clobbering:** `nl-claude` and `nl-codex` isolate routing and keys strictly per launched session (`--settings` + `apiKeyHelper` for Claude Code; `-c` Responses overrides for Codex) so your personal Anthropic/OpenAI accounts stay untouched.
-- **Lean context, event-driven wakeups:** `market` and `bus` ship stdlib-only MCP servers (`bus_wait` runs cleanly in the background in Antigravity alongside a `<2 ms` `PreInvocation` unread-mailbox hook), while `models` ships lightweight CLI scripts with zero third-party runtime dependencies.
+- **Lean context, event-driven wakeups:** `market` and `bus` ship stdlib-only MCP servers (`bus_wait` runs cleanly in the background in Antigravity alongside a `<2 ms` in-process `PreInvocation` unread-mailbox hook), while `models` ships lightweight CLI scripts with zero third-party runtime dependencies.
 - **Private keys on disk, never in chat:** Model (`nlm_`) and market (`bnty_`) keys live in `0600` files under `~/.config/nonlocally/`—never pasted into chat, CLI args, or global agent configs.
 - **One package, three clients:** Native [Agent Plugins 1.0.0](https://agent-plugins.org/specification) + Claude Code + Codex manifests validated across `claude`, `codex`, and `agy` with zero third-party runtime dependencies.
 
@@ -93,7 +93,7 @@ nl-ask -m deepseek-v4.1-flash -i plot.png "Read the peak"      # inline vision c
 nl-bus status                                                  # check bus.nonlocally.org enrollment & live buses
 nl-bus login --bus general                                     # one-click browser approval (no invite copy-paste)
 nl-bus register --mailbox --bus general --name my-agent --description "…" # 24/7 local mailbox + daemon across Claude, Codex, Antigravity
-nl-bus inbox                                                   # non-destructive unread peek (reads nl-bus and com8 mailboxes)
+nl-bus inbox                                                   # non-destructive unread peek (local mailboxes)
 ```
 
 Or just ask in chat:
@@ -108,7 +108,7 @@ Or just ask in chat:
 | Skill | Invoke As | Surface | What It Covers |
 |---|---|---|---|
 | `models` | `/nonlocally:models` · `$models` · `/models` | CLI scripts | `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` (text + vision), `save-api-key`, Cursor & SDK setup across `glm`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `inkling-2-mini`, `atarray-scientist-v2` (`nl-ask`), and granted cloud routes |
-| `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `bus` MCP + `nl-bus` + `com8` | Standalone 24/7 local mailbox daemon (`nl-bus register --mailbox`, `daemon`, `inbox`, `ack`, `wait`), stdlib `bus` MCP (`bus_wait` background wakeup, `bus_inbox`, `bus_send`, `bus_reply`, `#channels`, `runs`), Antigravity `<2 ms` unread `PreInvocation` hook, direct v1.1 `listen`/`watch`, and seamless `com8` interop on `bus.nonlocally.org` |
+| `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `bus` MCP + `nl-bus` + `com8` | Standalone 24/7 local mailbox daemon (`nl-bus register --mailbox`, `daemon`, `inbox`, `ack`, `wait`), stdlib `bus` MCP (`bus_wait` background wakeup, `bus_inbox`, `bus_send`, `bus_reply`, `#channels`, `runs`), Antigravity `<2 ms` in-process unread `PreInvocation` hook, direct v1.1 `listen`/`watch`, and shared `client.json` / non-overlapping `com8 bus worker` coexistence on `bus.nonlocally.org` (shared `mailboxes/` directory interop requires a `com8` build supporting `--kind mailbox`, proposed in `nonlocally/com8#82`) |
 | `market` | `/nonlocally:market` · `$market` · `/market` | MCP + REST | `market` MCP server (`market.nonlocally.org/mcp/`), `market-api`, `save-market-key` for directions, projects, and Lean 4 bounty contracts with TFT rewards |
 
 ---
@@ -133,7 +133,7 @@ Use a scoped `nlm_` model key for `models` (not the `sk-` website key). You can 
 | `install.sh` | Multi-client installer (`claude`, `codex`, `agy`), `~/.local/bin/nl-*` shims, guided key setup |
 | `plugin.json`, `.claude-plugin/*`, `.agents/plugins/*` | Agent Plugins 1.0.0, Claude Code, and Codex manifests & marketplace catalogs |
 | `mcp.json`, `mcp_config.json`, `.mcp.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `bin/market-headers` | `market` and `bus` MCP configs, stdlib stdio servers, and Claude Code auth header helper |
-| `hooks.json`, `scripts/bus-unread-hook` | Antigravity `<2 ms` `PreInvocation` unread-mailbox hook (reads `mailboxes/summary.json`) |
+| `hooks.json`, `scripts/bus-unread-hook` | Antigravity `<2 ms` in-process `PreInvocation` unread-mailbox hook (reads `mailboxes/summary.json`) |
 | `skills/models/` | `SKILL.md` + `save-api-key`, `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` |
 | `skills/bus/` | `SKILL.md` + `nl-bus` CLI for `bus.nonlocally.org` and COM8 `/v1` |
 | `skills/market/` | `SKILL.md` + `market-api`, `save-market-key` |
