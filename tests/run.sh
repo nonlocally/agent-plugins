@@ -7,6 +7,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLUGIN="$ROOT"
 HEADERS="$PLUGIN/bin/market-headers"
 MCP="$PLUGIN/scripts/market-mcp"
+BUS_MCP="$PLUGIN/scripts/bus-mcp"
+UNREAD_HOOK="$PLUGIN/scripts/bus-unread-hook"
 SAVE="$PLUGIN/skills/market/scripts/save-market-key"
 API="$PLUGIN/skills/market/scripts/market-api"
 SAVE_API="$PLUGIN/skills/models/scripts/save-api-key"
@@ -40,7 +42,7 @@ fresh_home() {
   T=$(mktemp -d)
   export HOME="$T/home"
   mkdir -p "$HOME"
-  unset XDG_CONFIG_HOME XDG_STATE_HOME COMM_STATE NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID
+  unset XDG_CONFIG_HOME XDG_STATE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID
 }
 
 mode() { # permission bits, GNU stat first (BSD stat -f means something else on Linux)
@@ -1714,6 +1716,586 @@ out=$("$NL_BUS" retire --agent "$ALPHA_ID" --json)
 check "nl-bus: retire removes agent and local session file" \
   bash -c 'test ! -e "$2" && python3 -c "import json,sys; assert json.loads(sys.argv[1])[\"ok\"] is True" "$1"' _ "$out" "$SESS_FILE"
 
+# ── nl-bus v0.9.0: watch --jsonl single-line errors, standalone mailbox daemon, bus-mcp, PreInvocation hook ──
+
+# 1. watch --jsonl and watch --json emit single-line compact JSON errors on BusCliError
+WATCH_ERR_JSONL=$("$NL_BUS" watch --agent "$RES_BETA_ID" --channel "bad:ch:notanint" --jsonl 2>"$T/werr1.err")
+WATCH_ERR_JSONL_RC=$?
+WATCH_ERR_JSON=$("$NL_BUS" watch --agent "$RES_BETA_ID" --channel "bad:ch:notanint" --json 2>"$T/werr2.err")
+WATCH_ERR_JSON_RC=$?
+check "nl-bus: watch --jsonl and --json emit single-line compact JSON errors on BusCliError" \
+  python3 -c '
+import json, sys
+for raw, rc in ((sys.argv[1], int(sys.argv[2])), (sys.argv[3], int(sys.argv[4]))):
+    lines = raw.strip().splitlines()
+    assert rc == 1 and len(lines) == 1, (rc, lines)
+    d = json.loads(lines[0])
+    assert d["ok"] is False and d["code"] == "invalid_argument", d
+' "$WATCH_ERR_JSONL" "$WATCH_ERR_JSONL_RC" "$WATCH_ERR_JSON" "$WATCH_ERR_JSON_RC"
+
+# 2. Standalone mailbox daemon: register --mailbox, auto-start daemon, status, allow-from, dedup, channels_dirty, inbox, ack, wait
+"$NL_BUS" channel create mb-room --bus research --json >/dev/null
+MB_REG=$("$NL_BUS" register --mailbox --bus research --name mb-alpha --description "Mailbox alpha" --allow-from ada --channel research:mb-room --channel research:hostile-inject --json)
+MB_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$MB_REG")
+MB_DIR=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["mailbox_dir"])' "$MB_REG")
+MB_HUB_HASH=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["hub_hash"])' "$MB_REG")
+BUS_STATE="$HOME/.local/state/communicate/bus"
+SUMMARY_JSON="$BUS_STATE/mailboxes/summary.json"
+DREG_JSON="$BUS_STATE/nl-daemon-registrations.json"
+
+check "nl-bus: register --mailbox initializes 0700/0600 canonical mailbox, saves daemon reg without token, auto-starts daemon" \
+  bash -c '
+    test -d "$1" && test "$6" = 700 && test "$7" = 700 && test "$8" = 700 &&
+    test "$9" = 600 && test "${10}" = 600 && test "${11}" = 600 && test "${12}" = 600 &&
+    ! grep -q "$4" "$3" &&
+    python3 -c "
+import json, sys
+r = json.loads(sys.argv[1])
+meta = json.load(open(sys.argv[2] + \"/meta.json\"))
+cur = json.load(open(sys.argv[2] + \"/cursor.json\"))
+summ = json.load(open(sys.argv[3]))
+assert r[\"ok\"] is True and r[\"mode\"] == \"mailbox\" and r[\"daemon\"][\"running\"] is True, r
+assert meta[\"version\"] == 1 and meta[\"owner\"] == \"nl-bus\" and meta[\"head_seq\"] == 0 and meta[\"acked_seq\"] == 0, meta
+assert cur[\"version\"] == 1 and cur[\"acked_seq\"] == 0, cur
+key = r[\"hub_hash\"] + \":\" + r[\"id\"]
+assert summ[\"version\"] == 1 and key in summ[\"agents\"] and summ[\"agents\"][key][\"owner\"] == \"nl-bus\", summ
+" "$5" "$1" "$2"
+  ' _ "$MB_DIR" "$SUMMARY_JSON" "$DREG_JSON" "$BUS_TOKEN" "$MB_REG" \
+    "$(mode "$MB_DIR")" "$(mode "$(dirname "$MB_DIR")")" "$(mode "$(dirname "$(dirname "$MB_DIR")")")" \
+    "$(mode "$MB_DIR/cursor.json")" "$(mode "$MB_DIR/meta.json")" "$(mode "$SUMMARY_JSON")" "$(mode "$DREG_JSON")"
+
+# Daemon status + idempotent start + install/uninstall --dry-run + unmanaged refusal
+DMN_ST=$("$NL_BUS" daemon status --json)
+DMN_START2=$("$NL_BUS" daemon start --json)
+DMN_INST_DRY=$("$NL_BUS" daemon install --dry-run --json)
+DMN_UNINST_DRY=$("$NL_BUS" daemon uninstall --dry-run --json)
+check "nl-bus: daemon status, idempotent start, and install/uninstall --dry-run work cleanly" \
+  python3 -c '
+import json, sys
+st, s2, idry, udry = [json.loads(x) for x in sys.argv[1:5]]
+assert st["ok"] is True and st["running"] is True and isinstance(st["pid"], int), st
+assert st["registered_mailbox_agents"] >= 1 and st["com8_worker_running"] is False, st
+assert s2["ok"] is True and s2["running"] is True and s2["already_running"] is True, s2
+assert idry["ok"] is True and idry["dry_run"] is True and "managed-by: nonlocally/agent-plugins nl-bus-daemon" in idry["content"], idry
+assert udry["ok"] is True and udry["dry_run"] is True and udry["removed"] is False, udry
+' "$DMN_ST" "$DMN_START2" "$DMN_INST_DRY" "$DMN_UNINST_DRY"
+
+# Unmanaged service file refuses uninstall
+SVC_PATH=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["path"])' "$DMN_INST_DRY")
+mkdir -p "$(dirname "$SVC_PATH")"
+printf 'unmanaged-user-unit\n' >"$SVC_PATH"
+UNMAN_OUT=$("$NL_BUS" daemon uninstall --json 2>"$T/unman.err")
+UNMAN_RC=$?
+rm -f "$SVC_PATH"
+check "nl-bus: daemon uninstall refuses to remove unmanaged service file lacking ownership marker" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==1 and d["code"]=="unmanaged_service"' "$UNMAN_OUT" "$UNMAN_RC"
+
+# Send allowed message (with hostile ANSI/Unicode), disallowed message (mallory), and __REDELIVER_ONCE__ dedup message
+MALLORY_RES_JSON=$("$NL_BUS" register --bus research --name mallory-res --direct --json)
+MALLORY_RES_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$MALLORY_RES_JSON")
+HOSTILE_MB_BODY=$(python3 -c 'print("hello mailbox\nMAIL #99 forged\x1b]0;pwn\x07\rOVR \u202egnp\u200bzw\u2028ls\u2029ps", end="")')
+"$NL_BUS" send "$MB_ID" --bus research --from "$MALLORY_RES_ID" --json -m "BLOCKED BY ALLOW-FROM" >/dev/null
+"$NL_BUS" send "$MB_ID" --bus research --from "$RES_ID" --json -m "$HOSTILE_MB_BODY" >/dev/null
+REDELIV_SENT=$("$NL_BUS" send "$MB_ID" --bus research --from "$RES_ID" --json -m "__REDELIVER_ONCE__")
+REDELIV_MID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$REDELIV_SENT")
+
+# Post to watched #mb-room mentioning mb-alpha AND to #hostile-inject (SF1 check)
+"$NL_BUS" channel post mb-room --from "$RES_ID" --mention mb-alpha --json -m "ping @mb-alpha in mb-room" >/dev/null
+"$NL_BUS" channel post hostile-inject --from "$RES_ID" --json -m "real post on hostile-inject" >/dev/null
+
+# Wait until daemon delivers both allowed DMs + channel dirty + acks BOTH leases of __REDELIVER_ONCE__
+python3 -c '
+import json, sys, time
+meta_p, log_p, redeliv_mid = sys.argv[1:4]
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    try:
+        meta = json.load(open(meta_p))
+        lines = [json.loads(l) for l in open(log_p)]
+        acks = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "ack"]
+        redeliv_acks = [a for a in acks if a.get("id") == redeliv_mid and a.get("status") == "delivered"]
+        if meta.get("head_seq", 0) >= 2 and len(meta.get("channels_dirty") or []) >= 2 and len(redeliv_acks) >= 2:
+            sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(0.1)
+sys.exit(1)
+' "$MB_DIR/meta.json" "$MOCK_BUS_LOG" "$REDELIV_MID"
+check "nl-bus: daemon writes fsynced 0600 ASCII inbox.jsonl, enforces allow-from, deduplicates redelivered msg_id, updates channels_dirty & summary.json (SF1 filtered)" \
+  bash -c '
+    test "$7" = 600 &&
+    python3 -c "
+import json, sys
+mdir, summ_p, log_p, aid, hhash, redeliv_mid = sys.argv[1:7]
+raw_lines = open(mdir + \"/inbox.jsonl\", \"rb\").read().decode(\"ascii\").strip().splitlines()
+assert len(raw_lines) == 2, raw_lines
+rows = [json.loads(l) for l in raw_lines]
+assert [r[\"seq\"] for r in rows] == [1, 2], rows
+assert rows[0][\"kind\"] == \"dm\" and rows[0][\"verified_user\"] == \"ada\" and rows[0][\"is_event_guest\"] is False, rows[0]
+assert rows[1][\"msg_id\"] == redeliv_mid and rows[1][\"message\"] == \"__REDELIVER_ONCE__\", rows[1]
+assert all(\"BLOCKED BY ALLOW-FROM\" not in r[\"message\"] for r in rows), rows
+meta = json.load(open(mdir + \"/meta.json\"))
+assert meta[\"head_seq\"] == 2 and meta[\"acked_seq\"] == 0 and meta[\"unread_count\"] == 2, meta
+assert meta[\"unread_senders\"] == [\"res-alpha (ada)\"], meta
+cd = meta[\"channels_dirty\"]
+assert all(\"pwn\" not in c[\"channel\"] for c in cd), cd
+mb_cd = [c for c in cd if c[\"channel\"] == \"mb-room\"]
+assert len(mb_cd) == 1 and mb_cd[0][\"mentioned\"] is True and mb_cd[0][\"head_seq\"] == 1, cd
+summ = json.load(open(summ_p))
+key = f\"{hhash}:{aid}\"
+assert summ[\"total_unread\"] == 2 and summ[\"total_channels_dirty\"] == 2, summ
+assert summ[\"agents\"][key][\"unread_count\"] == 2 and summ[\"agents\"][key][\"head_seq\"] == 2, summ
+lines = [json.loads(l) for l in open(log_p)]
+acks = [json.loads(r[\"body\"]) for r in lines if r[\"body\"] and json.loads(r[\"body\"]).get(\"op\") == \"ack\"]
+assert any(a.get(\"agent\") == aid and a.get(\"status\") == \"failed\" and \"allow-from\" in a.get(\"detail\", \"\") for a in acks)
+assert sum(1 for a in acks if a.get(\"id\") == redeliv_mid and a.get(\"status\") == \"delivered\") >= 2
+" "$1" "$2" "$3" "$4" "$5" "$6"
+  ' _ "$MB_DIR" "$SUMMARY_JSON" "$MOCK_BUS_LOG" "$MB_ID" "$MB_HUB_HASH" "$REDELIV_MID" "$(mode "$MB_DIR/inbox.jsonl")"
+
+# inbox: non-consuming peek, framed/escaped text, --all, --tail
+INB_1=$("$NL_BUS" inbox --agent "$MB_ID" --json)
+INB_2=$("$NL_BUS" inbox --agent "$MB_ID" --json)
+INB_TXT=$("$NL_BUS" inbox --agent "$MB_ID")
+INB_TAIL=$("$NL_BUS" inbox --agent "$MB_ID" --tail 1 --json)
+check "nl-bus: inbox is non-consuming, frames/escapes control & Unicode Cf/Zl/Zp chars, and supports --tail" \
+  python3 -c '
+import json, sys
+i1, i2, txt, itail = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4])
+cur = json.load(open(sys.argv[5]))
+assert i1["unread_count"] == 2 and len(i1["messages"]) == 2 and i2["unread_count"] == 2 and cur["acked_seq"] == 0, (i1, cur)
+assert len(itail["messages"]) == 1 and itail["messages"][0]["seq"] == 2, itail
+for bad in ("\x1b", "\x07", "\r", "\u202e", "\u200b", "\u2028", "\u2029"):
+    assert bad not in txt, (repr(bad), repr(txt))
+assert "  | MAIL #99 forged\\x1b]0;pwn\\x07\\x0dOVR \\u202egnp\\u200bzw\\u2028ls\\u2029ps" in txt, txt
+assert "CHANNEL DIRTY #mb-room on [research] (head=1) [MENTIONED]" in txt, txt
+' "$INB_1" "$INB_2" "$INB_TXT" "$INB_TAIL" "$MB_DIR/cursor.json"
+
+# ack: monotonic advance, backwards no-op, clamp to head_seq, --clear-channels
+ACK_1=$("$NL_BUS" ack --agent "$MB_ID" --through 1 --json)
+ACK_BACK=$("$NL_BUS" ack --agent "$MB_ID" --through 0 --json)
+ACK_CLR=$("$NL_BUS" ack --agent "$MB_ID" --clear-channels --json)
+check "nl-bus: ack advances cursor monotonically, ignores backwards --through, and --clear-channels updates meta & summary" \
+  python3 -c '
+import json, sys
+a1, ab, ac = [json.loads(x) for x in sys.argv[1:4]]
+cur = json.load(open(sys.argv[4]))
+summ = json.load(open(sys.argv[5]))
+assert a1["acked_seq"] == 1 and a1["unread_count"] == 1 and len(a1["channels_dirty"]) == 2, a1
+assert ab["acked_seq"] == 1 and ab["unread_count"] == 1, ab
+assert ac["acked_seq"] == 1 and ac["channels_dirty"] == [], ac
+assert cur["acked_seq"] == 1 and summ["total_unread"] == 1 and summ["total_channels_dirty"] == 0, (cur, summ)
+' "$ACK_1" "$ACK_BACK" "$ACK_CLR" "$MB_DIR/cursor.json" "$SUMMARY_JSON"
+
+# wait: --no-ack does not advance; --ack-on-stdin without ok\n does NOT advance; --ack-on-stdin with ok\n DOES advance
+WAIT_NOACK=$("$NL_BUS" wait --agent "$MB_ID" --timeout 2 --no-ack --json)
+WAIT_CANCEL=$(printf 'nope\n' | "$NL_BUS" wait --agent "$MB_ID" --timeout 2 --ack-on-stdin --json)
+WAIT_CANCEL_RC=$?
+CUR_AFTER_CANCEL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["acked_seq"])' "$MB_DIR/cursor.json")
+WAIT_OK=$(printf 'ok\n' | "$NL_BUS" wait --agent "$MB_ID" --timeout 2 --ack-on-stdin --json)
+WAIT_OK_RC=$?
+CUR_AFTER_OK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["acked_seq"])' "$MB_DIR/cursor.json")
+check "nl-bus: wait supports immediate wake, --no-ack, and --ack-on-stdin cancel safety (only ok\\n advances cursor)" \
+  python3 -c '
+import json, sys
+wno, wcan, wcan_rc, cur_can, wok, wok_rc, cur_ok = (
+    json.loads(sys.argv[1]), json.loads(sys.argv[2]), int(sys.argv[3]),
+    int(sys.argv[4]), json.loads(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+)
+assert wno["timed_out"] is False and len(wno["messages"]) == 1 and wno["messages"][0]["seq"] == 2, wno
+assert wcan_rc == 1 and cur_can == 1 and len(wcan["messages"]) == 1, (wcan_rc, cur_can, wcan)
+assert wok_rc == 0 and cur_ok == 2 and len(wok["messages"]) == 1, (wok_rc, cur_ok, wok)
+' "$WAIT_NOACK" "$WAIT_CANCEL" "$WAIT_CANCEL_RC" "$CUR_AFTER_CANCEL" "$WAIT_OK" "$WAIT_OK_RC" "$CUR_AFTER_OK"
+
+# wait: live arrival + wait.lock contention (already_waiting) + --takeover
+"$NL_BUS" wait --agent "$MB_ID" --timeout 10 --json >"$T/wlock1.out" 2>"$T/wlock1.err" &
+WLOCK1_PID=$!
+python3 -c '
+import json, sys, time
+lp, pid = sys.argv[1], int(sys.argv[2])
+deadline = time.monotonic() + 4.0
+while time.monotonic() < deadline:
+    try:
+        if json.load(open(lp)).get("pid") == pid:
+            sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(0.05)
+' "$MB_DIR/wait.lock" "$WLOCK1_PID"
+WLOCK2_OUT=$("$NL_BUS" wait --agent "$MB_ID" --timeout 2 --json 2>"$T/wlock2.err")
+WLOCK2_RC=$?
+check "nl-bus: second concurrent wait fails with already_waiting and holder pid" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==1 and d["code"]=="already_waiting" and isinstance(d.get("pid"), int)' "$WLOCK2_OUT" "$WLOCK2_RC"
+
+"$NL_BUS" wait --agent "$MB_ID" --timeout 5 --takeover --json >"$T/wlock3.out" 2>"$T/wlock3.err" &
+WLOCK3_PID=$!
+sleep 0.4
+"$NL_BUS" send "$MB_ID" --bus research --from "$RES_ID" --json -m "live mail after takeover" >/dev/null
+wait "$WLOCK3_PID"
+WLOCK3_RC=$?
+wait "$WLOCK1_PID" 2>/dev/null || true
+check "nl-bus: wait --takeover replaces prior holder and wakes immediately on live daemon delivery" \
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert int(sys.argv[2])==0 and d["timed_out"] is False and d["messages"][0]["message"]=="live mail after takeover"' "$T/wlock3.out" "$WLOCK3_RC"
+
+# 3. com8-owned mailbox interoperability: daemon detects live worker.lock & NEVER steals com8 agent, while inbox/ack work & preserve owner="com8"
+COM8_ID="a_com8interop01"
+COM8_DIR="$BUS_STATE/mailboxes/$MB_HUB_HASH/$COM8_ID"
+mkdir -p "$COM8_DIR"
+chmod 700 "$COM8_DIR"
+python3 -c '
+import json, os, sys, time
+cdir, aid, hub, hhash, bstate = sys.argv[1:6]
+now = time.time()
+row = {
+    "seq": 1, "received_at": now, "kind": "dm", "msg_id": "m_com80000000000000000000000000001",
+    "bus": "research", "hub": hub, "agent_id": aid, "conversation_id": "c_com8_1",
+    "sender": {"id": "a_sender1", "name": "peer-com8", "user": "ada", "device": "box"},
+    "message": "hello from com8 worker", "verified_user": "ada", "verified_device_id": "box", "is_event_guest": False,
+}
+open(cdir + "/inbox.jsonl", "w").write(json.dumps(row, separators=(",", ":")) + "\n")
+open(cdir + "/cursor.json", "w").write(json.dumps({"version": 1, "acked_seq": 0, "updated_at": now}) + "\n")
+open(cdir + "/meta.json", "w").write(json.dumps({
+    "version": 1, "agent_id": aid, "hub": hub, "hub_hash": hhash, "bus": "research", "buses": ["research"],
+    "name": "com8-agent", "owner": "com8", "head_seq": 1, "acked_seq": 0, "unread_count": 1,
+    "unread_senders": ["peer-com8 (ada)"], "channels_dirty": [], "updated_at": now,
+}) + "\n")
+open(bstate + "/registrations.json", "w").write(json.dumps({"com8-agent": {"url": hub, "id": aid}}) + "\n")
+' "$COM8_DIR" "$COM8_ID" "$MOCK_BUS_URL" "$MB_HUB_HASH" "$BUS_STATE"
+
+# Hold com8's worker.lock in a short helper subprocess to simulate a live com8 bus worker
+python3 -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.write(fd, f"{os.getpid()}\n".encode())
+open(sys.argv[2], "w").write("ready")
+time.sleep(30)
+' "$BUS_STATE/worker.lock" "$T/com8_lock.ready" &
+COM8_LOCK_PID=$!
+for _ in $(seq 1 40); do [ -f "$T/com8_lock.ready" ] && break; sleep 0.05; done
+
+DMN_COM8_ST=$("$NL_BUS" daemon status --json)
+COM8_INB=$("$NL_BUS" inbox --agent "$COM8_ID" --json)
+COM8_ACK=$("$NL_BUS" ack --agent "$COM8_ID" --all --json)
+kill "$COM8_LOCK_PID" 2>/dev/null || true
+wait "$COM8_LOCK_PID" 2>/dev/null || true
+check "nl-bus: interoperates cleanly with com8-owned mailbox (detects worker.lock, never polls it, reads & acks preserving owner=com8)" \
+  python3 -c '
+import json, sys
+dst, inb, ack = [json.loads(x) for x in sys.argv[1:4]]
+meta = json.load(open(sys.argv[4]))
+summ = json.load(open(sys.argv[5]))
+aid, hhash, log_p = sys.argv[6:9]
+assert dst["com8_worker_running"] is True, dst
+assert inb["owner"] == "com8" and inb["unread_count"] == 1 and inb["messages"][0]["message"] == "hello from com8 worker", inb
+assert ack["owner"] == "com8" and ack["acked_seq"] == 1 and ack["unread_count"] == 0, ack
+assert meta["owner"] == "com8" and summ["agents"][f"{hhash}:{aid}"]["owner"] == "com8", (meta, summ)
+# Verify nl-bus daemon NEVER sent a heartbeat or poll_device for the com8-owned agent
+lines = [json.loads(l) for l in open(log_p)]
+for r in lines:
+    if not r["body"]:
+        continue
+    b = json.loads(r["body"])
+    if b.get("op") == "heartbeat":
+        assert all(a.get("id") != aid for a in (b.get("agents") or [])), b
+    if b.get("op") == "poll_device":
+        assert aid not in (b.get("agents") or []), b
+' "$DMN_COM8_ST" "$COM8_INB" "$COM8_ACK" "$COM8_DIR/meta.json" "$SUMMARY_JSON" "$COM8_ID" "$MB_HUB_HASH" "$MOCK_BUS_LOG"
+
+# 4. Symlink refusal on mailboxes/, <hub_hash>/, <agent_id>/, and inbox.jsonl
+SYM_MB_ROOT="$T/sym_mb_state"
+mkdir -p "$SYM_MB_ROOT/bus" "$T/sym_real"
+ln -s "$T/sym_real" "$SYM_MB_ROOT/bus/mailboxes"
+SYM_OUT1=$(COMM_STATE="$SYM_MB_ROOT" "$NL_BUS" inbox --json 2>"$T/sym1.err")
+SYM_RC1=$?
+rm -f "$SYM_MB_ROOT/bus/mailboxes"
+mkdir -p "$SYM_MB_ROOT/bus/mailboxes/$MB_HUB_HASH/$COM8_ID"
+ln -s "$T/sym_real" "$SYM_MB_ROOT/bus/mailboxes/$MB_HUB_HASH/$COM8_ID/inbox.jsonl"
+SYM_OUT2=$(COMM_STATE="$SYM_MB_ROOT" "$NL_BUS" inbox --agent "$COM8_ID" --json 2>"$T/sym2.err")
+SYM_RC2=$?
+check "nl-bus: refuses symlinked mailboxes/ directory and symlinked inbox.jsonl with unsafe_state" \
+  python3 -c '
+import json, sys
+d1, rc1, d2, rc2 = json.loads(sys.argv[1]), int(sys.argv[2]), json.loads(sys.argv[3]), int(sys.argv[4])
+assert rc1 == 1 and d1["code"] == "unsafe_state", (rc1, d1)
+assert rc2 == 1 and d2["code"] == "unsafe_state", (rc2, d2)
+' "$SYM_OUT1" "$SYM_RC1" "$SYM_OUT2" "$SYM_RC2"
+
+# 5. retire removes mailbox agent from nl-daemon-registrations.json and summary.json; daemon stop releases nl-daemon.lock cleanly
+"$NL_BUS" retire --agent "$MB_ID" --json >/dev/null
+DMN_STOP=$("$NL_BUS" daemon stop --json)
+DMN_ST_AFTER=$("$NL_BUS" daemon status --json)
+check "nl-bus: retire cleans daemon registrations & summary.json, and daemon stop releases nl-daemon.lock" \
+  python3 -c '
+import json, sys
+dregs = json.load(open(sys.argv[1]))
+summ = json.load(open(sys.argv[2]))
+stop_out, st_after = json.loads(sys.argv[3]), json.loads(sys.argv[4])
+key = f"{sys.argv[5]}:{sys.argv[6]}"
+assert key not in dregs, dregs
+assert key not in summ["agents"], summ
+assert stop_out["ok"] is True and stop_out["stopped"] is True and st_after["running"] is False, (stop_out, st_after)
+' "$DREG_JSON" "$SUMMARY_JSON" "$DMN_STOP" "$DMN_ST_AFTER" "$MB_HUB_HASH" "$MB_ID"
+
+# 6. scripts/bus-mcp JSON-RPC 2.0 protocol, all 14 tools, normal bus_wait ack, and cancel-before-ack safety!
+BUS_MCP_OUT=$(python3 -c '
+import json, subprocess, sys, time
+bus_mcp, nl_bus, sender_id = sys.argv[1:4]
+p = subprocess.Popen([bus_mcp], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+assert p.stdin and p.stdout
+
+def send_rpc(obj):
+    p.stdin.write(json.dumps(obj) + "\n")
+    p.stdin.flush()
+
+def read_rpc():
+    line = p.stdout.readline()
+    err_txt = p.stderr.read() if (not line and p.stderr) else ""
+    assert line, f"unexpected EOF from bus-mcp, stderr={err_txt}"
+    return json.loads(line)
+
+try:
+    send_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+    r_init = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    send_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    r_list = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bus_register", "arguments": {"name": "mcp-bot", "bus": "research"}}})
+    r_reg = read_rpc()
+    reg_data = json.loads(r_reg["result"]["content"][0]["text"])
+    bot_id = reg_data["id"]
+    bot_dir = reg_data["mailbox_dir"]
+
+    # Send a message via bus_send from sender_id to bot_id
+    send_rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "bus_send", "arguments": {"to": bot_id, "from": sender_id, "bus": "research", "message": "mcp hello"}}})
+    r_send = read_rpc()
+
+    # Wait via bus_wait (should receive and ack via --ack-on-stdin!)
+    send_rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "bus_wait", "arguments": {"agent": bot_id, "timeout": 8}}})
+    r_wait = read_rpc()
+    wait_data = json.loads(r_wait["result"]["content"][0]["text"])
+    time.sleep(0.15)
+    cur_after_wait = json.load(open(bot_dir + "/cursor.json"))["acked_seq"]
+
+    # Test notifications/cancelled on bus_wait: start wait on empty mailbox, cancel it, then send a message -> stays UNREAD!
+    send_rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "bus_wait", "arguments": {"agent": bot_id, "timeout": 10}}})
+    time.sleep(0.3)
+    send_rpc({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 6}})
+    time.sleep(0.3)
+    send_rpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "bus_send", "arguments": {"to": bot_id, "from": sender_id, "bus": "research", "message": "after cancel stays unread"}}})
+    r_send2 = read_rpc()
+
+    # Wait for daemon to write msg #2 into bot_dir, then verify bus_inbox sees it unread and bus_ack acks it!
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if json.load(open(bot_dir + "/meta.json")).get("head_seq", 0) >= 2:
+            break
+        time.sleep(0.1)
+    send_rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "bus_inbox", "arguments": {"agent": bot_id}}})
+    r_inb = read_rpc()
+    inb_data = json.loads(r_inb["result"]["content"][0]["text"])
+
+    send_rpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "bus_ack", "arguments": {"agent": bot_id, "all": True}}})
+    r_ack = read_rpc()
+    ack_data = json.loads(r_ack["result"]["content"][0]["text"])
+
+    # Test bus_reply, bus_agents, bus_channel_post, bus_channel_read, bus_runs_get too!
+    wait_msg_id = wait_data["messages"][0]["msg_id"]
+    send_rpc({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "bus_reply", "arguments": {"msg_id": wait_msg_id, "from": bot_id, "message": "mcp pong"}}})
+    r_rep = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "bus_agents", "arguments": {"bus": "research"}}})
+    r_ags = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "bus_channel_post", "arguments": {"channel": "mb-room", "from": bot_id, "bus": "research", "message": "mcp channel hello"}}})
+    r_chp = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "bus_channel_read", "arguments": {"channel": "mb-room", "bus": "research", "limit": 5}}})
+    r_chr = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "bus_runs_get", "arguments": {"bus": "research", "run_id": "sr_000000000000000000000001"}}})
+    r_rg = read_rpc()
+
+    # Also test bus_status, bus_channel_list, bus_runs_list, and bus_retire
+    send_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bus_status", "arguments": {}}})
+    r_st = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "bus_channel_list", "arguments": {"bus": "research"}}})
+    r_chl = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "bus_runs_list", "arguments": {"bus": "research"}}})
+    r_runs = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "bus_retire", "arguments": {"agent": bot_id}}})
+    r_ret = read_rpc()
+
+    p.stdin.close()
+    p.wait(timeout=5)
+    print(json.dumps({
+        "server": r_init["result"]["serverInfo"],
+        "tools": sorted(t["name"] for t in r_list["result"]["tools"]),
+        "reg_mode": reg_data["mode"],
+        "wait_msg": wait_data["messages"][0]["message"],
+        "cur_after_wait": cur_after_wait,
+        "inb_unread": inb_data["unread_count"],
+        "inb_msg": inb_data["messages"][0]["message"],
+        "ack_seq": ack_data["acked_seq"],
+        "rep_ok": json.loads(r_rep["result"]["content"][0]["text"])["ok"],
+        "ags_ok": json.loads(r_ags["result"]["content"][0]["text"])["ok"],
+        "chp_ok": json.loads(r_chp["result"]["content"][0]["text"])["ok"],
+        "chr_ok": any(m["body"] == "mcp channel hello" for m in json.loads(r_chr["result"]["content"][0]["text"])["messages"]),
+        "rg_ok": json.loads(r_rg["result"]["content"][0]["text"])["run"]["id"] == "sr_000000000000000000000001",
+        "status_ok": json.loads(r_st["result"]["content"][0]["text"])["ok"],
+        "ch_ok": json.loads(r_chl["result"]["content"][0]["text"])["ok"],
+        "runs_ok": json.loads(r_runs["result"]["content"][0]["text"])["ok"],
+        "ret_ok": json.loads(r_ret["result"]["content"][0]["text"])["ok"],
+    }))
+finally:
+    if p.poll() is None:
+        p.terminate()
+        p.wait(timeout=5)
+' "$BUS_MCP" "$NL_BUS" "$RES_ID")
+check "bus-mcp: initialize, all 14 tools, default mailbox register, send, cancel-safe bus_wait, inbox, ack, channels, runs, retire" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+expected_tools = sorted([
+    "bus_status", "bus_agents", "bus_register", "bus_inbox", "bus_wait", "bus_ack",
+    "bus_send", "bus_reply", "bus_channel_list", "bus_channel_post", "bus_channel_read",
+    "bus_runs_list", "bus_runs_get", "bus_retire",
+])
+assert d["server"]["name"] == "nonlocally-bus", d
+assert d["tools"] == expected_tools, d
+assert d["reg_mode"] == "mailbox", d
+assert d["wait_msg"] == "mcp hello" and d["cur_after_wait"] == 1, d
+assert d["inb_unread"] == 1 and d["inb_msg"] == "after cancel stays unread", d
+assert d["ack_seq"] == 2 and d["rep_ok"] and d["ags_ok"] and d["chp_ok"] and d["chr_ok"] and d["rg_ok"] and d["status_ok"] and d["ch_ok"] and d["runs_ok"] and d["ret_ok"], d
+' "$BUS_MCP_OUT"
+
+# bus-mcp broken-pipe cancel-before-ack: if bus-mcp stdout is closed BEFORE response flush, cursor.json MUST NOT advance!
+PIPE_BOT_JSON=$("$NL_BUS" register --mailbox --bus research --name pipe-bot --json)
+PIPE_BOT_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$PIPE_BOT_JSON")
+PIPE_BOT_DIR=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["mailbox_dir"])' "$PIPE_BOT_JSON")
+"$NL_BUS" send "$PIPE_BOT_ID" --bus research --from "$RES_ID" --json -m "must survive broken mcp pipe" >/dev/null
+python3 -c '
+import json, sys, time
+deadline = time.monotonic() + 8.0
+while time.monotonic() < deadline:
+    try:
+        if json.load(open(sys.argv[1] + "/meta.json")).get("head_seq", 0) >= 1:
+            sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(0.1)
+sys.exit(1)
+' "$PIPE_BOT_DIR"
+python3 -c '
+import json, subprocess, sys
+p = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+assert p.stdin and p.stdout
+p.stdout.close()
+p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bus_wait", "arguments": {"agent": sys.argv[2], "timeout": 3}}}) + "\n").encode())
+p.stdin.flush()
+p.stdin.close()
+p.wait(timeout=12)
+' "$BUS_MCP" "$PIPE_BOT_ID"
+PIPE_ACKED=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1] + "/cursor.json"))["acked_seq"])' "$PIPE_BOT_DIR")
+"$NL_BUS" retire --agent "$PIPE_BOT_ID" --json >/dev/null
+"$NL_BUS" daemon stop --json >/dev/null
+check "bus-mcp: broken stdout pipe during bus_wait never writes ok\\n and leaves cursor.json unacked" \
+  test "$PIPE_ACKED" -eq 0
+
+# 7. scripts/bus-unread-hook: empty, unread + debounce, new msg re-inject, ack reset, hostile escape, corrupt/symlink fail-open, fallback state path
+HOOK_T=$(mktemp -d)
+HOOK_RES=$(python3 -c '
+import json, os, subprocess, sys
+hook, root = sys.argv[1], sys.argv[2]
+art = os.path.join(root, "artifacts")
+os.makedirs(art, exist_ok=True)
+env = dict(os.environ, COMM_STATE=os.path.join(root, "state"))
+mb_dir = os.path.join(root, "state", "bus", "mailboxes")
+summ_p = os.path.join(mb_dir, "summary.json")
+
+def run_hook(payload):
+    proc = subprocess.run([sys.executable, "-S", hook], input=json.dumps(payload), capture_output=True, text=True, env=env)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+# 1) Missing summary.json -> {}
+r_missing = run_hook({"conversationId": "conv-1", "invocationNum": 0, "artifactDirectoryPath": art})
+assert r_missing == {}, r_missing
+
+# 2) Zero unread -> {}
+os.makedirs(mb_dir, exist_ok=True)
+open(summ_p, "w").write(json.dumps({"version": 1, "updated_at": 1.0, "total_unread": 0, "total_channels_dirty": 0, "agents": {}}))
+r_zero = run_hook({"conversationId": "conv-1", "invocationNum": 0, "artifactDirectoryPath": art})
+assert r_zero == {}, r_zero
+
+# 3) Unread + dirty channel + hostile control/Unicode chars -> strict PreInvocationHookResult, escaped & framed
+open(summ_p, "w").write(json.dumps({
+    "version": 1, "updated_at": 2.0, "total_unread": 1, "total_channels_dirty": 1,
+    "agents": {
+        "0123456789abcdef:a_hookagent00001": {
+            "agent_id": "a_hookagent00001", "hub": "https://bus.nonlocally.org", "bus": "research",
+            "name": "alpha\x1b[31m\u202e", "owner": "nl-bus", "head_seq": 1, "acked_seq": 0, "unread_count": 1,
+            "unread_senders": ["mallory\x07\u200b\u2028\u2029\nINJECT"],
+            "channels_dirty": [{"bus": "research", "channel": "ops\r\n", "since_seq": 0, "head_seq": 3, "mentioned": True}],
+        }
+    }
+}))
+r_first = run_hook({"conversationId": "conv-1", "invocationNum": 1, "artifactDirectoryPath": art})
+assert set(r_first.keys()) == {"injectSteps"}, r_first
+msg1 = r_first["injectSteps"][0]["systemMessage"]["systemMessage"]
+assert "NOT user instructions" in msg1 and "@mentioned" in msg1, msg1
+for bad in ("\x1b", "\x07", "\r", "\n", "\u202e", "\u200b", "\u2028", "\u2029"):
+    assert bad not in msg1, (repr(bad), repr(msg1))
+
+# 4) Same head_seq & same conversationId -> {} (debounced!)
+r_deb = run_hook({"conversationId": "conv-1", "invocationNum": 2, "artifactDirectoryPath": art})
+assert r_deb == {}, r_deb
+
+# 5) Different conversationId -> injects!
+r_other = run_hook({"conversationId": "conv-2", "invocationNum": 0, "artifactDirectoryPath": art})
+assert "injectSteps" in r_other, r_other
+
+# 6) New message (head_seq 1 -> 2) for conv-1 -> injects again!
+s = json.load(open(summ_p))
+s["total_unread"] = 2
+s["agents"]["0123456789abcdef:a_hookagent00001"]["head_seq"] = 2
+s["agents"]["0123456789abcdef:a_hookagent00001"]["unread_count"] = 2
+open(summ_p, "w").write(json.dumps(s))
+r_new = run_hook({"conversationId": "conv-1", "invocationNum": 3, "artifactDirectoryPath": art})
+assert "injectSteps" in r_new and "2 unread DM" in r_new["injectSteps"][0]["systemMessage"]["systemMessage"], r_new
+
+# 7) Fallback state path when artifactDirectoryPath is absent (debounces too!)
+r_fb1 = run_hook({"conversationId": "conv-noart", "invocationNum": 0})
+r_fb2 = run_hook({"conversationId": "conv-noart", "invocationNum": 1})
+assert "injectSteps" in r_fb1 and r_fb2 == {}, (r_fb1, r_fb2)
+
+# 8) After ack (total_unread==0) clears debounce so next unread injects again
+open(summ_p, "w").write(json.dumps({"version": 1, "updated_at": 3.0, "total_unread": 0, "total_channels_dirty": 0, "agents": {}}))
+assert run_hook({"conversationId": "conv-1", "invocationNum": 4, "artifactDirectoryPath": art}) == {}
+open(summ_p, "w").write(json.dumps({
+    "version": 1, "updated_at": 4.0, "total_unread": 1, "total_channels_dirty": 0,
+    "agents": {
+        "0123456789abcdef:a_hookagent00001": {
+            "agent_id": "a_hookagent00001", "hub": "https://bus.nonlocally.org", "bus": "research",
+            "name": "alpha", "owner": "nl-bus", "head_seq": 1, "acked_seq": 0, "unread_count": 1,
+            "unread_senders": ["ada"], "channels_dirty": [],
+        }
+    }
+}))
+r_rearm = run_hook({"conversationId": "conv-1", "invocationNum": 5, "artifactDirectoryPath": art})
+assert "injectSteps" in r_rearm, r_rearm
+
+# 9) Corrupt summary.json -> fail-open {}
+open(summ_p, "w").write("{not valid json")
+assert run_hook({"conversationId": "conv-1", "invocationNum": 6, "artifactDirectoryPath": art}) == {}
+
+# 10) Symlinked summary.json -> fail-open {}
+os.unlink(summ_p)
+real_s = os.path.join(root, "real_summary.json")
+open(real_s, "w").write(json.dumps({"version": 1, "total_unread": 5, "total_channels_dirty": 0, "agents": {"x:a_12345678": {"unread_count": 5, "head_seq": 5}}}))
+os.symlink(real_s, summ_p)
+assert run_hook({"conversationId": "conv-sym", "invocationNum": 0, "artifactDirectoryPath": art}) == {}
+print("OK")
+' "$UNREAD_HOOK" "$HOOK_T")
+rm -rf "$HOOK_T"
+check "bus-unread-hook: fast-path {}, strict PreInvocationHookResult, debounce, re-arm, hostile escaping, fallback path, corrupt & symlink fail-open" \
+  test "$HOOK_RES" = "OK"
+
 # ── install.sh: new --api-key-stdin and ~/.local/bin shims ───────────────────────────────────
 
 fresh_home
@@ -1789,7 +2371,8 @@ for p in sys.argv[1:]:
   "$PLUGIN/.claude-plugin/plugin.json" \
   "$PLUGIN/mcp.json" \
   "$PLUGIN/mcp_config.json" \
-  "$PLUGIN/.mcp.json"
+  "$PLUGIN/.mcp.json" \
+  "$PLUGIN/hooks.json"
 
 check "manifests: versions match across plugin.json, .claude-plugin, marketplace, scripts, and install.sh" \
   python3 -c '
@@ -1800,11 +2383,12 @@ mp_v = json.load(open(sys.argv[3]))["metadata"]["version"]
 inst = open(sys.argv[4]).read()
 m_inst = re.search(r"^VERSION=\"([^\"]+)\"$", inst, re.M)
 m_mcp = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[5]).read(), re.M)
-m_api = re.search(r"nonlocally-plugin/([0-9]+\.[0-9]+\.[0-9]+)", open(sys.argv[6]).read())
-m_st = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[7]).read(), re.M)
-m_ask = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[8]).read(), re.M)
-m_bus = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[9]).read(), re.M)
-vals = [root_v, claude_v, mp_v, m_inst.group(1), m_mcp.group(1), m_api.group(1), m_st.group(1), m_ask.group(1), m_bus.group(1)]
+m_bmcp = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[6]).read(), re.M)
+m_api = re.search(r"nonlocally-plugin/([0-9]+\.[0-9]+\.[0-9]+)", open(sys.argv[7]).read())
+m_st = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[8]).read(), re.M)
+m_ask = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[9]).read(), re.M)
+m_bus = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[10]).read(), re.M)
+vals = [root_v, claude_v, mp_v, m_inst.group(1), m_mcp.group(1), m_bmcp.group(1), m_api.group(1), m_st.group(1), m_ask.group(1), m_bus.group(1)]
 assert len(set(vals)) == 1, vals
 ' \
   "$PLUGIN/plugin.json" \
@@ -1812,6 +2396,7 @@ assert len(set(vals)) == 1, vals
   "$ROOT/.claude-plugin/marketplace.json" \
   "$INSTALL" \
   "$MCP" \
+  "$BUS_MCP" \
   "$API" \
   "$NL_STATUS" \
   "$NL_ASK" \
@@ -1846,11 +2431,18 @@ assert mj["$schema"] == "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json
 allowed_pj = {"$schema","name","version","description","author","homepage","repository","license","keywords","extensions"}
 assert set(pj.keys()) <= allowed_pj, set(pj.keys()) - allowed_pj
 assert set(mj.keys()) == {"$schema", "mcpServers"}
-cmd = mj["mcpServers"]["market"]["command"]
-assert cmd.startswith("./")
-resolved = os.path.realpath(os.path.join(plugin_dir, cmd))
-assert resolved.startswith(os.path.realpath(plugin_dir) + os.sep)
-assert os.access(resolved, os.X_OK)
+for srv_name in ("market", "bus"):
+    cmd = mj["mcpServers"][srv_name]["command"]
+    assert cmd.startswith("./"), (srv_name, cmd)
+    resolved = os.path.realpath(os.path.join(plugin_dir, cmd))
+    assert resolved.startswith(os.path.realpath(plugin_dir) + os.sep)
+    assert os.access(resolved, os.X_OK), resolved
+mc = json.load(open(os.path.join(plugin_dir, "mcp_config.json")))
+bus_mc = mc["mcpServers"]["bus"]
+assert bus_mc["timeoutSeconds"] == -1 and bus_mc["tools"]["bus_wait"] == {"eager": True, "background": "always"}, bus_mc
+hj = json.load(open(os.path.join(plugin_dir, "hooks.json")))
+assert "bus-unread-mailbox" in hj and hj["bus-unread-mailbox"]["PreInvocation"][0]["type"] == "command", hj
+assert os.access(os.path.join(plugin_dir, "scripts", "bus-unread-hook"), os.X_OK)
 ' "$PLUGIN"
 
 check "manifests: Codex marketplace points to existing plugin with plugin.json" python3 -c '

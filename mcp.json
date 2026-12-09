@@ -4,6 +4,10 @@
     "market": {
       "type": "stdio",
       "command": "./scripts/market-mcp"
+    },
+    "bus": {
+      "type": "stdio",
+      "command": "./scripts/bus-mcp"
     }
   }
 }

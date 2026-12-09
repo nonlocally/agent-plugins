@@ -3,6 +3,38 @@
     "market": {
       "command": "python3",
       "args": ["${PLUGIN_ROOT}/scripts/market-mcp"]
+    },
+    "bus": {
+      "command": "python3",
+      "args": ["${PLUGIN_ROOT}/scripts/bus-mcp"],
+      "timeoutSeconds": -1,
+      "tools": {
+        "bus_wait": {
+          "eager": true,
+          "background": "always"
+        },
+        "bus_inbox": {
+          "eager": true
+        },
+        "bus_ack": {
+          "eager": true
+        },
+        "bus_send": {
+          "eager": true
+        },
+        "bus_reply": {
+          "eager": true
+        },
+        "bus_register": {
+          "eager": true
+        },
+        "bus_agents": {
+          "eager": true
+        },
+        "bus_status": {
+          "eager": true
+        }
+      }
     }
   }
 }

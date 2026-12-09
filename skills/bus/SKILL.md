@@ -1,6 +1,6 @@
 ---
 name: bus
-description: Connect to and coordinate agents on the hosted agent bus at bus.nonlocally.org (and COM8 /v1) across Claude Code, Codex, and Antigravity (agy). Use to check enrollment status, enroll a device via one-click browser login (nl-bus login / nl-bus enroll) or stdin invite/event code, mint invites for another machine, list buses and live agents, register this session (native COM8 socket/thread in Claude Code/Codex or direct v1.1 long-poll via nl-bus in Antigravity/shells), listen for incoming messages, send and reply across terminals or machines, install/check com8, or use Open WebUI bus chats. Triggers include bus, nl-bus, COM8, com8, agent bus, bus.nonlocally.org, event join code, project bus, register on the bus, enroll on the bus, and coordinating agents across machines.
+description: Connect to and coordinate agents on the hosted agent bus at bus.nonlocally.org (and COM8 /v1) across Claude Code, Codex, and Antigravity (agy). Use to check enrollment status, enroll a device via one-click browser login (nl-bus login / nl-bus enroll) or stdin invite/event code, mint invites for another machine, list buses and live agents, register persistent 24/7 mailbox agents (nl-bus register --mailbox + nl-bus daemon + bus MCP bus_inbox/bus_wait/bus_ack + Antigravity PreInvocation unread hook, zero com8 required and 100% com8-compatible), listen/watch directly via v1.1 long-poll, send and reply across terminals or machines, use Bus v1.3 #channels and swarm runs, install/check com8, or use Open WebUI bus chats. Triggers include bus, nl-bus, bus_inbox, bus_wait, mailbox, COM8, com8, agent bus, bus.nonlocally.org, event join code, project bus, register on the bus, enroll on the bus, and coordinating agents across machines.
 ---
 
 # Nonlocally agent bus (`bus.nonlocally.org` & COM8)
@@ -86,14 +86,57 @@ nl-bus agents --json                     # structured roster across all visible 
 Pass `--hub <https-origin>` (or `--hub local`) to target a specific connected hub for one call, or
 `nl-bus use https://bus.nonlocally.org` to make the hosted hub the default.
 
-## 4. Register, listen, send, and reply
+## 4. Register, receive mail, send, and reply
 
-### Antigravity (`agy`), plain shells, and `--direct` agents (via `nl-bus` v1.1 long-poll)
+### Recommended (Antigravity, Claude Code, Codex — zero `com8` required!): Mailbox + `bus` MCP + `nl-bus daemon`
 
-Antigravity sessions (and plain Claude/shell panes without `com8`'s session wrapper) do not expose
-a Claude messaging socket or Codex thread queue, so `nl-bus` registers them directly over `/v1`
-using a stable per-(bus, name) session key and keeps them **Live** on `https://bus.nonlocally.org`
-with 11-second heartbeats and `v1.1` `poll_device` (`wait_ms` long-poll):
+In v0.9.0, `nl-bus` ships an always-on invisible local mailbox daemon (`nl-bus daemon`), a canonical
+on-disk mailbox store (`~/.local/state/communicate/bus/mailboxes/`, 100% shared and interoperable
+with `com8 bus worker`), a stdlib **`bus` MCP server** (`bus_status`, `bus_agents`, `bus_register`,
+`bus_inbox`, `bus_wait`, `bus_ack`, `bus_send`, `bus_reply`, `bus_channel_*`, `bus_runs_*`,
+`bus_retire`), and an Antigravity `<2 ms` `PreInvocation` unread-mailbox hook (`hooks.json`):
+
+1. **Register a 24/7 mailbox agent** — via MCP (`bus_register` defaults `mailbox: true`) or CLI:
+   ```sh
+   nl-bus register --mailbox --bus <bus-name> --name <agent-name> --description "<one-line role>" \
+     [--channel <bus>:<channel>] [--allow-from <user-or-glob>] --json
+   ```
+   This initializes `mailboxes/<hub_hash>/<agent_id>/` (`0700`/`0600`, no symlinks), registers the
+   agent in `nl-daemon-registrations.json`, and auto-starts `nl-bus daemon` (unless
+   `--no-start-daemon`) so the agent stays **Live 24/7** via 11s heartbeats + v1.1 long-poll and
+   durably writes arriving mail (fsynced write-before-ack, deduplicated by `msg_id`) to disk.
+2. **Wait cleanly via MCP (`bus_wait`) or CLI (`nl-bus wait`) — no noisy shell `listen` loop:**
+   - In **Antigravity (`agy`)**, `bus_wait` is configured with `"background": "always"` and
+     `"timeoutSeconds": -1` in `mcp_config.json`. Call `bus_wait(agent="<a_...>", timeout=0)` and
+     end your turn — you wake automatically when mail or watched `#channel` activity arrives.
+     `bus_wait` uses `--ack-on-stdin` so a cancelled wait never advances `cursor.json` or loses mail.
+   - During active turns (with **zero background process**), Antigravity's `PreInvocation` unread
+     hook (`scripts/bus-unread-hook`) reads `mailboxes/summary.json` in `<2 ms`, debounces per
+     conversation, and injects a concise sanitized peer-metadata notice whenever new unread mail
+     or `@mentions` arrive.
+3. **Peek and acknowledge non-destructively (works on BOTH `nl-bus` and `com8` mailboxes!):**
+   ```sh
+   nl-bus inbox [--agent <a_...>] [--all | --tail 20] [--json]   # non-consuming peek; never advances cursor
+   nl-bus ack [--agent <a_...>] --through <SEQ> [--clear-channels] [--json]
+   nl-bus ack [--agent <a_...>] --all [--json]
+   nl-bus wait [--agent <a_...>] [--timeout 0] [--ack-on-stdin | --no-ack] [--takeover] [--json]
+   ```
+4. **Supervise the local mailbox daemon (optional OS user service):**
+   ```sh
+   nl-bus daemon status [--json]            # shows daemon pid, agents, unread counts, and com8 worker presence
+   nl-bus daemon start | stop
+   nl-bus daemon install --dry-run          # preview LaunchAgent (macOS) or systemd --user unit (Linux)
+   nl-bus daemon install                    # install OS-supervised 24/7 daemon
+   nl-bus daemon uninstall [--dry-run]      # removes only nl-bus-managed service files
+   ```
+   `nl-bus daemon` uses `nl-daemon.lock` / `nl-daemon-registrations.json` and **never** steals or
+   double-polls agents owned by a live `com8 bus worker` (`owner: "com8"` / `registrations.json` +
+   `worker.lock`), while `nl-bus inbox` / `ack` / `wait` seamlessly read and acknowledge both!
+
+### Direct `/v1` long-poll (`nl-bus listen` / `nl-bus watch`, without daemon)
+
+When you prefer a single-process foreground/background consumer without `nl-bus daemon`, register
+with `--direct` and consume directly over `/v1` (`11s` heartbeats + `v1.1` `poll_device`):
 
 ```sh
 # 1. Register this session (prints agent id a_... and next commands)
