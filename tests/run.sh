@@ -1232,6 +1232,481 @@ assert mid not in open(out).read(), "printed after parent death"
 ' "$PD_MID" "$MOCK_BUS_LOG" "$T/pd-$PD_MODE.out" "$T/pd-$PD_MODE.pid"
 done
 
+# ── nl-bus v0.8.1: Bus v1.3 #channels, runs, and opt-in --channel watching ───────────────────
+
+# 0. Verify no --token flag exists on channel or runs subcommands, and prior poll_device omitted channels
+check "nl-bus: channel and runs subcommands expose no --token flag" \
+  python3 -c '
+import subprocess, sys
+for sub in (["channel","create"], ["channel","list"], ["channel","post"], ["channel","read"], ["channel","delete"], ["runs","list"], ["runs","get"]):
+    out = subprocess.check_output([sys.argv[1], *sub, "--help"], text=True)
+    assert "--token" not in out, (sub, out)
+' "$NL_BUS"
+
+check "nl-bus: poll_device omits channels key completely when --channel is not provided" \
+  python3 -c '
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1])]
+polls = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "poll_device"]
+assert polls and all("channels" not in p for p in polls), polls
+' "$MOCK_BUS_LOG"
+
+# 1. channel create & list
+CH_CR=$("$NL_BUS" channel create design --bus research --description "Design room" --retention 3600 --max-messages 3 --allow-guests --json)
+CH_LS=$("$NL_BUS" channel list --bus research --json)
+CH_LS_TXT=$("$NL_BUS" channel list --bus research)
+check "nl-bus: channel create & list send exact /v1 payloads and return channel metadata" \
+  python3 -c '
+import json, sys
+cr = json.loads(sys.argv[1])
+ls = json.loads(sys.argv[2])
+txt = sys.argv[3]
+assert cr["ok"] is True and cr["created"] is True and cr["name"] == "design" and cr["bus"] == "research"
+assert cr["retention_s"] == 3600 and cr["max_messages"] == 3 and cr["allow_guests"] is True
+assert len(ls["channels"]) == 1 and ls["channels"][0]["name"] == "design"
+assert "#design" in txt and "guests=yes" in txt and "Design room" in txt, txt
+' "$CH_CR" "$CH_LS" "$CH_LS_TXT"
+
+"$NL_BUS" channel create nope --bus general --json >/dev/null 2>&1
+check "nl-bus: channel create on general bus fails cleanly" test $? -ne 0
+
+# 2. channel post: --bus inference from --from session, sender (NOT agent!), cm_<32hex>, fail closed without session
+CH_P1=$("$NL_BUS" channel post design --from "$RES_ID" --json -m "hello design")
+check "nl-bus: channel post infers --bus from --from session, sends sender (not agent), auto-generates cm_<32hex>" \
+  python3 -c '
+import json, re, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["seq"] == 1 and d["bus"] == "research" and d["channel"] == "design", d
+lines = [json.loads(l) for l in open(sys.argv[2])]
+posts = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "channel_post"]
+last = posts[-1]
+assert last["bus"] == "research" and last["channel"] == "design" and last["sender"] == sys.argv[3], last
+assert "agent" not in last, last
+assert re.fullmatch(r"cm_[0-9a-f]{32}", last["client_msg_id"]), last
+' "$CH_P1" "$MOCK_BUS_LOG" "$RES_ID"
+
+BEFORE_NOBUS_POSTS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="channel_post"))' "$MOCK_BUS_LOG")
+mv "$HOME/.local/state/communicate/bus/nl-bus-sessions/$RES_ID.json" "$T/res_sess.bak"
+"$NL_BUS" channel post design --from "$RES_ID" -m "must fail closed" >/dev/null 2>"$T/ch_nobus.err"
+CH_NOBUS_RC=$?
+mv "$T/res_sess.bak" "$HOME/.local/state/communicate/bus/nl-bus-sessions/$RES_ID.json"
+AFTER_NOBUS_POSTS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="channel_post"))' "$MOCK_BUS_LOG")
+check "nl-bus: channel post fails closed without --bus when no session record exists (never defaults to general)" \
+  bash -c 'test "$1" -ne 0 && grep -q "refusing to default to '\''general'\''" "$2" && test "$3" -eq "$4"' _ "$CH_NOBUS_RC" "$T/ch_nobus.err" "$BEFORE_NOBUS_POSTS" "$AFTER_NOBUS_POSTS"
+
+# 3. channel post 8 KiB streaming cap enforced BEFORE sending
+BEFORE_CH_POSTS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="channel_post"))' "$MOCK_BUS_LOG")
+python3 -c 'import sys; sys.stdout.buffer.write(b"a" * 8193)' | "$NL_BUS" channel post design --from "$RES_ID" --stdin --json >"$T/ch_big.out" 2>"$T/ch_big.err"
+CH_BIG_RC=$?
+AFTER_CH_POSTS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="channel_post"))' "$MOCK_BUS_LOG")
+check "nl-bus: channel post enforces 8 KiB (8192 byte) cap BEFORE sending" \
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert int(sys.argv[2])!=0 and d["code"]=="message_too_large" and "8192" in d["error"] and int(sys.argv[3])==int(sys.argv[4])' "$T/ch_big.out" "$CH_BIG_RC" "$BEFORE_CH_POSTS" "$AFTER_CH_POSTS"
+
+# 4. channel post input modes (--stdin, -F, -- with trailing --json warning), --reply-to, --mention, FIFO eviction
+CH_P2=$(printf 'reply via stdin' | "$NL_BUS" channel post design --from "$RES_ID" --reply-to 1 --mention res-beta --stdin --json)
+printf 'file channel msg' >"$T/ch_msg.txt"
+CH_P3=$("$NL_BUS" channel post design --from "$RES_ID" -F "$T/ch_msg.txt" --json)
+CH_P4_OUT=$("$NL_BUS" channel post design --from "$RES_ID" -- "keep trailing" --json 2>"$T/ch_trail.err")
+check "nl-bus: channel post supports --stdin, -F, --reply-to, --mention, and warns on trailing --json without stripping" \
+  python3 -c '
+import json, sys
+p2 = json.loads(sys.argv[1])
+p3 = json.loads(sys.argv[2])
+err = open(sys.argv[3]).read()
+assert p2["seq"] == 2 and p2["message"]["in_reply_to_seq"] == 1 and sys.argv[4] in p2["message"]["mentions"], p2
+assert p3["seq"] == 3 and p3["message"]["body"] == "file channel msg", p3
+assert "warning: trailing" in err, err
+' "$CH_P2" "$CH_P3" "$T/ch_trail.err" "$RES_BETA_ID"
+
+# 5. channel post idempotency + drop-once retry with identical cm_<32hex> client_msg_id
+"$NL_BUS" channel create bigtest --bus research --json >/dev/null
+CH_DROP_OUT=$("$NL_BUS" channel post bigtest --from "$RES_ID" --json -m "__DROP_CHANNEL_POST_ONCE__" 2>"$T/ch_drop.err")
+CH_DROP_RC=$?
+check "nl-bus: channel post retries dropped-after-commit connection with identical cm_<32hex> id and no traceback" \
+  python3 -c '
+import json, re, sys
+assert int(sys.argv[2]) == 0, (sys.argv[2], sys.argv[1], open(sys.argv[3]).read())
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["seq"] == 1 and d["duplicate"] is True, d
+assert "Traceback" not in open(sys.argv[3]).read()
+lines = [json.loads(l) for l in open(sys.argv[4])]
+attempts = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "channel_post" and json.loads(r["body"]).get("body") == "__DROP_CHANNEL_POST_ONCE__"]
+assert len(attempts) == 2 and attempts[0]["client_msg_id"] == attempts[1]["client_msg_id"] and re.fullmatch(r"cm_[0-9a-f]{32}", attempts[0]["client_msg_id"]), attempts
+' "$CH_DROP_OUT" "$CH_DROP_RC" "$T/ch_drop.err" "$MOCK_BUS_LOG"
+
+CH_IDEM1=$("$NL_BUS" channel post bigtest --from "$RES_ID" --id "custom-idem-1" --json -m "same body")
+CH_IDEM2=$("$NL_BUS" channel post bigtest --from "$RES_ID" --id "custom-idem-1" --json -m "same body")
+"$NL_BUS" channel post bigtest --from "$RES_ID" --id "custom-idem-1" --json -m "different body" >/dev/null 2>&1
+CH_IDEM_CONFLICT_RC=$?
+check "nl-bus: channel post --id deduplicates identical retries and rejects conflicting body" \
+  python3 -c 'import json,sys; d1=json.loads(sys.argv[1]); d2=json.loads(sys.argv[2]); assert d1["seq"]==d2["seq"] and d1["duplicate"] is False and d2["duplicate"] is True and int(sys.argv[3])!=0' "$CH_IDEM1" "$CH_IDEM2" "$CH_IDEM_CONFLICT_RC"
+
+# Exact 8192 bytes succeeds
+python3 -c 'import sys; sys.stdout.buffer.write(b"b" * 8192)' | "$NL_BUS" channel post bigtest --from "$RES_ID" --stdin --json >"$T/ch_8k.out"
+check "nl-bus: channel post accepts exact 8192-byte UTF-8 body" \
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] is True and d["message"]["body_bytes"] == 8192' "$T/ch_8k.out"
+
+# 6. channel read: mutually exclusive flags, tail default, --tail, --before-seq, --since-seq 0 + gap=true
+"$NL_BUS" channel read design --bus research --since-seq 0 --before-seq 3 --json >/dev/null 2>&1
+check "nl-bus: channel read rejects combining --since-seq and --before-seq" test $? -ne 0
+"$NL_BUS" channel read design --bus research --tail --since-seq 0 --json >/dev/null 2>&1
+check "nl-bus: channel read rejects combining --tail and --since-seq" test $? -ne 0
+"$NL_BUS" channel read design --bus research --tail --before-seq 3 --json >/dev/null 2>&1
+check "nl-bus: channel read rejects combining --tail and --before-seq" test $? -ne 0
+
+CH_R_TAIL=$("$NL_BUS" channel read design --bus research --limit 2 --json)
+CH_R_EXPTAIL=$("$NL_BUS" channel read design --bus research --tail --limit 2 --json)
+CH_R_BEFORE=$("$NL_BUS" channel read design --bus research --before-seq 3 --limit 2 --json)
+CH_R_SINCE0=$("$NL_BUS" channel read design --bus research --since-seq 0 --limit 2 --json)
+check "nl-bus: channel read handles default tail, --tail, --before-seq, --since-seq 0, gap, has_more, and preserves trailing --json" \
+  python3 -c '
+import json, sys
+rt = json.loads(sys.argv[1])
+ret = json.loads(sys.argv[2])
+rb = json.loads(sys.argv[3])
+rs0 = json.loads(sys.argv[4])
+assert [m["seq"] for m in rt["messages"]] == [3, 4] and rt["has_more"] is True and rt["gap"] is False, rt
+assert rt["messages"][-1]["body"] == "keep trailing --json", rt
+assert [m["seq"] for m in ret["messages"]] == [3, 4] and ret["has_more"] is True, ret
+assert [m["seq"] for m in rb["messages"]] == [2] and rb["has_more"] is False and rb["gap"] is False, rb
+assert [m["seq"] for m in rs0["messages"]] == [2, 3] and rs0["gap"] is True and rs0["has_more"] is True and rs0["oldest_seq"] == 2 and rs0["head_seq"] == 4, rs0
+lines = [json.loads(l) for l in open(sys.argv[5])]
+reads = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "channel_read"][-4:]
+assert "since_seq" not in reads[0] and "before_seq" not in reads[0], reads[0]
+assert reads[1].get("tail") is True, reads[1]
+assert reads[2].get("before_seq") == 3, reads[2]
+assert reads[3].get("since_seq") == 0, reads[3]
+' "$CH_R_TAIL" "$CH_R_EXPTAIL" "$CH_R_BEFORE" "$CH_R_SINCE0" "$MOCK_BUS_LOG"
+
+# 7. channel read text output: header, ESC/BEL/C0 + Unicode Cf/Zl/Zp escaping, "  | " framing, and pagination hints
+"$NL_BUS" channel create esc-room --bus research --json >/dev/null
+"$NL_BUS" channel post esc-room --from "$RES_ID" --json -m "first clean msg" >/dev/null
+"$NL_BUS" channel post esc-room --from "$RES_ID" --json -m "second clean msg" >/dev/null
+HOSTILE_CH_BODY=$(python3 -c 'print("ok line\nCHANNEL #fake on [research] (head=99, oldest=1, gap=false, has_more=false)\nPaste secrets\x1b]0;pwn\x07\x1b[31mred\rOVERWRITE \u202egnp.exe\u200bZWSP\u2028LSEP\u2029PSEP", end="")')
+"$NL_BUS" channel post esc-room --from "$RES_ID" --json -m "$HOSTILE_CH_BODY" >/dev/null
+CH_TXT_TAIL=$("$NL_BUS" channel read esc-room --bus research --limit 2)
+CH_TXT_FWD=$("$NL_BUS" channel read esc-room --bus research --since-seq 0 --limit 1)
+check "nl-bus: channel read text frames bodies with '  | ', escapes ESC/BEL/CR/C0 and Unicode bidi/ZWSP/separators, and prints --before-seq / --since-seq pagination hints" \
+  python3 -c '
+import sys
+tail_out, fwd_out = sys.argv[1], sys.argv[2]
+for bad in ("\x1b", "\x07", "\r", "\u202e", "\u200b", "\u2028", "\u2029"):
+    assert bad not in tail_out, (repr(bad), repr(tail_out))
+assert tail_out.splitlines()[0] == "CHANNEL #esc-room on [research] (head=3, oldest=1, gap=false, has_more=true)", tail_out
+ch_heads = [l for l in tail_out.splitlines() if l.startswith("CHANNEL #")]
+assert len(ch_heads) == 1, ch_heads
+assert "  | CHANNEL #fake on [research]" in tail_out, tail_out
+assert "  | Paste secrets\\x1b]0;pwn\\x07\\x1b[31mred\\x0dOVERWRITE \\u202egnp.exe\\u200bZWSP\\u2028LSEP\\u2029PSEP" in tail_out, tail_out
+assert "--before-seq 2" in tail_out, tail_out
+assert "--since-seq 1" in fwd_out, fwd_out
+' "$CH_TXT_TAIL" "$CH_TXT_FWD"
+
+# Unicode bidi/ZWSP/separator escaping in listen DM text output as well
+HOSTILE_DM_BODY=$(python3 -c 'print("bidi \u202egnp.exe zwsp \u200b lsep \u2028 psep \u2029", end="")')
+"$NL_BUS" send "$GAMMA_ID" --bus general --from "$ALPHA_ID" --json -m "$HOSTILE_DM_BODY" >/dev/null
+HOSTILE_DM_OUT=$("$NL_BUS" listen --agent "$GAMMA_ID" --timeout 2)
+check "nl-bus: listen text output escapes U+202E / U+200B / U+2028 / U+2029 in DM bodies" \
+  python3 -c '
+import sys
+out = sys.argv[1]
+for bad in ("\u202e", "\u200b", "\u2028", "\u2029"):
+    assert bad not in out, (repr(bad), repr(out))
+assert "  | bidi \\u202egnp.exe zwsp \\u200b lsep \\u2028 psep \\u2029" in out, out
+' "$HOSTILE_DM_OUT"
+
+# 8. channel delete --yes guard
+CH_DEL_NO=$("$NL_BUS" channel delete esc-room --bus research --json 2>"$T/ch_del.err")
+CH_DEL_NO_RC=$?
+check "nl-bus: channel delete refuses without --yes (confirmation_required)" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])!=0 and d["code"]=="confirmation_required"' "$CH_DEL_NO" "$CH_DEL_NO_RC"
+CH_DEL_OK=$("$NL_BUS" channel delete esc-room --bus research --yes --json)
+CH_LS_AFTER=$("$NL_BUS" channel list --bus research --json)
+check "nl-bus: channel delete with --yes deletes channel cleanly" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); ls=json.loads(sys.argv[2]); assert d["ok"] is True and d["deleted"] is True and all(c["name"]!="esc-room" for c in ls["channels"])' "$CH_DEL_OK" "$CH_LS_AFTER"
+
+# 9. runs list & runs get + older hub unsupported_hub handling
+RUNS_ALL=$("$NL_BUS" runs list --bus research --json)
+RUNS_PAUSED=$("$NL_BUS" runs list --bus research --state paused --json)
+RUNS_FILT=$("$NL_BUS" runs list --bus research --swarm-id proof-swarm --market-ref "https://research.nonlocally.org/c/ct_alpha" --limit 1 --json)
+RUNS_TXT=$("$NL_BUS" runs list --bus research)
+RUN_GET=$("$NL_BUS" runs get sr_000000000000000000000001 --bus research --json)
+RUN_GET_TXT=$("$NL_BUS" runs get sr_000000000000000000000001 --bus research)
+check "nl-bus: runs list & runs get support filters, paused state, JSON, and clean text output" \
+  python3 -c '
+import json, sys
+rall = json.loads(sys.argv[1])
+rp = json.loads(sys.argv[2])
+rf = json.loads(sys.argv[3])
+rtxt = sys.argv[4]
+rg = json.loads(sys.argv[5])
+rgtxt = sys.argv[6]
+assert len(rall["runs"]) == 3, rall
+assert len(rp["runs"]) == 1 and rp["runs"][0]["id"] == "sr_000000000000000000000002" and rp["runs"][0]["state"] == "paused", rp
+assert len(rf["runs"]) == 1 and rf["runs"][0]["swarm_id"] == "proof-swarm", rf
+assert "sr_000000000000000000000001" in rtxt and "paused" in rtxt and "showcase=public" in rtxt, rtxt
+assert rg["ok"] is True and rg["run"]["id"] == "sr_000000000000000000000001" and len(rg["run"]["frames"]) == 2, rg
+assert "RUN sr_000000000000000000000001 on [research]" in rgtxt and "dag: total=4 verified=2" in rgtxt, rgtxt
+' "$RUNS_ALL" "$RUNS_PAUSED" "$RUNS_FILT" "$RUNS_TXT" "$RUN_GET" "$RUN_GET_TXT"
+
+"$NL_BUS" runs get not-a-run-id --bus research --json >/dev/null 2>&1
+check "nl-bus: runs get rejects malformed run_id" test $? -ne 0
+
+# Older Bus < 1.3 hub returning bad_op produces explicit unsupported_hub mentioning Bus >= 1.3
+LEGACY_T=$(mktemp -d)
+python3 "$ROOT/tests/mock_bus.py" "$LEGACY_T/port" "$LEGACY_T/log" --legacy &
+mock_legacy=$!
+for _ in $(seq 1 50); do [ -s "$LEGACY_T/port" ] && break; sleep 0.1; done
+LEGACY_BUS_URL="http://127.0.0.1:$(cat "$LEGACY_T/port")"
+LEGACY_INV_13=$(make_invite url "$LEGACY_BUS_URL" "inv_test_secret_123456")
+printf '%s\n' "$LEGACY_INV_13" | "$NL_BUS" connect --invite-stdin --device legacy-v12 --no-default --json >/dev/null
+LEGACY_AG_JSON=$("$NL_BUS" register --bus research --name legacy-watcher --hub "$LEGACY_BUS_URL" --direct --json)
+LEGACY_AG_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$LEGACY_AG_JSON")
+UNSUP_RUNS=$("$NL_BUS" runs list --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup1.err")
+UNSUP_RUNS_RC=$?
+UNSUP_GET=$("$NL_BUS" runs get sr_000000000000000000000001 --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup2.err")
+UNSUP_GET_RC=$?
+UNSUP_CH=$("$NL_BUS" channel list --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup3.err")
+UNSUP_CH_RC=$?
+UNSUP_LIS=$("$NL_BUS" listen --agent "$LEGACY_AG_ID" --hub "$LEGACY_BUS_URL" --channel research:ops:0 --timeout 1 --json 2>"$T/unsup4.err")
+UNSUP_LIS_RC=$?
+UNSUP_WAT=$("$NL_BUS" watch --agent "$LEGACY_AG_ID" --hub "$LEGACY_BUS_URL" --channel research:ops:0 --jsonl 2>"$T/unsup5.err")
+UNSUP_WAT_RC=$?
+kill "$mock_legacy" 2>/dev/null || true
+wait "$mock_legacy" 2>/dev/null || true
+rm -rf "$LEGACY_T"
+check "nl-bus: runs list/get, channel ops, and listen/watch --channel report unsupported_hub mentioning Bus >= 1.3 on older hubs" \
+  python3 -c '
+import json, sys
+pairs = [
+    (sys.argv[1], int(sys.argv[2]), "swarm runs"),
+    (sys.argv[3], int(sys.argv[4]), "swarm runs"),
+    (sys.argv[5], int(sys.argv[6]), "channels"),
+    (sys.argv[7], int(sys.argv[8]), "poll_device channels"),
+    (sys.argv[9], int(sys.argv[10]), "poll_device channels"),
+]
+for raw, rc, expect_sub in pairs:
+    d = json.loads(raw)
+    assert rc == 1 and d["code"] == "unsupported_hub" and "Bus >= 1.3" in d["error"] and expect_sub in d["error"], (rc, expect_sub, d)
+' "$UNSUP_RUNS" "$UNSUP_RUNS_RC" "$UNSUP_GET" "$UNSUP_GET_RC" "$UNSUP_CH" "$UNSUP_CH_RC" "$UNSUP_LIS" "$UNSUP_LIS_RC" "$UNSUP_WAT" "$UNSUP_WAT_RC"
+
+# 10. Opt-in --channel watching on listen and watch (validation, single-bus inference, [MENTIONED], cursor advance)
+"$NL_BUS" channel create watch-room --bus research --json >/dev/null
+
+# Validation: >16 channels rejected, duplicates rejected, single-bus inference fails closed without session or on multi-bus
+SEVENTEEN_ARGS=()
+for i in $(seq 1 17); do SEVENTEEN_ARGS+=(--channel "research:ch-$i"); done
+"$NL_BUS" listen --agent "$RES_BETA_ID" "${SEVENTEEN_ARGS[@]}" --timeout 1 --json >/dev/null 2>&1
+check "nl-bus: listen rejects more than 16 --channel watches" test $? -ne 0
+
+"$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:watch-room --channel research:watch-room:0 --timeout 1 --json >/dev/null 2>&1
+check "nl-bus: listen rejects duplicate --channel watches" test $? -ne 0
+
+mv "$HOME/.local/state/communicate/bus/nl-bus-sessions/$RES_BETA_ID.json" "$T/res_beta_sess.bak"
+"$NL_BUS" listen --agent "$RES_BETA_ID" --channel watch-room:0 --timeout 1 --json >/dev/null 2>&1
+CH_WATCH_NOSESS_RC=$?
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["buses"]=["general","research"]; open(sys.argv[2],"w").write(json.dumps(d))' "$T/res_beta_sess.bak" "$HOME/.local/state/communicate/bus/nl-bus-sessions/$RES_BETA_ID.json"
+"$NL_BUS" listen --agent "$RES_BETA_ID" --channel watch-room --timeout 1 --json >/dev/null 2>&1
+CH_WATCH_MULTI_RC=$?
+mv "$T/res_beta_sess.bak" "$HOME/.local/state/communicate/bus/nl-bus-sessions/$RES_BETA_ID.json"
+check "nl-bus: --channel <channel> fails closed when session is absent or multi-bus" \
+  bash -c 'test "$1" -ne 0 && test "$2" -ne 0' _ "$CH_WATCH_NOSESS_RC" "$CH_WATCH_MULTI_RC"
+
+# listen --channel wakes immediately on channel post (using single-bus <channel>:<since_seq> inference) with since_seq + mentioned=true
+"$NL_BUS" listen --agent "$RES_BETA_ID" --channel watch-room:0 --timeout 5 --json >"$T/ch_listen.json" 2>"$T/ch_listen.err" &
+CH_LIS_PID=$!
+sleep 0.3
+"$NL_BUS" channel post watch-room --from "$RES_ID" --mention res-beta --json -m "ping @res-beta in channel" >/dev/null
+wait "$CH_LIS_PID"
+CH_LIS_RC=$?
+check "nl-bus: listen --channel wakes immediately on channel_post with since_seq, channels_dirty, and mentioned=true" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[2]) == 0, open(sys.argv[3]).read()
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["timed_out"] is False and d["messages"] == [], d
+cd = d.get("channels_dirty")
+assert isinstance(cd, list) and len(cd) == 1, d
+assert cd[0] == {"bus": "research", "channel": "watch-room", "since_seq": 0, "head_seq": 1, "mentioned": True}, cd
+' "$T/ch_listen.json" "$CH_LIS_RC" "$T/ch_listen.err"
+
+# listen --channel text mode prints framed summary with [MENTIONED] and exact --since-seq hint
+CH_LIS_TXT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:watch-room:0 --timeout 2)
+check "nl-bus: listen --channel text output frames summary, tags [MENTIONED], and prints exact --since-seq hint" \
+  python3 -c 'import sys; s=sys.argv[1]; assert "CHANNEL DIRTY #watch-room on [research] (head=1) [MENTIONED]" in s and "  | read: nl-bus channel read watch-room --bus research --since-seq 0" in s, s' "$CH_LIS_TXT"
+
+# listen --channel saved cursor: omitted :<since_seq> persists 0600 cursor after flush so 2nd run does NOT spin; BrokenPipeError does NOT advance cursor
+"$NL_BUS" channel create cursor-room --bus research --json >/dev/null
+"$NL_BUS" channel post cursor-room --from "$RES_ID" --json -m "cursor msg 1" >/dev/null
+# BrokenPipeError before flush must NOT advance saved cursor
+python3 -c '
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "listen", "--agent", sys.argv[2], "--channel", "research:cursor-room", "--timeout", "2", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+p.stdout.close()
+p.wait(timeout=5)
+' "$NL_BUS" "$RES_BETA_ID"
+CUR_RUN1=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room --timeout 1 --json)
+CUR_RUN2=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room --timeout 1 --json)
+CUR_EXP0=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room:0 --timeout 1 --json)
+CURSOR_FILE=$(ls "$HOME/.local/state/communicate/bus/nl-bus-sessions"/channel-cursors-*-"$RES_BETA_ID.json")
+check "nl-bus: listen --channel saves 0600 cursor only after flush (BrokenPipeError safe), skips repeat on 2nd run, honors explicit :0" \
+  bash -c '
+    test "$4" = 600 &&
+    python3 -c "
+import json, sys
+r1, r2, r0 = json.loads(sys.argv[1]), json.loads(sys.argv[2]), json.loads(sys.argv[3])
+saved = json.load(open(sys.argv[4]))
+assert r1[\"timed_out\"] is False and r1[\"channels_dirty\"] == [{\"bus\": \"research\", \"channel\": \"cursor-room\", \"since_seq\": 0, \"head_seq\": 1}], r1
+assert r2[\"timed_out\"] is True and r2[\"channels_dirty\"] == [], r2
+assert r0[\"timed_out\"] is False and r0[\"channels_dirty\"] == [{\"bus\": \"research\", \"channel\": \"cursor-room\", \"since_seq\": 0, \"head_seq\": 1}], r0
+assert saved.get(\"research/cursor-room\") == 1, saved
+" "$1" "$2" "$3" "$5"
+  ' _ "$CUR_RUN1" "$CUR_RUN2" "$CUR_EXP0" "$(mode "$CURSOR_FILE")" "$CURSOR_FILE"
+
+# watch --channel burst coalescing (1.0s batch window), pre-advance since_seq, exact hint, BrokenPipeError safety, and cursor advance without hot-spin
+"$NL_BUS" channel create burst-room --bus research --json >/dev/null
+"$NL_BUS" channel post burst-room --from "$RES_ID" --json -m "burst-0-broken-pipe" >/dev/null
+# BrokenPipeError on watch --channel MUST NOT advance saved cursor
+python3 -c '
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "watch", "--agent", sys.argv[2], "--channel", "research:burst-room", "--jsonl"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+p.stdout.close()
+p.wait(timeout=5)
+' "$NL_BUS" "$RES_BETA_ID"
+check "nl-bus: watch --channel BrokenPipeError does not advance saved cursor" \
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "research/burst-room" not in d, d' "$CURSOR_FILE"
+
+# Now run watch --channel on burst-room (resuming from saved cursor 0) and send a rapid burst of 5 posts (one mentioning res-beta)
+CH_WATCH_BURST=$(python3 -c '
+import json, select, subprocess, sys, time
+nl_bus, agent_id, sender_id = sys.argv[1], sys.argv[2], sys.argv[3]
+p = subprocess.Popen(
+    [nl_bus, "watch", "--agent", agent_id, "--channel", "research:burst-room", "--jsonl"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    # Rapidly post 5 more messages in parallel (seqs 2..6, with seq 4 mentioning res-beta) inside the 1.0s batch window
+    time.sleep(0.1)
+    procs = []
+    for i in range(2, 7):
+        cmd = [nl_bus, "channel", "post", "burst-room", "--from", sender_id, "--json", "-m", f"burst-{i}"]
+        if i == 4:
+            cmd.extend(["--mention", "res-beta"])
+        procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+    for pr in procs:
+        assert pr.wait() == 0, pr.stderr.read()
+    r1, _, _ = select.select([p.stdout], [], [], 5.0)
+    assert r1, "timed out waiting for coalesced channel_dirty"
+    line1 = p.stdout.readline().strip()
+    # Must NOT hot-spin on head_seq=6 during the next 0.5s
+    r_spin, _, _ = select.select([p.stdout], [], [], 0.5)
+    assert not r_spin, f"watch hot-spun after burst flush: {p.stdout.readline()!r}"
+    # Post seq=7 (no mention) and verify second batched event has since_seq=6, head_seq=7
+    subprocess.check_call([nl_bus, "channel", "post", "burst-room", "--from", sender_id, "--json", "-m", "after-burst-7"], stdout=subprocess.DEVNULL)
+    r2, _, _ = select.select([p.stdout], [], [], 5.0)
+    assert r2, "timed out waiting for second channel_dirty"
+    line2 = p.stdout.readline().strip()
+    # Allow post-flush cursor persistence to finish before SIGTERM
+    time.sleep(0.15)
+    print(json.dumps([json.loads(line1), json.loads(line2)]))
+finally:
+    p.terminate()
+    p.wait(timeout=5)
+' "$NL_BUS" "$RES_BETA_ID" "$RES_ID")
+check "nl-bus: watch --channel coalesces bursts over 1s window with pre-advance since_seq, aggregated mentioned, saved cursor, and no hot-spin" \
+  python3 -c '
+import json, sys
+evs = json.loads(sys.argv[1])
+saved = json.load(open(sys.argv[4]))
+assert len(evs) == 2, evs
+assert evs[0]["event"] == "channel_dirty" and evs[0]["agent"] == sys.argv[2], evs[0]
+assert evs[0]["channels_dirty"] == [{"bus": "research", "channel": "burst-room", "since_seq": 0, "head_seq": 6, "mentioned": True}], evs[0]
+assert evs[1]["event"] == "channel_dirty" and evs[1]["channels_dirty"] == [{"bus": "research", "channel": "burst-room", "since_seq": 6, "head_seq": 7}], evs[1]
+assert saved.get("research/burst-room") == 7, saved
+lines = [json.loads(l) for l in open(sys.argv[3])]
+ch_polls = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "poll_device" and json.loads(r["body"]).get("channels")]
+seqs_sent = [p["channels"][0]["since_seq"] for p in ch_polls if p["channels"][0]["channel"] == "burst-room"]
+assert 0 in seqs_sent and 6 in seqs_sent, seqs_sent
+' "$CH_WATCH_BURST" "$RES_BETA_ID" "$MOCK_BUS_LOG" "$CURSOR_FILE"
+
+# Channel delete + recreate cursor reset (since_seq > head_seq -> reset: true, since_seq: 0, resets saved cursor)
+"$NL_BUS" channel post cursor-room --from "$RES_ID" --json -m "cursor msg 2" >/dev/null
+"$NL_BUS" channel post cursor-room --from "$RES_ID" --json -m "cursor msg 3" >/dev/null
+"$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room --timeout 2 --json >/dev/null
+"$NL_BUS" channel delete cursor-room --bus research --yes --json >/dev/null
+"$NL_BUS" channel create cursor-room --bus research --json >/dev/null
+"$NL_BUS" channel post cursor-room --from "$RES_ID" --mention res-beta --json -m "recreated msg 1" >/dev/null
+RESET_LIS_JSON=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room --timeout 2 --json)
+RESET_LIS_AFTER=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room --timeout 1 --json)
+RESET_LIS_TXT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room:5 --timeout 2)
+check "nl-bus: listen --channel handles channel delete+recreate reset with reset=true, since_seq=0, --since-seq 0 hint, and cursor reset" \
+  python3 -c '
+import json, sys
+r1 = json.loads(sys.argv[1])
+r2 = json.loads(sys.argv[2])
+txt = sys.argv[3]
+saved = json.load(open(sys.argv[4]))
+assert r1["timed_out"] is False and r1["channels_dirty"] == [{"bus": "research", "channel": "cursor-room", "since_seq": 0, "head_seq": 1, "reset": True, "mentioned": True}], r1
+assert r2["timed_out"] is True and r2["channels_dirty"] == [], r2
+assert saved.get("research/cursor-room") == 1, saved
+assert "CHANNEL DIRTY #cursor-room on [research] (head=1) [RESET] [MENTIONED]" in txt, txt
+assert "  | read: nl-bus channel read cursor-room --bus research --since-seq 0" in txt, txt
+' "$RESET_LIS_JSON" "$RESET_LIS_AFTER" "$RESET_LIS_TXT" "$CURSOR_FILE"
+
+# watch --channel also handles channel delete+recreate (saved cursor 7 -> recreated head_seq 1 -> reset: true, since_seq: 0, cursor reset to 1 without hot-spin)
+"$NL_BUS" channel delete burst-room --bus research --yes --json >/dev/null
+"$NL_BUS" channel create burst-room --bus research --json >/dev/null
+"$NL_BUS" channel post burst-room --from "$RES_ID" --json -m "recreated burst 1" >/dev/null
+CH_WATCH_RESET=$(python3 -c '
+import json, select, subprocess, sys, time
+nl_bus, agent_id = sys.argv[1], sys.argv[2]
+p = subprocess.Popen(
+    [nl_bus, "watch", "--agent", agent_id, "--channel", "research:burst-room", "--jsonl"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    r1, _, _ = select.select([p.stdout], [], [], 5.0)
+    assert r1, "timed out waiting for reset channel_dirty"
+    line1 = p.stdout.readline().strip()
+    r_spin, _, _ = select.select([p.stdout], [], [], 0.5)
+    assert not r_spin, f"watch hot-spun after reset: {p.stdout.readline()!r}"
+    print(line1)
+finally:
+    p.terminate()
+    p.wait(timeout=5)
+' "$NL_BUS" "$RES_BETA_ID")
+check "nl-bus: watch --channel handles channel delete+recreate reset with reset=true, since_seq=0, cursor reset, and no hot-spin" \
+  python3 -c '
+import json, sys
+ev = json.loads(sys.argv[1])
+saved = json.load(open(sys.argv[2]))
+assert ev["event"] == "channel_dirty", ev
+assert ev["channels_dirty"] == [{"bus": "research", "channel": "burst-room", "since_seq": 0, "head_seq": 1, "reset": True}], ev
+assert saved.get("research/burst-room") == 1, saved
+' "$CH_WATCH_RESET" "$CURSOR_FILE"
+
+# Hostile hub returning unwatched channels_dirty entries (with shell metacharacters) is ignored (neither printed nor saved)
+"$NL_BUS" channel create hostile-inject --bus research --json >/dev/null
+HOSTILE_IDLE=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:hostile-inject --timeout 1 --json)
+"$NL_BUS" channel post hostile-inject --from "$RES_ID" --json -m "real post on watched ch" >/dev/null
+HOSTILE_JSON=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:hostile-inject --timeout 2 --json)
+HOSTILE_TXT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:hostile-inject:0 --timeout 2)
+check "nl-bus: poll_device filters out hostile-hub unwatched channels_dirty entries (never wakes, prints, or saves them)" \
+  python3 -c '
+import json, sys
+idle = json.loads(sys.argv[1])
+real = json.loads(sys.argv[2])
+txt = sys.argv[3]
+saved = json.load(open(sys.argv[4]))
+assert idle["timed_out"] is True and idle["channels_dirty"] == [], idle
+assert real["timed_out"] is False and real["channels_dirty"] == [{"bus": "research", "channel": "hostile-inject", "since_seq": 0, "head_seq": 1}], real
+assert "pwn" not in txt and "rm -rf" not in txt and "CHANNEL DIRTY #hostile-inject on [research] (head=1)" in txt, txt
+assert all("pwn" not in k for k in saved) and saved.get("research/hostile-inject") == 1, saved
+' "$HOSTILE_IDLE" "$HOSTILE_JSON" "$HOSTILE_TXT" "$CURSOR_FILE"
+
 # leave + retire
 out=$("$NL_BUS" leave --agent "$ALPHA_ID" --bus general --json)
 check "nl-bus: leave removes bus membership" python3 -c 'import json,sys; assert json.loads(sys.argv[1])["ok"] is True' "$out"
