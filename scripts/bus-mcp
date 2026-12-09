@@ -2,15 +2,15 @@
 """Stdlib-only JSON-RPC 2.0 stdio MCP server for the nonlocally agent bus (nl-bus).
 
 Wraps skills/bus/scripts/nl-bus for Antigravity (agy), Claude Code, and Codex.
-Supports concurrent tool execution, MCP notifications/cancelled, and cancel-safe
-at-least-once mailbox waits via `nl-bus wait --ack-on-stdin`.
+Supports concurrent tool execution, MCP notifications/cancelled, immediate
+in-flight cancellation on stdin EOF, and cancel-safe at-least-once mailbox
+waits via `nl-bus wait --ack-on-stdin`.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -25,6 +25,18 @@ NL_BUS_PATH = Path(__file__).resolve().parent.parent / "skills" / "bus" / "scrip
 _stdout_lock = threading.Lock()
 _inflight_lock = threading.Lock()
 _terminating = threading.Event()
+
+
+def _is_valid_rpc_id(value: Any) -> bool:
+    return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def _ensure_valid_utf8(value: str, label: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"argument '{label}' contains invalid UTF-8 surrogate code points") from None
+    return value
 
 
 class _RequestState:
@@ -66,18 +78,21 @@ _early_cancelled: list[Any] = []
 
 
 def _emit(payload: Any) -> bool:
-    line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    try:
+        line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    except (ValueError, TypeError, UnicodeEncodeError):
+        return False
     with _stdout_lock:
         try:
-            sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
             return True
-        except (BrokenPipeError, OSError):
+        except (BrokenPipeError, OSError, ValueError):
             return False
 
 
 def _emit_error(msg_id: Any, code: int, message: str) -> None:
-    if msg_id is None:
+    if msg_id is None or not _is_valid_rpc_id(msg_id):
         return
     _emit({"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}})
 
@@ -90,7 +105,7 @@ def _tool_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
 
 
 def _tool_json_result(obj: Any, *, is_error: bool = False) -> dict[str, Any]:
-    return _tool_result(json.dumps(obj, indent=2, ensure_ascii=False), is_error=is_error)
+    return _tool_result(json.dumps(obj, indent=2, ensure_ascii=True), is_error=is_error)
 
 
 def _req_str(args: dict[str, Any], *names: str, required: bool = True, allow_dash: bool = True) -> str | None:
@@ -99,6 +114,7 @@ def _req_str(args: dict[str, Any], *names: str, required: bool = True, allow_das
             val = args[name]
             if not isinstance(val, str):
                 raise ValueError(f"argument '{name}' must be a string")
+            _ensure_valid_utf8(val, name)
             if not allow_dash and val.startswith("-"):
                 raise ValueError(f"argument '{name}' must not start with '-'")
             if required and not val:
@@ -141,9 +157,10 @@ def _opt_str_list(args: dict[str, Any], name: str) -> list[str]:
         return []
     val = args[name]
     if isinstance(val, str):
+        _ensure_valid_utf8(val, name)
         return [val] if val else []
     if isinstance(val, list) and all(isinstance(x, str) for x in val):
-        return [x for x in val if x]
+        return [_ensure_valid_utf8(x, name) for x in val if x]
     raise ValueError(f"argument '{name}' must be an array of strings")
 
 
@@ -154,10 +171,11 @@ def _run_nl_bus(
     stdin_text: str | None = None,
     timeout: float | None = 60.0,
 ) -> tuple[int, str, str]:
+    inp = stdin_text.encode("utf-8") if stdin_text is not None else None
     cmd = [sys.executable, str(NL_BUS_PATH), *argv]
     proc = subprocess.Popen(
         cmd,
-        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdin=subprocess.PIPE if inp is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -169,7 +187,6 @@ def _run_nl_bus(
             pass
         return -1, "", "cancelled"
     try:
-        inp = stdin_text.encode("utf-8") if stdin_text is not None else None
         out_b, err_b = proc.communicate(input=inp, timeout=timeout)
         return proc.returncode, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
     except subprocess.TimeoutExpired:
@@ -200,20 +217,19 @@ def _format_cli_result(rc: int, stdout: str, stderr: str) -> dict[str, Any]:
 
 
 def _handle_bus_wait(msg_id: Any, args: dict[str, Any], state: _RequestState) -> None:
-    agent = _req_str(args, "agent", "agent_id", required=False, allow_dash=False)
+    agent = _req_str(args, "agent", "agent_id", required=True, allow_dash=False)
+    assert agent is not None
     timeout_val = _opt_number(args, "timeout", default=0.0)
     assert timeout_val is not None
     if timeout_val < 0:
         raise ValueError("argument 'timeout' must be non-negative")
     no_ack = _opt_bool(args, "no_ack", default=False)
     takeover = _opt_bool(args, "takeover", default=False)
-    hub = _req_str(args, "hub", required=False, allow_dash=False)
+    hub = _req_str(args, "hub", required=False)
 
-    argv = ["wait", "--timeout", str(timeout_val), "--json"]
-    if agent:
-        argv.extend(["--agent", agent])
+    argv = ["wait", f"--agent={agent}", f"--timeout={timeout_val}", "--json"]
     if hub:
-        argv.extend(["--hub", hub])
+        argv.append(f"--hub={hub}")
     if takeover:
         argv.append("--takeover")
     if no_ack:
@@ -264,7 +280,7 @@ def _handle_bus_wait(msg_id: Any, args: dict[str, Any], state: _RequestState) ->
                 pass
             rc = proc.wait(timeout=5)
             result = _format_cli_result(rc, rest_out, rest_err)
-            if not state.cancelled.is_set() and msg_id is not None:
+            if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
                 _emit({"jsonrpc": "2.0", "id": msg_id, "result": result})
             return
 
@@ -272,7 +288,6 @@ def _handle_bus_wait(msg_id: Any, args: dict[str, Any], state: _RequestState) ->
         try:
             parsed = json.loads(line_str)
         except ValueError:
-            # Fallback if non-compact multi-line JSON ever appeared (e.g., --no-ack mode)
             rest_out = proc.stdout.read().decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(line_str + "\n" + rest_out)
@@ -300,12 +315,12 @@ def _handle_bus_wait(msg_id: Any, args: dict[str, Any], state: _RequestState) ->
                     "id": msg_id,
                     "result": _tool_json_result(parsed, is_error=is_error),
                 }
-                encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
                 try:
-                    sys.stdout.write(encoded + "\n")
-                    sys.stdout.flush()
+                    encoded = (json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+                    sys.stdout.buffer.write(encoded)
+                    sys.stdout.buffer.flush()
                     flushed = True
-                except (BrokenPipeError, OSError):
+                except (BrokenPipeError, OSError, ValueError, TypeError, UnicodeEncodeError):
                     flushed = False
             else:
                 flushed = True
@@ -334,93 +349,92 @@ def _handle_bus_wait(msg_id: Any, args: dict[str, Any], state: _RequestState) ->
 
 def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dict[str, Any]:
     if name == "bus_status":
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        hub = _req_str(args, "hub", required=False)
         argv = ["status", "--json"]
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_agents":
-        bus = _req_str(args, "bus", required=False, allow_dash=False)
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        bus = _req_str(args, "bus", required=False)
+        hub = _req_str(args, "hub", required=False)
         argv = ["agents", "--json"]
         if bus:
-            argv.extend(["--bus", bus])
+            argv.append(f"--bus={bus}")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_register":
-        reg_name = _req_str(args, "name", required=True, allow_dash=False)
+        reg_name = _req_str(args, "name", required=True)
         assert reg_name is not None
-        bus = _req_str(args, "bus", required=False, allow_dash=False) or "general"
+        bus = _req_str(args, "bus", required=False) or "general"
         desc = _req_str(args, "description", required=False) or ""
         mailbox = _opt_bool(args, "mailbox", default=True)
         channels = _opt_str_list(args, "channels")
         allow_from = _opt_str_list(args, "allow_from")
-        kind = _req_str(args, "kind", required=False, allow_dash=False)
-        session_key = _req_str(args, "session_key", required=False, allow_dash=False)
+        kind = _req_str(args, "kind", required=False)
+        session_key = _req_str(args, "session_key", required=False)
         no_start = _opt_bool(args, "no_start_daemon", default=False)
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        hub = _req_str(args, "hub", required=False)
 
-        argv = ["register", "--bus", bus, "--name", reg_name, "--json"]
+        argv = ["register", f"--bus={bus}", f"--name={reg_name}", "--json"]
         if desc:
-            argv.extend(["--description", desc])
+            argv.append(f"--description={desc}")
         if mailbox:
             argv.append("--mailbox")
         else:
             argv.append("--direct")
         for ch in channels:
-            argv.extend(["--channel", ch])
+            argv.append(f"--channel={ch}")
         for pat in allow_from:
-            argv.extend(["--allow-from", pat])
+            argv.append(f"--allow-from={pat}")
         if kind:
-            argv.extend(["--kind", kind])
+            argv.append(f"--kind={kind}")
         if session_key:
-            argv.extend(["--session-key", session_key])
+            argv.append(f"--session-key={session_key}")
         if no_start and mailbox:
             argv.append("--no-start-daemon")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_inbox":
-        agent = _req_str(args, "agent", "agent_id", required=False, allow_dash=False)
+        agent = _req_str(args, "agent", "agent_id", required=False)
         show_all = _opt_bool(args, "all", default=False)
         tail = _opt_int(args, "tail")
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        hub = _req_str(args, "hub", required=False)
         argv = ["inbox", "--json"]
         if agent:
-            argv.extend(["--agent", agent])
+            argv.append(f"--agent={agent}")
         if show_all:
             argv.append("--all")
         if tail is not None:
-            argv.extend(["--tail", str(tail)])
+            argv.append(f"--tail={tail}")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_ack":
-        agent = _req_str(args, "agent", "agent_id", required=False, allow_dash=False)
+        agent = _req_str(args, "agent", "agent_id", required=True, allow_dash=False)
+        assert agent is not None
         through = _opt_int(args, "through")
         ack_all = _opt_bool(args, "all", default=False)
         clear_ch = _opt_bool(args, "clear_channels", default=False)
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
-        argv = ["ack", "--json"]
-        if agent:
-            argv.extend(["--agent", agent])
+        hub = _req_str(args, "hub", required=False)
+        argv = ["ack", f"--agent={agent}", "--json"]
         if through is not None:
-            argv.extend(["--through", str(through)])
+            argv.append(f"--through={through}")
         if ack_all:
             argv.append("--all")
         if clear_ch:
             argv.append("--clear-channels")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
@@ -430,24 +444,24 @@ def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dic
             raise ValueError("missing required argument 'to'")
         message = _req_str(args, "message", required=True)
         assert message is not None
-        sender = _req_str(args, "from", "from_agent", "sender", required=True, allow_dash=False)
+        sender = _req_str(args, "from", "from_agent", "sender", required=True)
         assert sender is not None
-        bus = _req_str(args, "bus", required=False, allow_dash=False)
+        bus = _req_str(args, "bus", required=False)
         wait_s = _opt_number(args, "wait", default=0.0)
-        msg_id = _req_str(args, "id", required=False, allow_dash=False)
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        msg_id = _req_str(args, "id", required=False)
+        hub = _req_str(args, "hub", required=False)
 
-        argv = ["send", "--from", sender, "--stdin", "--json"]
+        argv = ["send", f"--from={sender}", "--stdin", "--json"]
         for t in targets:
-            argv.extend(["--to", t])
+            argv.append(f"--to={t}")
         if bus:
-            argv.extend(["--bus", bus])
+            argv.append(f"--bus={bus}")
         if wait_s is not None and wait_s > 0:
-            argv.extend(["--wait", str(wait_s)])
+            argv.append(f"--wait={wait_s}")
         if msg_id:
-            argv.extend(["--id", msg_id])
+            argv.append(f"--id={msg_id}")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         timeout = (wait_s + 20.0) if (wait_s and wait_s > 0) else 60.0
         rc, out, err = _run_nl_bus(argv, state, stdin_text=message, timeout=timeout)
         return _format_cli_result(rc, out, err)
@@ -457,26 +471,26 @@ def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dic
         assert msg_id is not None
         message = _req_str(args, "message", required=True)
         assert message is not None
-        sender = _req_str(args, "from", "from_agent", "sender", required=True, allow_dash=False)
+        sender = _req_str(args, "from", "from_agent", "sender", required=True)
         assert sender is not None
-        request_id = _req_str(args, "request_id", required=False, allow_dash=False)
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        request_id = _req_str(args, "request_id", required=False)
+        hub = _req_str(args, "hub", required=False)
 
-        argv = ["reply", msg_id, "--from", sender, "--stdin", "--json"]
+        argv = ["reply", msg_id, f"--from={sender}", "--stdin", "--json"]
         if request_id:
-            argv.extend(["--request-id", request_id])
+            argv.append(f"--request-id={request_id}")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state, stdin_text=message)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_channel_list":
-        bus = _req_str(args, "bus", required=True, allow_dash=False)
+        bus = _req_str(args, "bus", required=True)
         assert bus is not None
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
-        argv = ["channel", "list", "--bus", bus, "--json"]
+        hub = _req_str(args, "hub", required=False)
+        argv = ["channel", "list", f"--bus={bus}", "--json"]
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
@@ -485,95 +499,95 @@ def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dic
         assert channel is not None
         message = _req_str(args, "message", "body", required=True)
         assert message is not None
-        sender = _req_str(args, "from", "from_agent", "sender", required=True, allow_dash=False)
+        sender = _req_str(args, "from", "from_agent", "sender", required=True)
         assert sender is not None
-        bus = _req_str(args, "bus", required=False, allow_dash=False)
+        bus = _req_str(args, "bus", required=False)
         reply_to = _opt_int(args, "reply_to")
         mentions = _opt_str_list(args, "mentions")
-        client_id = _req_str(args, "id", required=False, allow_dash=False)
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        client_id = _req_str(args, "id", required=False)
+        hub = _req_str(args, "hub", required=False)
 
-        argv = ["channel", "post", channel, "--from", sender, "--stdin", "--json"]
+        argv = ["channel", "post", channel, f"--from={sender}", "--stdin", "--json"]
         if bus:
-            argv.extend(["--bus", bus])
+            argv.append(f"--bus={bus}")
         if reply_to is not None:
-            argv.extend(["--reply-to", str(reply_to)])
+            argv.append(f"--reply-to={reply_to}")
         for m in mentions:
-            argv.extend(["--mention", m])
+            argv.append(f"--mention={m}")
         if client_id:
-            argv.extend(["--id", client_id])
+            argv.append(f"--id={client_id}")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state, stdin_text=message)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_channel_read":
         channel = _req_str(args, "channel", "name", required=True, allow_dash=False)
         assert channel is not None
-        bus = _req_str(args, "bus", required=True, allow_dash=False)
+        bus = _req_str(args, "bus", required=True)
         assert bus is not None
         since_seq = _opt_int(args, "since_seq")
         before_seq = _opt_int(args, "before_seq")
         tail = _opt_bool(args, "tail", default=False)
         limit = _opt_int(args, "limit")
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        hub = _req_str(args, "hub", required=False)
 
-        argv = ["channel", "read", channel, "--bus", bus, "--json"]
+        argv = ["channel", "read", channel, f"--bus={bus}", "--json"]
         if since_seq is not None:
-            argv.extend(["--since-seq", str(since_seq)])
+            argv.append(f"--since-seq={since_seq}")
         if before_seq is not None:
-            argv.extend(["--before-seq", str(before_seq)])
+            argv.append(f"--before-seq={before_seq}")
         if tail:
             argv.append("--tail")
         if limit is not None:
-            argv.extend(["--limit", str(limit)])
+            argv.append(f"--limit={limit}")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_runs_list":
-        bus = _req_str(args, "bus", required=True, allow_dash=False)
+        bus = _req_str(args, "bus", required=True)
         assert bus is not None
-        swarm_id = _req_str(args, "swarm_id", required=False, allow_dash=False)
-        run_state = _req_str(args, "state", required=False, allow_dash=False)
-        market_ref = _req_str(args, "market_ref", required=False, allow_dash=False)
+        swarm_id = _req_str(args, "swarm_id", required=False)
+        run_state = _req_str(args, "state", required=False)
+        market_ref = _req_str(args, "market_ref", required=False)
         limit = _opt_int(args, "limit")
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
+        hub = _req_str(args, "hub", required=False)
 
-        argv = ["runs", "list", "--bus", bus, "--json"]
+        argv = ["runs", "list", f"--bus={bus}", "--json"]
         if swarm_id:
-            argv.extend(["--swarm-id", swarm_id])
+            argv.append(f"--swarm-id={swarm_id}")
         if run_state:
-            argv.extend(["--state", run_state])
+            argv.append(f"--state={run_state}")
         if market_ref:
-            argv.extend(["--market-ref", market_ref])
+            argv.append(f"--market-ref={market_ref}")
         if limit is not None:
-            argv.extend(["--limit", str(limit)])
+            argv.append(f"--limit={limit}")
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_runs_get":
         run_id = _req_str(args, "run_id", required=True, allow_dash=False)
         assert run_id is not None
-        bus = _req_str(args, "bus", required=True, allow_dash=False)
+        bus = _req_str(args, "bus", required=True)
         assert bus is not None
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
-        argv = ["runs", "get", run_id, "--bus", bus, "--json"]
+        hub = _req_str(args, "hub", required=False)
+        argv = ["runs", "get", run_id, f"--bus={bus}", "--json"]
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_retire":
-        agent = _req_str(args, "agent", "agent_id", required=True, allow_dash=False)
+        agent = _req_str(args, "agent", "agent_id", required=True)
         assert agent is not None
-        hub = _req_str(args, "hub", required=False, allow_dash=False)
-        argv = ["retire", "--agent", agent, "--json"]
+        hub = _req_str(args, "hub", required=False)
+        argv = ["retire", f"--agent={agent}", "--json"]
         if hub:
-            argv.extend(["--hub", hub])
+            argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
@@ -639,7 +653,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "description": "Optional agent ID (a_...). Omit to inspect the sole/unread mailbox or all mailboxes."},
+                "agent": {"type": "string", "description": "Optional agent ID (a_...). Omit to inspect all local mailboxes."},
                 "all": {"type": "boolean", "description": "If true, include already-acked messages in addition to unread messages."},
                 "tail": {"type": "integer", "minimum": 1, "description": "Optional number of most recent retained messages to return."},
                 "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
@@ -649,16 +663,17 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "bus_wait",
-        "description": "Wait for unread messages or dirty #channels in a local mailbox. Uses cancel-safe --ack-on-stdin so cancelled waits never lose mail.",
+        "description": "Wait for unread messages or dirty #channels in a local mailbox. Uses cancel-before-write --ack-on-stdin so waits cancelled before response flush never advance cursor.json.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "description": "Optional agent ID (a_...; inferred if only one local mailbox exists)."},
+                "agent": {"type": "string", "description": "Target mailbox agent ID (a_..., required)."},
                 "timeout": {"type": "number", "minimum": 0, "description": "Seconds to wait (default: 0 = wait indefinitely).", "default": 0},
                 "no_ack": {"type": "boolean", "description": "If true, return unread mail without advancing cursor.json."},
                 "takeover": {"type": "boolean", "description": "If true, replace an existing waiter holding wait.lock."},
                 "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
             },
+            "required": ["agent"],
             "additionalProperties": False,
         },
     },
@@ -668,12 +683,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "agent": {"type": "string", "description": "Optional agent ID (a_...; inferred if unambiguous)."},
+                "agent": {"type": "string", "description": "Target mailbox agent ID (a_..., required)."},
                 "through": {"type": "integer", "minimum": 0, "description": "Advance acked_seq through this sequence number."},
                 "all": {"type": "boolean", "description": "Acknowledge all unread messages and clear channels_dirty."},
                 "clear_channels": {"type": "boolean", "description": "Clear channels_dirty notices."},
                 "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
             },
+            "required": ["agent"],
             "additionalProperties": False,
         },
     },
@@ -837,18 +853,18 @@ def _handle_tool_call(msg_id: Any, params: Any, state: _RequestState) -> None:
             return
 
         result = _dispatch_tool(name, tool_args, state)
-        if not state.cancelled.is_set() and msg_id is not None:
+        if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
             _emit({"jsonrpc": "2.0", "id": msg_id, "result": result})
     except KeyError:
         _emit_error(msg_id, -32601, f"Unknown tool: {params.get('name') if isinstance(params, dict) else ''}")
-    except ValueError as exc:
-        if not state.cancelled.is_set() and msg_id is not None:
+    except (ValueError, TypeError, UnicodeEncodeError) as exc:
+        if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
             _emit({"jsonrpc": "2.0", "id": msg_id, "result": _tool_json_result({"ok": False, "error": str(exc)}, is_error=True)})
     except Exception as exc:
-        if not state.cancelled.is_set() and msg_id is not None:
+        if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
             _emit_error(msg_id, -32000, f"nonlocally bus-mcp error: {type(exc).__name__}: {exc}")
     finally:
-        if msg_id is not None:
+        if msg_id is not None and _is_valid_rpc_id(msg_id):
             with _inflight_lock:
                 _inflight.pop(msg_id, None)
 
@@ -873,13 +889,23 @@ def main() -> int:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         futures: set[concurrent.futures.Future[None]] = set()
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
+        for raw_bytes in sys.stdin.buffer:
+            try:
+                line = raw_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                _emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error (invalid UTF-8): {exc}"},
+                    }
+                )
+                continue
             if not line:
                 continue
             try:
                 msg = json.loads(line)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, ValueError) as exc:
                 _emit(
                     {
                         "jsonrpc": "2.0",
@@ -890,11 +916,20 @@ def main() -> int:
                 continue
 
             if not isinstance(msg, dict):
-                _emit_error(None, -32600, "Invalid Request")
+                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
                 continue
 
+            has_id = "id" in msg
             msg_id = msg.get("id")
+            if has_id and not _is_valid_rpc_id(msg_id):
+                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: id must be string, integer, or null"}})
+                continue
+
             method = msg.get("method")
+            if not isinstance(method, str) or not method:
+                if msg_id is not None:
+                    _emit_error(msg_id, -32600, "Invalid Request: method must be a non-empty string")
+                continue
             params = msg.get("params")
 
             if method == "initialize":
@@ -903,17 +938,18 @@ def main() -> int:
                     if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str)
                     else DEFAULT_PROTOCOL_VERSION
                 )
-                _emit(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg_id,
-                        "result": {
-                            "protocolVersion": req_proto or DEFAULT_PROTOCOL_VERSION,
-                            "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "nonlocally-bus", "version": VERSION},
-                        },
-                    }
-                )
+                if msg_id is not None:
+                    _emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "protocolVersion": req_proto or DEFAULT_PROTOCOL_VERSION,
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "nonlocally-bus", "version": VERSION},
+                            },
+                        }
+                    )
                 continue
 
             if method == "notifications/initialized":
@@ -921,7 +957,7 @@ def main() -> int:
 
             if method == "notifications/cancelled":
                 req_id = params.get("requestId") if isinstance(params, dict) else None
-                if req_id is not None:
+                if req_id is not None and _is_valid_rpc_id(req_id):
                     with _inflight_lock:
                         st = _inflight.get(req_id)
                         if st is None:
@@ -943,14 +979,16 @@ def main() -> int:
                 continue
 
             if method == "tools/call":
+                # Never execute tools on notifications without a scalar request id.
+                if msg_id is None:
+                    continue
                 st = _RequestState(msg_id)
-                if msg_id is not None:
-                    with _inflight_lock:
-                        if msg_id in _early_cancelled:
-                            _early_cancelled.remove(msg_id)
-                            st.cancelled.set()
-                        else:
-                            _inflight[msg_id] = st
+                with _inflight_lock:
+                    if msg_id in _early_cancelled:
+                        _early_cancelled.remove(msg_id)
+                        st.cancelled.set()
+                    else:
+                        _inflight[msg_id] = st
                 if st.cancelled.is_set():
                     continue
                 fut = pool.submit(_handle_tool_call, msg_id, params, st)
@@ -961,6 +999,9 @@ def main() -> int:
             if msg_id is not None:
                 _emit_error(msg_id, -32601, f"Method not found: {method}")
 
+        # Stdin closed (client disconnected): cancel all in-flight calls immediately so
+        # nl-bus wait releases wait.lock and never acks mail into a dead pipe.
+        _cancel_all_inflight()
         concurrent.futures.wait(futures)
     return 0
 

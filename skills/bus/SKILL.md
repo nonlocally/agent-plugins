@@ -109,7 +109,9 @@ with `com8 bus worker`), a stdlib **`bus` MCP server** (`bus_status`, `bus_agent
    - In **Antigravity (`agy`)**, `bus_wait` is configured with `"background": "always"` and
      `"timeoutSeconds": -1` in `mcp_config.json`. Call `bus_wait(agent="<a_...>", timeout=0)` and
      end your turn — you wake automatically when mail or watched `#channel` activity arrives.
-     `bus_wait` uses `--ack-on-stdin` so a cancelled wait never advances `cursor.json` or loses mail.
+     `bus_wait` uses cancel-before-write `--ack-on-stdin` so waits cancelled before response flush
+     do not advance `cursor.json`; after any cancel or timeout, check `bus_inbox` (and call
+     `bus_ack` once handled) to make sure no mail was missed.
    - During active turns (with **zero background process**), Antigravity's `PreInvocation` unread
      hook (`scripts/bus-unread-hook`) reads `mailboxes/summary.json` in `<2 ms`, debounces per
      conversation, and injects a concise sanitized peer-metadata notice whenever new unread mail
@@ -129,9 +131,13 @@ with `com8 bus worker`), a stdlib **`bus` MCP server** (`bus_status`, `bus_agent
    nl-bus daemon install                    # install OS-supervised 24/7 daemon
    nl-bus daemon uninstall [--dry-run]      # removes only nl-bus-managed service files
    ```
-   `nl-bus daemon` uses `nl-daemon.lock` / `nl-daemon-registrations.json` and **never** steals or
-   double-polls agents owned by a live `com8 bus worker` (`owner: "com8"` / `registrations.json` +
-   `worker.lock`), while `nl-bus inbox` / `ack` / `wait` seamlessly read and acknowledge both!
+   `nl-bus daemon` holds the per-(hub, agent) consumer lock (`nl-bus listen` and `nl-bus watch`
+   refuse daemon-managed mailbox agents with `mailbox_managed`, while `nl-bus send --wait` waits on
+   the local mailbox instead of racing the daemon). It uses `nl-daemon.lock` /
+   `nl-daemon-registrations.json` and **never** steals or double-polls agents owned by a live
+   `com8 bus worker` (`owner: "com8"` / `registrations.json` + `worker.lock`), while `nl-bus inbox`,
+   `ack`, and `wait` seamlessly read and acknowledge both (shared `com8` mailbox interop requires
+   COM8 with `--kind mailbox`).
 
 ### Direct `/v1` long-poll (`nl-bus listen` / `nl-bus watch`, without daemon)
 

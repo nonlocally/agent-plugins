@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
 """Fast (<2 ms) fail-open Antigravity PreInvocation hook for nl-bus/com8 unread mail.
 
-Reads ONLY mailboxes/summary.json, debounces per conversationId, sanitizes all
-untrusted peer labels (C0/DEL/C1 + Unicode Cf/Zl/Zp/Cs/Co), and injects a
-strict PreInvocationHookResult systemMessage notice only when new unread mail
-or dirty #channel updates arrive. Always prints valid JSON and exits 0.
+Reads ONLY mailboxes/summary.json using O_NONBLOCK|O_NOFOLLOW + S_ISREG + 256 KiB
+size cap, debounces per conversationId (failing silent if debounce state cannot be
+persisted), restricts all peer labels to strict [A-Za-z0-9._@-] allowlist, and
+injects a strict PreInvocationHookResult systemMessage notice only when new unread
+mail or dirty #channel updates arrive. Always prints valid JSON and exits 0.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_UNTRUSTED_CATS = frozenset(("Cf", "Zl", "Zp", "Cs", "Co"))
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_MAX_FILE_BYTES = 262144
 _MAX_LABEL_LEN = 48
 _MAX_MSG_LEN = 600
 _MAX_AGENTS_SHOWN = 4
 _MAX_SENDERS_SHOWN = 4
 _MAX_CHANNELS_SHOWN = 4
 _MAX_CONVS_TRACKED = 64
+_SAFE_LABEL_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@-"
+)
 
 
 def _state_root() -> str:
@@ -39,33 +45,59 @@ def _safe_read_file(path: str) -> str | None:
     if os.path.islink(path):
         return None
     try:
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_NOFOLLOW)
     except OSError:
         return None
     try:
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
-            return handle.read()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size > _MAX_FILE_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(16384, _MAX_FILE_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_FILE_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
     except OSError:
         return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
-def _safe_write_json(path: str, data: object) -> None:
+def _safe_write_json(path: str, data: object) -> bool:
     parent = os.path.dirname(path)
     if not parent or os.path.islink(parent) or os.path.islink(path):
-        return
+        return False
     try:
         os.makedirs(parent, mode=0o700, exist_ok=True)
     except OSError:
-        return
+        return False
     if os.path.islink(parent) or os.path.islink(path):
-        return
+        return False
+    try:
+        if os.path.lexists(path):
+            lst = os.lstat(path)
+            if not stat.S_ISREG(lst.st_mode):
+                return False
+    except OSError:
+        return False
     import uuid
 
     tmp = os.path.join(parent, f".{os.path.basename(path)}.new.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
     except OSError:
-        return
+        return False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, separators=(",", ":"), sort_keys=True)
@@ -73,22 +105,27 @@ def _safe_write_json(path: str, data: object) -> None:
             handle.flush()
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        return True
     except OSError:
         try:
             os.unlink(tmp)
         except OSError:
             pass
+        return False
 
 
-def _debounce_state_path(payload: dict, mb_dir: str) -> tuple[str, str]:
+def _debounce_state_path(payload: dict, mb_dir: str) -> tuple[str | None, str]:
     conv_id = payload.get("conversationId")
     if not isinstance(conv_id, str) or not conv_id.strip():
         conv_id = "default"
     art_dir = payload.get("artifactDirectoryPath")
-    if isinstance(art_dir, str) and art_dir.strip() and not os.path.islink(art_dir):
+    if isinstance(art_dir, str) and art_dir.strip():
+        if os.path.islink(art_dir):
+            return None, conv_id
         scratch = os.path.join(art_dir, "scratch")
-        if not os.path.islink(scratch):
-            return os.path.join(scratch, ".nl_bus_hook_state.json"), conv_id
+        if os.path.islink(scratch):
+            return None, conv_id
+        return os.path.join(scratch, ".nl_bus_hook_state.json"), conv_id
     import hashlib
 
     chash = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:16]
@@ -97,7 +134,7 @@ def _debounce_state_path(payload: dict, mb_dir: str) -> tuple[str, str]:
 
 def _clear_debounce_if_present(payload: dict, mb_dir: str) -> None:
     state_path, conv_id = _debounce_state_path(payload, mb_dir)
-    if not os.path.exists(state_path) or os.path.islink(state_path):
+    if not state_path or not os.path.lexists(state_path) or os.path.islink(state_path):
         return
     raw = _safe_read_file(state_path)
     if not raw:
@@ -111,23 +148,30 @@ def _clear_debounce_if_present(payload: dict, mb_dir: str) -> None:
         _safe_write_json(state_path, store)
 
 
-def _sanitize(value: object, max_len: int = _MAX_LABEL_LEN) -> str:
-    import unicodedata
-
+def _sanitize_label(value: object, max_len: int = _MAX_LABEL_LEN) -> str:
     text = value if isinstance(value, str) else ("" if value is None else str(value))
     out: list[str] = []
+    prev_under = False
     for ch in text:
-        code = ord(ch)
-        if code < 32 or 127 <= code < 160:
-            out.append(f"\\x{code:02x}")
-        elif code >= 160 and unicodedata.category(ch) in _UNTRUSTED_CATS:
-            out.append(f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}")
-        else:
+        if ch in _SAFE_LABEL_CHARS:
             out.append(ch)
-    cleaned = "".join(out).strip()
+            prev_under = False
+        else:
+            if not prev_under:
+                out.append("_")
+                prev_under = True
+    cleaned = "".join(out).strip("_")
+    if not cleaned:
+        return "unknown"
     if len(cleaned) > max_len:
-        return cleaned[: max_len - 1] + "..."
+        return cleaned[:max_len].rstrip("_") or "unknown"
     return cleaned
+
+
+def _coerce_nonneg_int(val: object) -> int:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return 0
 
 
 def _channel_map(channels_dirty: list) -> dict[str, list]:
@@ -139,8 +183,7 @@ def _channel_map(channels_dirty: list) -> dict[str, list]:
         cname = item.get("channel")
         if not (isinstance(cbus, str) and isinstance(cname, str)):
             continue
-        head = item.get("head_seq")
-        head_i = head if isinstance(head, int) and not isinstance(head, bool) else 0
+        head_i = _coerce_nonneg_int(item.get("head_seq"))
         cmap[f"{cbus}/{cname}"] = [head_i, bool(item.get("mentioned")), bool(item.get("reset"))]
     return cmap
 
@@ -152,9 +195,9 @@ def _has_new_activity(current: dict[str, dict], prev: dict) -> bool:
         old_entry = prev.get(key)
         if not isinstance(old_entry, dict):
             return True
-        cur_unread = int(cur_entry.get("unread_count") or 0)
-        cur_head = int(cur_entry.get("head_seq") or 0)
-        old_head = int(old_entry.get("head_seq") or 0)
+        cur_unread = _coerce_nonneg_int(cur_entry.get("unread_count"))
+        cur_head = _coerce_nonneg_int(cur_entry.get("head_seq"))
+        old_head = _coerce_nonneg_int(old_entry.get("head_seq"))
         if cur_unread > 0 and cur_head > old_head:
             return True
         cur_ch = cur_entry.get("channels") or {}
@@ -173,7 +216,9 @@ def _has_new_activity(current: dict[str, dict], prev: dict) -> bool:
 
 
 def _run() -> dict:
-    raw_in = sys.stdin.read() if not sys.stdin.isatty() else ""
+    raw_in = sys.stdin.read(_MAX_FILE_BYTES + 1) if not sys.stdin.isatty() else ""
+    if len(raw_in) > _MAX_FILE_BYTES:
+        return {}
     try:
         payload = json.loads(raw_in) if raw_in.strip() else {}
     except ValueError:
@@ -202,10 +247,8 @@ def _run() -> dict:
     if not isinstance(summary, dict):
         return {}
 
-    total_unread = summary.get("total_unread")
-    total_dirty = summary.get("total_channels_dirty")
-    tu = total_unread if isinstance(total_unread, int) and not isinstance(total_unread, bool) else 0
-    td = total_dirty if isinstance(total_dirty, int) and not isinstance(total_dirty, bool) else 0
+    tu = _coerce_nonneg_int(summary.get("total_unread"))
+    td = _coerce_nonneg_int(summary.get("total_channels_dirty"))
     if tu <= 0 and td <= 0:
         _clear_debounce_if_present(payload, mb_dir)
         return {}
@@ -221,13 +264,11 @@ def _run() -> dict:
         info = agents.get(key)
         if not isinstance(info, dict):
             continue
-        uc = info.get("unread_count")
-        uc_i = uc if isinstance(uc, int) and not isinstance(uc, bool) and uc > 0 else 0
+        uc_i = _coerce_nonneg_int(info.get("unread_count"))
         cd = info.get("channels_dirty") if isinstance(info.get("channels_dirty"), list) else []
         if uc_i <= 0 and not cd:
             continue
-        hs = info.get("head_seq")
-        hs_i = hs if isinstance(hs, int) and not isinstance(hs, bool) else 0
+        hs_i = _coerce_nonneg_int(info.get("head_seq"))
         active[key] = {
             "head_seq": hs_i,
             "unread_count": uc_i,
@@ -240,7 +281,12 @@ def _run() -> dict:
         return {}
 
     state_path, conv_id = _debounce_state_path(payload, mb_dir)
+    if not state_path:
+        return {}
     raw_state = _safe_read_file(state_path)
+    if raw_state is None and os.path.lexists(state_path):
+        # State path exists but is unreadable, symlinked, FIFO, or oversized -> fail silent
+        return {}
     store: dict = {}
     if raw_state:
         try:
@@ -259,19 +305,20 @@ def _run() -> dict:
         for old_k in list(store.keys())[: len(store) - _MAX_CONVS_TRACKED]:
             if old_k != conv_id:
                 store.pop(old_k, None)
-    _safe_write_json(state_path, store)
+    # Fail silent if debounce state cannot be persisted so we never spam every invocation.
+    if not _safe_write_json(state_path, store):
+        return {}
 
     parts: list[str] = []
     for _, info in active_infos[:_MAX_AGENTS_SHOWN]:
-        aname = _sanitize(info.get("name") or info.get("agent_id") or "agent")
-        aid = _sanitize(info.get("agent_id") or "")
-        abus = _sanitize(info.get("bus") or "")
-        uc = info.get("unread_count")
-        uc_i = uc if isinstance(uc, int) and not isinstance(uc, bool) and uc > 0 else 0
+        aname = _sanitize_label(info.get("name") or info.get("agent_id") or "agent")
+        aid = _sanitize_label(info.get("agent_id") or "")
+        abus = _sanitize_label(info.get("bus") or "")
+        uc_i = _coerce_nonneg_int(info.get("unread_count"))
         sub: list[str] = []
         if uc_i > 0:
             raw_senders = info.get("unread_senders") if isinstance(info.get("unread_senders"), list) else []
-            safe_senders = [_sanitize(s) for s in raw_senders[:_MAX_SENDERS_SHOWN] if s]
+            safe_senders = [_sanitize_label(s) for s in raw_senders[:_MAX_SENDERS_SHOWN] if s]
             if safe_senders:
                 more_s = f"+{len(raw_senders) - len(safe_senders)}" if len(raw_senders) > len(safe_senders) else ""
                 sub.append(f"{uc_i} unread DM(s) from [{', '.join(safe_senders)}{more_s}]")
@@ -283,19 +330,19 @@ def _run() -> dict:
             for item in cd[:_MAX_CHANNELS_SHOWN]:
                 if not isinstance(item, dict):
                     continue
-                cname = _sanitize(item.get("channel") or "")
-                head = item.get("head_seq", 0)
+                cname = _sanitize_label(item.get("channel") or "")
+                head_i = _coerce_nonneg_int(item.get("head_seq"))
                 tags = []
                 if item.get("mentioned"):
                     tags.append("@mentioned")
                 if item.get("reset"):
                     tags.append("reset")
                 tag_s = f" ({', '.join(tags)})" if tags else ""
-                ch_labels.append(f"#{cname} head={head}{tag_s}")
+                ch_labels.append(f"#{cname} head={head_i}{tag_s}")
             if ch_labels:
                 sub.append("channels: " + ", ".join(ch_labels))
-        bus_tag = f" on [{abus}]" if abus else ""
-        id_tag = f" ({aid})" if aid and aid != aname else ""
+        bus_tag = f" on [{abus}]" if abus and abus != "unknown" else ""
+        id_tag = f" ({aid})" if aid and aid != "unknown" and aid != aname else ""
         parts.append(f"{aname}{id_tag}{bus_tag}: {'; '.join(sub)}")
 
     if len(active_infos) > _MAX_AGENTS_SHOWN:
