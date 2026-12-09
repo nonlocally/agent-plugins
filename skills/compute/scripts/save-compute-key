@@ -1,0 +1,114 @@
+#!/bin/sh
+# Save your nonlocally/propagator compute API key (nlprop_...) from stdin only, mode 0600.
+#
+#   save-compute-key                         # interactive prompt (prints link, hides input)
+#   pbpaste | save-compute-key               # macOS clipboard, after copying from propagator.nonlocally.org
+#   save-compute-key < downloaded-key.txt    # file redirect
+#   save-compute-key --replace < new-key     # overwrite an existing key
+#
+# Keys are NEVER accepted as command-line arguments and NEVER echoed to stdout or stderr.
+set -eu
+
+replace=0
+case "${1:-}" in
+  --replace)
+    replace=1
+    shift
+    ;;
+  "") ;;
+  *)
+    echo "usage: save-compute-key [--replace] [< key_file]  (pass key via stdin only, never as an argument)" >&2
+    exit 2
+    ;;
+esac
+
+if [ $# -gt 0 ]; then
+  echo "usage: save-compute-key [--replace] [< key_file]  (pass key via stdin only, never as an argument)" >&2
+  exit 2
+fi
+
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally"
+file="$dir/propagator-key"
+
+line=""
+if [ -t 0 ]; then
+  echo "Create a self-serve Propagator compute API key (nlprop_...) at https://propagator.nonlocally.org" >&2
+  printf 'Paste your Propagator API key (nlprop_...) and press Enter (hidden): ' >&2
+  trap 'stty echo 2>/dev/null || true; exit 130' INT TERM
+  stty -echo 2>/dev/null || true
+  IFS= read -r line || true
+  stty echo 2>/dev/null || true
+  trap - INT TERM
+  printf '\n' >&2
+else
+  IFS= read -r line || true
+fi
+
+# Strip CR and outer horizontal whitespace without collapsing internal spaces.
+key=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
+
+if [ -z "$key" ]; then
+  echo "Error: empty Propagator API key on stdin. Nothing was saved." >&2
+  exit 1
+fi
+
+case "$key" in
+  nlm_*)
+    echo "Error: that looks like a model API key (nlm_), not a Propagator compute key (nlprop_)." \
+      "Save model keys with save-api-key instead. Nothing was saved." >&2
+    exit 1
+    ;;
+  bnty_*)
+    echo "Error: that looks like a research market key (bnty_), not a Propagator compute key (nlprop_)." \
+      "Save market keys with save-market-key instead. Nothing was saved." >&2
+    exit 1
+    ;;
+  sk-*)
+    echo "Error: that looks like a website key (sk-), not a Propagator compute key (nlprop_)." \
+      "Create an nlprop_ key at https://propagator.nonlocally.org. Nothing was saved." >&2
+    exit 1
+    ;;
+esac
+
+if ! printf '%s\n' "$key" | grep -Eq '^nlprop_[A-Za-z0-9_-]+$'; then
+  echo "Error: invalid Propagator API key (must start with 'nlprop_' followed by URL-safe key characters). Nothing was saved." >&2
+  exit 1
+fi
+
+if [ -L "$dir" ]; then
+  echo "Error: $dir is a symlink; refusing to save Propagator API key." >&2
+  exit 1
+fi
+
+if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+  echo "Error: $dir exists and is not a directory; refusing to save Propagator API key." >&2
+  exit 1
+fi
+
+if [ -L "$file" ]; then
+  echo "Error: $file is a symlink; refusing to save Propagator API key." >&2
+  exit 1
+fi
+
+if [ -d "$file" ]; then
+  echo "Error: $file is an existing directory; refusing to save Propagator API key." >&2
+  exit 1
+fi
+
+if [ -e "$file" ] && [ "$replace" -ne 1 ]; then
+  echo "A compute key is already saved at $file. Run again with --replace to overwrite it." >&2
+  exit 1
+fi
+
+umask 077
+mkdir -p "$dir"
+chmod 700 "$dir"
+temporary=$(mktemp "$dir/.propagator-key.XXXXXX")
+trap 'rm -f "$temporary"' EXIT INT TERM
+printf '%s\n' "$key" >"$temporary"
+chmod 600 "$temporary"
+mv -f "$temporary" "$file"
+trap - EXIT INT TERM
+
+echo "Saved Propagator API key to $file (mode 0600, readable only by you)."
+echo "Verify with: nlprop-api GET /v1/whoami"

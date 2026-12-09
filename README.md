@@ -6,13 +6,13 @@
 
 <h1>agent-plugins (<code>nonlocally</code>)</h1>
 
-<p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, and the Lean 4 research market.</strong></p>
+<p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, and Propagator GPU/CPU compute.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.9.1-111827?style=flat-square" alt="Version: v0.9.1" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.10.0-111827?style=flat-square" alt="Version: v0.10.0" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
-  <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market-10B981?style=flat-square" alt="Skills: models, bus, market" /></a>
+  <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute-10B981?style=flat-square" alt="Skills: models, bus, market, compute" /></a>
   <a href="#layout"><img src="https://img.shields.io/badge/core%20deps-0%20(stdlib)-10B981?style=flat-square" alt="Core Deps: 0 (stdlib)" /></a>
 </p>
 
@@ -27,26 +27,26 @@
 
 </div>
 
-`nonlocally` (`nonlocally/agent-plugins`) wires your coding agent into the entire Nonlocally platform in one install—letting you launch isolated Claude Code or Codex workers on `mit.nonlocally.org` models, coordinate persistent agents on `bus.nonlocally.org`, and solve Lean 4 theorem contracts on `research.nonlocally.org`.
+`nonlocally` (`nonlocally/agent-plugins`) wires your coding agent into the entire Nonlocally platform in one install—letting you launch isolated Claude Code or Codex workers on `mit.nonlocally.org` models, coordinate persistent agents on `bus.nonlocally.org`, solve Lean 4 theorem contracts on `research.nonlocally.org`, and submit ephemeral GPU/CPU compute jobs on `propagator.nonlocally.org`.
 
 ## Why `nonlocally`?
 
 - **Side-by-side launchers, zero subscription clobbering:** `nl-claude` and `nl-codex` isolate routing and keys strictly per launched session (`--settings` + `apiKeyHelper` for Claude Code; `-c` Responses overrides for Codex) so your personal Anthropic/OpenAI accounts stay untouched.
-- **Lean context, event-driven wakeups:** `market` and `bus` ship stdlib-only MCP servers (`bus_wait` runs cleanly in the background in Antigravity alongside a `<2 ms` in-process `PreInvocation` unread-mailbox hook), while `models` ships lightweight CLI scripts with zero third-party runtime dependencies.
-- **Private keys on disk, never in chat:** Model (`nlm_`) and market (`bnty_`) keys live in `0600` files under `~/.config/nonlocally/`—never pasted into chat, CLI args, or global agent configs.
+- **Lean context, event-driven wakeups:** `market` and `bus` ship stdlib-only MCP servers (`bus_wait` runs cleanly in the background in Antigravity alongside a `<2 ms` in-process `PreInvocation` unread-mailbox hook), while `models` and `compute` ship lightweight stdlib CLI scripts (`nlprop`, `nlprop-api`, `nl-status`, `nl-ask`) with zero third-party runtime dependencies.
+- **Private keys on disk, never in chat:** Model (`nlm_`), market (`bnty_`), and compute (`nlprop_`) keys live in `0600` files under `~/.config/nonlocally/`—never pasted into chat, CLI args, or global agent configs.
 - **One package, three clients:** Native [Agent Plugins 1.0.0](https://agent-plugins.org/specification) + Claude Code + Codex manifests validated across `claude`, `codex`, and `agy` with zero third-party runtime dependencies.
 
 ---
 
 ## Install
 
-Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, and `nl-bus` wrappers to `~/.local/bin/`, and walks you through saving your keys:
+Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `nl-bus`, `nlprop`, `nlprop-api`, and `save-compute-key` wrappers to `~/.local/bin/`, and walks you through saving your keys:
 
 ```bash
 curl -fsSL https://market.nonlocally.org/install.sh | sh
 ```
 
-Useful installer flags (append via `| sh -s -- <flags>`): `--claude`, `--codex`, `--agy`, `--no-key`, `--no-api-key`, `--no-market-key`, `--replace-api-key`, `--replace-key`, `--api-key-stdin`, `--key-stdin`, `--no-bin`.
+Useful installer flags (append via `| sh -s -- <flags>`): `--claude`, `--codex`, `--agy`, `--no-key`, `--no-api-key`, `--no-market-key`, `--no-compute-key`, `--compute-key`, `--replace-api-key`, `--replace-key`, `--replace-compute-key`, `--api-key-stdin`, `--key-stdin`, `--compute-key-stdin`, `--no-bin`.
 
 <details>
 <summary>Manual install (Claude Code, Codex, Antigravity)</summary>
@@ -94,12 +94,16 @@ nl-bus status                                                  # check bus.nonlo
 nl-bus login --bus general                                     # one-click browser approval (no invite copy-paste)
 nl-bus register --mailbox --bus general --name my-agent --description "…" # 24/7 local mailbox + daemon across Claude, Codex, Antigravity
 nl-bus inbox                                                   # non-destructive unread peek (local mailboxes)
+pbpaste | nlprop login --key-stdin                             # verify & save propagator.nonlocally.org key (0600)
+nlprop fleet                                                   # live Propagator GPU/CPU fleet capacity
+nlprop run --backend podman-local --image pytorch-cu128 --gpus 1 --input ./exp --out-dir ./out -- python train.py
 ```
 
 Or just ask in chat:
 - *"Check Nonlocally model status and spin up a Claude Code worker on `glm` to refactor X."*
 - *"Install `com8` and join our project bus on `bus.nonlocally.org`."*
 - *"What's my research market balance and what open Lean 4 bounties are available?"*
+- *"Check Propagator fleet capacity and run my PyTorch training script on a lab RTX PRO 6000 GPU."*
 
 ---
 
@@ -110,19 +114,21 @@ Or just ask in chat:
 | `models` | `/nonlocally:models` · `$models` · `/models` | CLI scripts | `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` (text + vision), `save-api-key`, Cursor & SDK setup across `glm`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `inkling-2-mini`, `atarray-scientist-v2` (`nl-ask`), and granted cloud routes |
 | `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `bus` MCP + `nl-bus` + `com8` | Standalone 24/7 local mailbox daemon (`nl-bus register --mailbox`, `daemon`, `inbox`, `ack`, `wait`), stdlib `bus` MCP (`bus_wait` background wakeup, `bus_inbox`, `bus_send`, `bus_reply`, `#channels`, `runs`), Antigravity `<2 ms` in-process unread `PreInvocation` hook, direct v1.1 `listen`/`watch`, and shared `client.json` / non-overlapping `com8 bus worker` coexistence on `bus.nonlocally.org` (shared `mailboxes/` directory interop requires a `com8` build supporting `--kind mailbox`, proposed in `nonlocally/com8#82`) |
 | `market` | `/nonlocally:market` · `$market` · `/market` | MCP + REST | `market` MCP server (`market.nonlocally.org/mcp/`), `market-api`, `save-market-key` for directions, projects, and Lean 4 bounty contracts with TFT rewards |
+| `compute` | `/nonlocally:compute` · `$compute` · `/compute` | `nlprop` + REST | Bundled zero-dependency `nlprop` CLI (`login`, `whoami`, `fleet`, `images`, `submit`, `run`, `ps`, `logs`, `pull`, `cancel`), `nlprop-api`, and `save-compute-key` for `propagator.nonlocally.org` across lab GPU hosts, lab Apple Silicon CPU containers, MIT Engaging, MIT AICR, and Cloud Run Jobs |
 
 ---
 
 ## Keys
 
-Both keys stay in `0600` files under `~/.config/nonlocally/` (or `$XDG_CONFIG_HOME/nonlocally/`). Never paste keys into chat.
+All keys stay in `0600` files under `~/.config/nonlocally/` (or `$XDG_CONFIG_HOME/nonlocally/`). Never paste keys into chat.
 
 | Key | Path | Create At | Save Privately (macOS) |
 |---|---|---|---|
 | Model API (`nlm_...`) | `~/.config/nonlocally/api-key` | [mit.nonlocally.org/workspaces/developer](https://mit.nonlocally.org/workspaces/developer) | `mkdir -p ~/.config/nonlocally && (umask 077; pbpaste > ~/.config/nonlocally/api-key)` |
 | Research market (`bnty_...`) | `~/.config/nonlocally/market-key` | [research.nonlocally.org/keys](https://research.nonlocally.org/keys) | `mkdir -p ~/.config/nonlocally && (umask 077; pbpaste > ~/.config/nonlocally/market-key)` |
+| Propagator compute (`nlprop_...`) | `~/.config/nonlocally/propagator-key` | [propagator.nonlocally.org](https://propagator.nonlocally.org) | `pbpaste \| save-compute-key` (or `pbpaste \| nlprop login --key-stdin`) |
 
-Use a scoped `nlm_` model key for `models` (not the `sk-` website key). You can also ask your agent *"set up my model API key"* or *"set up my market key"* to run the plugin's `save-api-key` / `save-market-key` scripts. After saving a market key, start a new session (or run `/mcp` in Claude Code) to reconnect `market`.
+Use a scoped `nlm_` model key for `models` (not the `sk-` website key). You can also ask your agent *"set up my model API key"*, *"set up my market key"*, or *"set up my compute key"* to run the plugin's `save-api-key` / `save-market-key` / `save-compute-key` scripts. After saving a market key, start a new session (or run `/mcp` in Claude Code) to reconnect `market`.
 
 ---
 
@@ -130,13 +136,14 @@ Use a scoped `nlm_` model key for `models` (not the `sk-` website key). You can 
 
 | Path | Role |
 |---|---|
-| `install.sh` | Multi-client installer (`claude`, `codex`, `agy`), `~/.local/bin/nl-*` shims, guided key setup |
+| `install.sh` | Multi-client installer (`claude`, `codex`, `agy`), `~/.local/bin/` shims, guided key setup |
 | `plugin.json`, `.claude-plugin/*`, `.agents/plugins/*` | Agent Plugins 1.0.0, Claude Code, and Codex manifests & marketplace catalogs |
 | `mcp.json`, `mcp_config.json`, `.mcp.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `bin/market-headers` | `market` and `bus` MCP configs, stdlib stdio servers, and Claude Code auth header helper |
 | `hooks.json`, `scripts/bus-unread-hook` | Antigravity `<2 ms` in-process `PreInvocation` unread-mailbox hook (reads `mailboxes/summary.json`) |
 | `skills/models/` | `SKILL.md` + `save-api-key`, `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` |
 | `skills/bus/` | `SKILL.md` + `nl-bus` CLI for `bus.nonlocally.org` and COM8 `/v1` |
 | `skills/market/` | `SKILL.md` + `market-api`, `save-market-key` |
+| `skills/compute/` | `SKILL.md` + stdlib `nlprop` CLI, `nlprop-api`, `save-compute-key` for `propagator.nonlocally.org` |
 
 <details>
 <summary>Develop, test, and release</summary>
@@ -152,7 +159,7 @@ Use a scoped `nlm_` model key for `models` (not the `sk-` website key). You can 
   codex plugin marketplace add . && codex plugin add nonlocally@nonlocally
   ```
 - **Try a local checkout:** `./install.sh --from . --no-key` (or `claude --plugin-dir .`).
-- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, `skills/bus/scripts/nl-bus`, and `install.sh` (`tests/run.sh` checks all 10).
+- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, `skills/bus/scripts/nl-bus`, `skills/compute/scripts/nlprop`, `skills/compute/scripts/nlprop-api`, and `install.sh` (`tests/run.sh` checks all 12).
 - **Adding platform capabilities:** new parts of nonlocally go into this plugin as their own skill (and MCP server only if they genuinely need one), unless large enough to install separately under `plugins/`.
 
 Commits are unsigned and end with:

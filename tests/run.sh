@@ -17,12 +17,19 @@ NL_CLAUDE="$PLUGIN/skills/models/scripts/nl-claude"
 NL_CODEX="$PLUGIN/skills/models/scripts/nl-codex"
 NL_ASK="$PLUGIN/skills/models/scripts/nl-ask"
 NL_BUS="$PLUGIN/skills/bus/scripts/nl-bus"
+SAVE_COMPUTE="$PLUGIN/skills/compute/scripts/save-compute-key"
+NLPROP_API="$PLUGIN/skills/compute/scripts/nlprop-api"
+NLPROP="$PLUGIN/skills/compute/scripts/nlprop"
 INSTALL="$ROOT/install.sh"
 KEY="bnty_abcdefghijkl_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
 REVOKED_KEY="bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 API_KEY="nlm_0123456789abcdef0123456789abcdef.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcde"
 API_KEY_2="nlm_fedcba9876543210fedcba9876543210.abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE"
 REVOKED_API_KEY="nlm_ffffffffffffffffffffffffffffffff.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+COMPUTE_KEY="nlprop_test_valid_key_0123456789abcdef"
+COMPUTE_KEY_2="nlprop_rotated_key_fedcba9876543210"
+REVOKED_COMPUTE_KEY="nlprop_revoked_0000000000000000"
+CURATED_COMPUTE_KEY="nlprop_curated_server_key_0001"
 passed=0
 failed=0
 
@@ -42,7 +49,7 @@ fresh_home() {
   T=$(mktemp -d)
   export HOME="$T/home"
   mkdir -p "$HOME"
-  unset XDG_CONFIG_HOME XDG_STATE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID
+  unset XDG_CONFIG_HOME XDG_STATE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID PROPAGATOR_URL NLPROP_URL NLPROP_API_KEY NLPROP_CONFIG_PATH PROP_SERVERLESS_ID_TOKEN PROP_CURATED_IMAGES_JSON
 }
 
 mode() { # permission bits, GNU stat first (BSD stat -f means something else on Linux)
@@ -51,6 +58,7 @@ mode() { # permission bits, GNU stat first (BSD stat -f means something else on 
 
 key_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/market-key"; }
 api_key_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/api-key"; }
+compute_key_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/propagator-key"; }
 
 put_key() { # write a key file the way save-market-key would
   mkdir -p "$(dirname "$(key_file)")"
@@ -62,6 +70,12 @@ put_api_key() { # write a model API key file the way save-api-key would
   mkdir -p "$(dirname "$(api_key_file)")"
   printf '%s\n' "$1" >"$(api_key_file)"
   chmod 600 "$(api_key_file)"
+}
+
+put_compute_key() { # write a Propagator compute key file the way save-compute-key would
+  mkdir -p "$(dirname "$(compute_key_file)")"
+  printf '%s\n' "$1" >"$(compute_key_file)"
+  chmod 600 "$(compute_key_file)"
 }
 
 # ── market-headers: what Claude Code's MCP server sends ──────────────────────────────────────
@@ -3062,11 +3076,451 @@ make_fake_clis
 put_api_key "$API_KEY"
 mkdir -p "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/models/scripts"
 mkdir -p "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/bus/scripts"
+mkdir -p "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/compute/scripts"
 cp "$NL_CLAUDE" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/models/scripts/nl-claude"
 cp "$NL_BUS" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/bus/scripts/nl-bus"
+cp "$NLPROP" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/compute/scripts/nlprop"
+cp "$NLPROP_API" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/compute/scripts/nlprop-api"
+cp "$SAVE_COMPUTE" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/compute/scripts/save-compute-key"
 PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --claude --no-key >/dev/null 2>&1
 check "install: GitHub-installed shim resolves Claude Code cache dynamically" \
-  bash -c '"$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\"" && "$HOME/.local/bin/nl-bus" --version | grep -q "nl-bus $1"' _ "$version"
+  bash -c '"$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\"" && "$HOME/.local/bin/nl-bus" --version | grep -q "nl-bus $1" && "$HOME/.local/bin/nlprop" --version | grep -q "nlprop $1" && test -x "$HOME/.local/bin/nlprop-api" && test -x "$HOME/.local/bin/save-compute-key"' _ "$version"
+
+# ── compute skill: save-compute-key, nlprop-api, stdlib nlprop CLI, and install.sh ───────────
+
+# 1. save-compute-key unit & hardening tests
+fresh_home
+printf '   \n' | "$SAVE_COMPUTE" >/dev/null 2>"$T/err"
+check "save-compute-key: rejects empty/blank stdin without writing" \
+  bash -c 'test "$1" -eq 1 && test ! -e "$2"' _ "$?" "$(compute_key_file)"
+
+"$SAVE_COMPUTE" "nlprop_never_pass_as_arg" </dev/null >/dev/null 2>"$T/err"
+check "save-compute-key: rejects CLI argument with exit 2 without echoing" \
+  bash -c 'test "$1" -eq 2 && test ! -e "$2" && ! grep -q "nlprop_never_pass_as_arg" "$3"' _ "$?" "$(compute_key_file)" "$T/err"
+
+printf '%s\n' "$API_KEY" | "$SAVE_COMPUTE" >/dev/null 2>"$T/err"
+check "save-compute-key: rejects nlm_ model key with hint and no echo" \
+  bash -c 'test "$1" -eq 1 && test ! -e "$2" && grep -q "save-api-key" "$3" && ! grep -q "$4" "$3"' _ "$?" "$(compute_key_file)" "$T/err" "$API_KEY"
+
+printf '%s\n' "$KEY" | "$SAVE_COMPUTE" >/dev/null 2>"$T/err"
+check "save-compute-key: rejects bnty_ market key with hint and no echo" \
+  bash -c 'test "$1" -eq 1 && test ! -e "$2" && grep -q "save-market-key" "$3" && ! grep -q "$4" "$3"' _ "$?" "$(compute_key_file)" "$T/err" "$KEY"
+
+printf 'nlprop_has space\n' | "$SAVE_COMPUTE" >/dev/null 2>"$T/err"
+check "save-compute-key: rejects internal whitespace in key without echoing" \
+  bash -c 'test "$1" -eq 1 && test ! -e "$2" && ! grep -q "nlprop_has space" "$3"' _ "$?" "$(compute_key_file)" "$T/err"
+
+out=$(printf '  %s  \n' "$COMPUTE_KEY" | "$SAVE_COMPUTE" 2>&1)
+status=$?
+check "save-compute-key: saves 0600 key in 0700 dir without echoing" \
+  bash -c 'test "$1" -eq 0 && test "$(cat "$2")" = "$3" && test "$4" = 600 && test "$5" = 700 && ! grep -q "$3" <<<"$6"' _ \
+    "$status" "$(compute_key_file)" "$COMPUTE_KEY" "$(mode "$(compute_key_file)")" "$(mode "$(dirname "$(compute_key_file)")")" "$out"
+
+out=$(printf '%s\n' "$COMPUTE_KEY_2" | "$SAVE_COMPUTE" 2>&1)
+status=$?
+check "save-compute-key: refuses overwrite without --replace" \
+  bash -c 'test "$1" -ne 0 && test "$(cat "$2")" = "$3" && grep -q -- "--replace" <<<"$4" && ! grep -q "$5" <<<"$4"' _ \
+    "$status" "$(compute_key_file)" "$COMPUTE_KEY" "$out" "$COMPUTE_KEY_2"
+
+out=$(printf '%s\n' "$COMPUTE_KEY_2" | "$SAVE_COMPUTE" --replace 2>&1)
+status=$?
+check "save-compute-key: --replace overwrites cleanly with mode 0600" \
+  bash -c 'test "$1" -eq 0 && test "$(cat "$2")" = "$3" && test "$4" = 600 && ! grep -q "$3" <<<"$5"' _ \
+    "$status" "$(compute_key_file)" "$COMPUTE_KEY_2" "$(mode "$(compute_key_file)")" "$out"
+
+fresh_home
+export XDG_CONFIG_HOME="$T/xdg"
+printf '%s\n' "$COMPUTE_KEY" | "$SAVE_COMPUTE" >/dev/null 2>&1
+check "save-compute-key: honours XDG_CONFIG_HOME" test "$(cat "$T/xdg/nonlocally/propagator-key")" = "$COMPUTE_KEY"
+unset XDG_CONFIG_HOME
+
+# Symlink & directory refusal (regular symlink, dangling symlink, dir symlink, target dir)
+fresh_home
+mkdir -p "$HOME/.config/nonlocally"
+printf 'keep-victim\n' >"$T/victim.txt"
+ln -s "$T/victim.txt" "$(compute_key_file)"
+printf '%s\n' "$COMPUTE_KEY" | "$SAVE_COMPUTE" --replace >/dev/null 2>"$T/err"
+check "save-compute-key: refuses symlink target even with --replace" \
+  bash -c 'test "$1" -ne 0 && test -L "$2" && test "$(cat "$3")" = "keep-victim" && grep -qi symlink "$4"' _ \
+    "$?" "$(compute_key_file)" "$T/victim.txt" "$T/err"
+rm -f "$(compute_key_file)"
+ln -s "$T/dangling-never-created" "$(compute_key_file)"
+printf '%s\n' "$COMPUTE_KEY" | "$SAVE_COMPUTE" --replace >/dev/null 2>"$T/err"
+check "save-compute-key: refuses dangling symlink target even with --replace" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && test -L "$3"' _ "$?" "$T/dangling-never-created" "$(compute_key_file)"
+rm -rf "$HOME/.config/nonlocally"
+mkdir -p "$T/real_dir"
+ln -s "$T/real_dir" "$HOME/.config/nonlocally"
+printf '%s\n' "$COMPUTE_KEY" | "$SAVE_COMPUTE" >/dev/null 2>"$T/err"
+check "save-compute-key: refuses symlinked config directory" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2/propagator-key"' _ "$?" "$T/real_dir"
+
+# 2. Start mock_compute.py (dual-origin control plane + external blob server)
+COMPUTE_T=$(mktemp -d)
+python3 "$ROOT/tests/mock_compute.py" "$COMPUTE_T/port" "$COMPUTE_T/log" "$COMPUTE_T/blob_port" "$COMPUTE_T/blob_log" &
+mock_compute=$!
+trap 'kill $mock $mock_models $mock_bus $mock_compute 2>/dev/null; rm -rf "$MODELS_T" "$BUS_T" "$COMPUTE_T"' EXIT
+for _ in $(seq 1 50); do [ -s "$COMPUTE_T/port" ] && [ -s "$COMPUTE_T/blob_port" ] && break; sleep 0.1; done
+MOCK_COMPUTE_URL="http://127.0.0.1:$(cat "$COMPUTE_T/port")"
+MOCK_COMPUTE_LOG="$COMPUTE_T/log"
+MOCK_BLOB_LOG="$COMPUTE_T/blob_log"
+: >"$MOCK_COMPUTE_LOG"
+: >"$MOCK_BLOB_LOG"
+last_compute() { tail -1 "$MOCK_COMPUTE_LOG" | python3 -c "import json,sys; r=json.load(sys.stdin); print($1)"; }
+
+# 3. nlprop-api tests
+fresh_home
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+check "nlprop-api: missing key file fails and points to propagator.nonlocally.org" \
+  bash -c 'test "$1" -ne 0 && grep -q "propagator.nonlocally.org" "$2"' _ "$?" "$T/err"
+
+fresh_home
+put_compute_key "$COMPUTE_KEY"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami)
+check "nlprop-api: GET /v1/whoami succeeds and sends Bearer + versioned user-agent" \
+  bash -c 'test "$(python3 -c "import json,sys; print(json.loads(sys.argv[1])[\"handle\"])" "$1")" = "ada" && test "$2" = "Bearer $3" && test "$4" = "nonlocally-plugin/$5"' _ \
+    "$out" "$(last_compute 'r["headers"]["authorization"]')" "$COMPUTE_KEY" "$(last_compute 'r["headers"]["user-agent"]')" "$version"
+
+out=$(NLPROP_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" get /v1/fleet/summary)
+check "nlprop-api: supports NLPROP_URL fallback and normalizes lowercase method" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["workers_online"] == 2 and d["gpus_idle"] == 1' "$out"
+
+printf '{"image":"python-sci-cpu","command":["echo","hi"]}' >"$T/job.json"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" POST /v1/jobs "@$T/job.json")
+check "nlprop-api: POST @file sends JSON body" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["job_id"].startswith("job_mock_")' "$out"
+
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/missing 2>/dev/null)
+status=$?
+check "nlprop-api: 404 fails while showing server response" \
+  bash -c 'test "$1" -ne 0 && grep -q "not_found" <<<"$2"' _ "$status" "$out"
+
+# Stub curl test: verify key and PROP_SERVERLESS_ID_TOKEN NEVER appear in curl argv (only stdin -K -)
+fresh_home
+put_compute_key "$COMPUTE_KEY"
+mkdir -p "$T/fakebin"
+cat >"$T/fakebin/curl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" >"$T/curl_argv.txt"
+cat >"$T/curl_stdin.txt"
+printf '{"ok": true}\n'
+EOF
+chmod +x "$T/fakebin/curl"
+ID_TOK="eyJ.serverless.token_12345"
+PATH="$T/fakebin:$PATH" PROPAGATOR_URL="https://propagator.example.org/" PROP_SERVERLESS_ID_TOKEN="$ID_TOK" \
+  "$NLPROP_API" GET /v1/fleet/summary >/dev/null
+check "nlprop-api: passes Authorization & X-Serverless-Authorization via curl -K - stdin (never argv) with -q -g --max-redirs 0" \
+  python3 -c '
+import sys
+argv = open(sys.argv[1]).read().splitlines()
+stdin = open(sys.argv[2]).read()
+key, tok = sys.argv[3], sys.argv[4]
+assert argv[:6] == ["-q", "-g", "--proto", "=https,http", "--max-redirs", "0"], argv
+assert "-K" in argv and "-" in argv
+assert all(key not in a and tok not in a for a in argv), argv
+assert f"header = \"Authorization: Bearer {key}\"" in stdin, stdin
+assert f"header = \"X-Serverless-Authorization: Bearer {tok}\"" in stdin, stdin
+' "$T/curl_argv.txt" "$T/curl_stdin.txt" "$COMPUTE_KEY" "$ID_TOK"
+
+# Path & URL validation rejects bad inputs BEFORE calling curl
+BAD_NLPROP_API=$(python3 -c '
+import os, subprocess, sys
+script, fakebin, argv_log, home = sys.argv[1:5]
+old_path = os.environ.get("PATH", "/usr/bin:/bin")
+base_env = dict(os.environ, PATH=fakebin + ":" + old_path, HOME=home, PROPAGATOR_URL="https://propagator.example.org")
+for bad_path in ("/admin/secret", "whoami", "/v1/../admin", "/v1/jobs/..", "/v1/%2e%2e/admin", "/v1/%2E%2E/admin", "/v1/jobs\\..\\admin", "/v1/who ami", "/v1/whoami\nX-Inject: 1", "/v1/whoami\x07"):
+    if os.path.exists(argv_log): os.unlink(argv_log)
+    r = subprocess.run([script, "GET", bad_path], env=base_env, capture_output=True, text=True)
+    assert r.returncode == 2 and not os.path.exists(argv_log), (bad_path, r.returncode, r.stderr)
+for bad_url in ("http://evil.example.com", "http://127.0.0.1.evil.com", "https://user:pass@propagator.example.org", "https://", "https://propagator.example.org?x=1", "https://propagator.example.org\nX-Evil: 1", "ftp://propagator.example.org"):
+    if os.path.exists(argv_log): os.unlink(argv_log)
+    r = subprocess.run([script, "GET", "/v1/whoami"], env=dict(base_env, PROPAGATOR_URL=bad_url), capture_output=True, text=True)
+    assert r.returncode == 2 and not os.path.exists(argv_log), (bad_url, r.returncode, r.stderr)
+print("OK")
+' "$NLPROP_API" "$T/fakebin" "$T/curl_argv.txt" "$HOME")
+check "nlprop-api: rejects path traversal, control chars, non-loopback http://, and userinfo URLs before curl" \
+  test "$BAD_NLPROP_API" = "OK"
+
+# Real curl test: malicious ~/.curlrc (location + verbose) MUST NOT follow 302 or dump auth headers!
+fresh_home
+put_compute_key "$COMPUTE_KEY"
+printf 'location\nverbose\n' >"$HOME/.curlrc"
+: >"$MOCK_BLOB_LOG"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" PROP_SERVERLESS_ID_TOKEN="$ID_TOK" "$NLPROP_API" GET /v1/redirect-test 2>&1)
+check "nlprop-api: real curl ignores malicious ~/.curlrc (blocks 302 redirect & verbose token leak)" \
+  bash -c 'test ! -s "$1" && ! grep -q "$2" <<<"$3" && ! grep -q "$4" <<<"$3" && ! grep -q "Authorization: Bearer" <<<"$3"' _ \
+    "$MOCK_BLOB_LOG" "$COMPUTE_KEY" "$out" "$ID_TOK"
+
+# 4. Bundled zero-dependency Python stdlib nlprop CLI tests
+fresh_home
+check "nlprop: --version matches plugin version" \
+  bash -c '"$1" --version | grep -qx "nlprop $2"' _ "$NLPROP" "$version"
+
+# Refuses CLI-arg key without echoing secret
+out=$("$NLPROP" login "nlprop_cli_arg_secret_999" 2>&1)
+status=$?
+check "nlprop: login refuses positional secret arg without echoing it" \
+  bash -c 'test "$1" -eq 2 && ! grep -q "nlprop_cli_arg_secret_999" <<<"$2"' _ "$status" "$out"
+
+# login --key-stdin saves 0600 propagator-key & propagator-url and verifies /v1/whoami
+out=$(printf '%s\n' "$COMPUTE_KEY" | "$NLPROP" login --url "$MOCK_COMPUTE_URL" --key-stdin --json 2>"$T/err")
+status=$?
+check "nlprop: login --key-stdin verifies /v1/whoami and writes 0600 key + url without printing secret" \
+  bash -c '
+    test "$1" -eq 0 &&
+    test "$(cat "$2")" = "$3" &&
+    test "$4" = 600 &&
+    test "$5" = 600 &&
+    test "$(cat "$6")" = "$7" &&
+    ! grep -q "$3" <<<"$8" &&
+    python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"whoami\"][\"handle\"] == \"ada\" and d[\"url\"] == sys.argv[2]" "$8" "$7"
+  ' _ "$status" "$(compute_key_file)" "$COMPUTE_KEY" "$(mode "$(compute_key_file)")" \
+    "$(mode "$HOME/.config/nonlocally/propagator-url")" "$HOME/.config/nonlocally/propagator-url" "$MOCK_COMPUTE_URL" "$out"
+
+# whoami uses saved key + saved url
+out=$("$NLPROP" whoami)
+check "nlprop: whoami reads saved key + url and prints handle & scopes" \
+  bash -c 'grep -q "@ada (ac_comp_ada)" <<<"$1" && grep -q "submit" <<<"$1"' _ "$out"
+
+# fleet works both authenticated and unauthenticated
+out=$("$NLPROP" fleet)
+check "nlprop: fleet renders crisp summary + backend + worker table" \
+  bash -c 'grep -q "Workers: 2/2 online" <<<"$1" && grep -q "podman-local" <<<"$1" && grep -q "rtx_pro_6000" <<<"$1" && grep -q "apple-container" <<<"$1"' _ "$out"
+
+fresh_home
+out=$("$NLPROP" fleet --url "$MOCK_COMPUTE_URL" --json)
+check "nlprop: fleet works without saved key (--json)" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["workers_online"] == 2 and d["gpus_total"] == 2' "$out"
+
+# images lists curated defaults offline AND picks up server-curated images when /v1/whoami provides them
+out=$("$NLPROP" images --json)
+check "nlprop: images lists default curated aliases offline" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); aliases={i["alias"] for i in d["images"]}; assert {"python-sci-cpu","pytorch-cu128","photonics-gds","nlop-train","lean-4.35"} <= aliases' "$out"
+
+out=$(NLPROP_API_KEY="$CURATED_COMPUTE_KEY" "$NLPROP" images --url "$MOCK_COMPUTE_URL" --json)
+check "nlprop: images merges server-curated images from /v1/whoami" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); aliases={i["alias"] for i in d["images"]}; assert "custom-sci" in aliases' "$out"
+
+# Legacy ~/.config/nlprop/config.json fallback
+fresh_home
+mkdir -p "$HOME/.config/nlprop"
+printf '{"url":"%s","api_key":"%s"}\n' "$MOCK_COMPUTE_URL" "$COMPUTE_KEY" >"$HOME/.config/nlprop/config.json"
+chmod 600 "$HOME/.config/nlprop/config.json"
+out=$("$NLPROP" whoami --json)
+check "nlprop: falls back cleanly to ~/.config/nlprop/config.json" \
+  python3 -c 'import json,sys; assert json.loads(sys.argv[1])["handle"] == "ada"' "$out"
+
+# submit + --input DIR -> tar.gz pack -> upload-urls -> PUT external GCS URL (NO Authorization / X-Serverless-Authorization!) -> confirm -> POST /v1/jobs
+fresh_home
+printf '%s\n' "$COMPUTE_KEY" | "$NLPROP" login --url "$MOCK_COMPUTE_URL" --key-stdin >/dev/null
+mkdir -p "$T/exp_in/nested"
+printf 'print("train")\n' >"$T/exp_in/train.py"
+printf 'alpha=1\n' >"$T/exp_in/nested/cfg.txt"
+: >"$MOCK_COMPUTE_LOG"
+: >"$MOCK_BLOB_LOG"
+SUB_OUT=$(PROP_SERVERLESS_ID_TOKEN="$ID_TOK" "$NLPROP" submit \
+  --backend podman-local --image pytorch-cu128 --gpus 1 --gpu-model rtx_pro_6000 \
+  --cpus 8 --memory 32 --walltime 1800 --env FOO=bar --input "$T/exp_in" --json \
+  -- python train.py --epochs 5)
+SUB_RC=$?
+check "nlprop: submit packs --input, uploads to signed URL without auth/serverless headers, confirms, and submits JobSpec" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+cp_reqs = [json.loads(l) for l in open(sys.argv[3]) if l.strip()]
+blob_reqs = [json.loads(l) for l in open(sys.argv[4]) if l.strip()]
+id_tok = sys.argv[5]
+assert rc == 0 and job["job_id"].startswith("job_mock_")
+spec = job["spec"]
+assert spec["backend_kind"] == "podman-local" and spec["trust_zone"] == "lab-vetted"
+assert spec["resources"]["memory_gib"] == 32 and spec["resources"]["gpu_count"] == 1
+assert spec["command"] == ["python", "train.py", "--epochs", "5"]
+assert spec["env"] == {"FOO": "bar"}
+assert spec["input_blob"]["file_count"] == 2
+paths = [r["path"] for r in cp_reqs]
+assert paths == ["/v1/blobs/upload-urls", "/v1/blobs/confirm", "/v1/jobs"], paths
+# Control plane received X-Serverless-Authorization
+for r in cp_reqs:
+    assert r["headers"].get("x-serverless-authorization") == f"Bearer {id_tok}", r
+# Signed external blob URL MUST NOT receive Authorization or X-Serverless-Authorization!
+assert len(blob_reqs) == 1 and blob_reqs[0]["method"] == "PUT"
+bh = blob_reqs[0]["headers"]
+assert "authorization" not in bh, bh
+assert "x-serverless-authorization" not in bh, bh
+' "$SUB_RC" "$SUB_OUT" "$MOCK_COMPUTE_LOG" "$MOCK_BLOB_LOG" "$ID_TOK"
+
+# lab_private_nda: succeeds on podman-local with lab-http receipt; blocked client-side before upload on slurm-aicr!
+: >"$MOCK_COMPUTE_LOG"
+: >"$MOCK_BLOB_LOG"
+NDA_OK=$("$NLPROP" submit --backend podman-local --classification lab_private_nda --input "$T/exp_in" -- python sim.py)
+check "nlprop: lab_private_nda on podman-local passes lab-http receipt to /v1/blobs/confirm" \
+  python3 -c '
+import json, sys
+cp_reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+conf = [r for r in cp_reqs if r["path"] == "/v1/blobs/confirm"][0]
+assert json.loads(conf["body"])["receipt"] == "rcpt_lab_001", conf
+' "$MOCK_COMPUTE_LOG"
+
+: >"$MOCK_COMPUTE_LOG"
+: >"$MOCK_BLOB_LOG"
+"$NLPROP" submit --backend slurm-aicr --classification lab_private_nda --input "$T/exp_in" -- python sim.py >/dev/null 2>"$T/err"
+check "nlprop: blocks lab_private_nda on slurm-aicr BEFORE uploading any input blob" \
+  bash -c 'test "$1" -ne 0 && test ! -s "$2" && test ! -s "$3"' _ "$?" "$MOCK_COMPUTE_LOG" "$MOCK_BLOB_LOG"
+
+# run: submits, streams chunked SSE logs, downloads & safely unpacks outputs into --out-dir
+: >"$MOCK_BLOB_LOG"
+RUN_OUT=$(PROP_SERVERLESS_ID_TOKEN="$ID_TOK" "$NLPROP" run --backend apple-container --image python-sci-cpu --out-dir "$T/run_out" -- python analyze.py 2>"$T/run.err")
+RUN_RC=$?
+check "nlprop: run streams SSE logs, downloads & SHA-256 verifies output tar.gz, unpacks cleanly without sending auth to GCS" \
+  bash -c '
+    test "$1" -eq 0 &&
+    grep -q "step 1" <<<"$2" &&
+    grep -q "step 2" <<<"$2" &&
+    test "$(cat "$3/result.txt")" = "hello from propagator" &&
+    grep -q "0.125" "$3/sub/metrics.json" &&
+    python3 -c "import json,sys; reqs=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]; assert len(reqs)==1 and \"authorization\" not in reqs[0][\"headers\"] and \"x-serverless-authorization\" not in reqs[0][\"headers\"]" "$4"
+  ' _ "$RUN_RC" "$RUN_OUT" "$T/run_out" "$MOCK_BLOB_LOG"
+
+# run propagates non-zero job exit code (42)
+"$NLPROP" run -- fail >/dev/null 2>"$T/fail.err"
+check "nlprop: run exits with remote job non-zero exit_code (42)" test $? -eq 42
+
+# ps, logs (-f with SSE reconnect + Last-Event-ID dedup), cancel
+PS_OUT=$("$NLPROP" ps --limit 10)
+check "nlprop: ps lists submitted jobs" grep -q "job_mock_001" <<<"$PS_OUT"
+
+"$NLPROP" logs -f job_sse_reconnect >"$T/logs_rec.txt"
+check "nlprop: logs -f handles SSE reconnect with Last-Event-ID and deduplicates seq 0" \
+  python3 -c 'import sys; s=open(sys.argv[1]).read(); assert s == "step 1\nstep 2\n", repr(s)' "$T/logs_rec.txt"
+
+: >"$MOCK_COMPUTE_LOG"
+SIGINT_OK=$(python3 -c '
+import json, os, signal, subprocess, sys, time
+nlprop, cp_log = sys.argv[1], sys.argv[2]
+p = subprocess.Popen([nlprop, "logs", "-f", "job_slow_sse"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+assert p.stdout and p.stderr
+line = p.stdout.readline()
+assert line == "step 1\n", repr(line)
+p.send_signal(signal.SIGINT)
+out, err = p.communicate(timeout=5)
+assert p.returncode == 0, (p.returncode, err)
+assert "Detached from job job_slow_sse" in err, err
+reqs = [json.loads(l) for l in open(cp_log) if l.strip()]
+assert not any(r["path"].endswith("/cancel") for r in reqs), reqs
+print("OK")
+' "$NLPROP" "$MOCK_COMPUTE_LOG")
+check "nlprop: Ctrl+C (SIGINT) detaches cleanly (exit 0) without cancelling remote job" \
+  test "$SIGINT_OK" = "OK"
+
+CANCEL_OUT=$("$NLPROP" cancel job_mock_001 --json)
+check "nlprop: cancel marks job cancelled" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["state"]=="cancelled" and d["cancel_requested"] is True' "$CANCEL_OUT"
+
+# pull security: overwrite protection, path traversal, symlink, hardlink, FIFO, SHA-256 mismatch, cross-origin auth refusal, signed URL scrub
+mkdir -p "$T/pull_nonempty"
+printf 'existing\n' >"$T/pull_nonempty/keep.txt"
+"$NLPROP" pull job_mock_001 --out-dir "$T/pull_nonempty" >/dev/null 2>"$T/err"
+check "nlprop: pull refuses non-empty --out-dir without --overwrite" test $? -ne 0
+"$NLPROP" pull job_mock_001 --out-dir "$T/pull_nonempty" --overwrite >/dev/null 2>"$T/err"
+check "nlprop: pull --overwrite succeeds into non-empty dir" \
+  bash -c 'test "$1" -eq 0 && test "$(cat "$2/result.txt")" = "hello from propagator"' _ "$?" "$T/pull_nonempty"
+
+for bad_job in job_traversal_tar job_symlink_tar job_hardlink_tar job_devnode_tar job_bad_digest; do
+  "$NLPROP" pull "$bad_job" --out-dir "$T/out_$bad_job" >/dev/null 2>"$T/err_$bad_job"
+  check "nlprop: pull rejects unsafe/tampered archive ($bad_job)" \
+    bash -c 'test "$1" -ne 0 && test ! -e "$2/escape.txt" && test ! -e "$2/evil_link"' _ "$?" "$T"
+done
+
+: >"$MOCK_BLOB_LOG"
+"$NLPROP" pull job_cross_origin_auth --out-dir "$T/out_xorig" >/dev/null 2>"$T/err"
+check "nlprop: pull refuses cross-origin requires_api_auth=true without contacting external host" \
+  bash -c 'test "$1" -ne 0 && test ! -s "$2" && grep -qi "cross-origin" "$3"' _ "$?" "$MOCK_BLOB_LOG" "$T/err"
+
+"$NLPROP" pull job_signed_403 --out-dir "$T/out_s403" >/dev/null 2>"$T/err"
+check "nlprop: scrubs signed URL query strings from HTTP error messages" \
+  bash -c 'test "$1" -ne 0 && ! grep -q "super_secret_gcs_sig_777" "$2" && grep -q "REDACTED" "$2"' _ "$?" "$T/err"
+
+# Secret scrubbing from server 500 error & redirect refusal on control plane
+"$NLPROP" submit -- echo-secret-error >/dev/null 2>"$T/err"
+check "nlprop: scrubs nlprop_ and Bearer tokens echoed by server errors" \
+  bash -c 'test "$1" -ne 0 && ! grep -q "nlprop_leaked_secret_xyz987" "$2" && ! grep -q "eyJfakebearertoken12345" "$2" && grep -q "REDACTED" "$2"' _ "$?" "$T/err"
+
+: >"$MOCK_BLOB_LOG"
+python3 -B -c '
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("nlprop_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("nlprop_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+c = mod.PropagatorClient(sys.argv[2], sys.argv[3])
+try:
+    c._request_json("GET", "/v1/redirect-test")
+    sys.exit(1)
+except mod.PropagatorApiError as exc:
+    assert exc.code == "redirect" and exc.http_status == 302, (exc.code, exc.http_status)
+' "$NLPROP" "$MOCK_COMPUTE_URL" "$COMPUTE_KEY"
+check "nlprop: refuses 302 HTTP redirects without contacting redirect target" \
+  bash -c 'test "$1" -eq 0 && test ! -s "$2"' _ "$?" "$MOCK_BLOB_LOG"
+
+# 5. install.sh compute integration tests (non-blocking default, shims, --compute-key-stdin, --no-compute-key)
+fresh_home
+export PROPAGATOR_URL="$MOCK_COMPUTE_URL"
+make_fake_clis
+printf '%s\n' "$COMPUTE_KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --compute-key-stdin >"$T/out" 2>&1
+status=$?
+check "install: --compute-key-stdin saves 0600 key, verifies @ada, installs nlprop/nlprop-api/save-compute-key shims" \
+  bash -c '
+    test "$1" -eq 0 &&
+    test "$(cat "$2")" = "$3" &&
+    test "$4" = 600 &&
+    grep -q "Verified compute key: signed in as @ada." "$5" &&
+    ! grep -q "$3" "$5" &&
+    test -x "$HOME/.local/bin/nlprop" &&
+    test -x "$HOME/.local/bin/nlprop-api" &&
+    test -x "$HOME/.local/bin/save-compute-key" &&
+    PROPAGATOR_URL="$6" "$HOME/.local/bin/nlprop" whoami | grep -q "@ada" &&
+    PROPAGATOR_URL="$6" "$HOME/.local/bin/nlprop-api" GET /v1/whoami | grep -q "\"ada\""
+  ' _ "$status" "$(compute_key_file)" "$COMPUTE_KEY" "$(mode "$(compute_key_file)")" "$T/out" "$MOCK_COMPUTE_URL"
+
+# Re-running keeps existing compute key without --replace-compute-key; replaces with --replace-compute-key
+printf '%s\n' "$COMPUTE_KEY_2" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --compute-key-stdin --no-bin >"$T/out" 2>&1
+check "install: keeps existing compute key without --replace-compute-key" \
+  bash -c 'test "$(cat "$1")" = "$2" && grep -q "already saved" "$3"' _ "$(compute_key_file)" "$COMPUTE_KEY" "$T/out"
+printf '%s\n' "$COMPUTE_KEY_2" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --compute-key-stdin --replace-compute-key --no-bin >"$T/out" 2>&1
+check "install: --replace-compute-key replaces saved compute key" test "$(cat "$(compute_key_file)")" = "$COMPUTE_KEY_2"
+
+# --no-compute-key skips verification cleanly
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --no-api-key --no-market-key --no-compute-key --no-bin >"$T/out" 2>&1
+check "install: --no-compute-key skips compute key check cleanly" \
+  bash -c 'test "$1" -eq 0 && ! grep -q "Verified compute key" "$2"' _ "$?" "$T/out"
+
+# Bad / revoked compute key & conflicting --*-stdin flags
+fresh_home
+export PROPAGATOR_URL="$MOCK_COMPUTE_URL"
+make_fake_clis
+printf 'nlprop_has space\n' | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --compute-key-stdin --no-bin >"$T/out" 2>&1
+check "install: --compute-key-stdin rejects malformed key without writing or echoing" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && ! grep -q "nlprop_has space" "$3"' _ "$?" "$(compute_key_file)" "$T/out"
+
+printf '%s\n' "$REVOKED_COMPUTE_KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --compute-key-stdin --no-bin >"$T/out" 2>&1
+check "install: warns cleanly on 401 compute key without echoing" \
+  bash -c 'test "$1" -eq 0 && grep -q "401" "$2" && ! grep -q "$3" "$2"' _ "$?" "$T/out" "$REVOKED_COMPUTE_KEY"
+
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --key-stdin --compute-key-stdin >/dev/null 2>&1
+check "install: refuses combining --key-stdin and --compute-key-stdin" test $? -eq 2
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --api-key-stdin --compute-key-stdin >/dev/null 2>&1
+check "install: refuses combining --api-key-stdin and --compute-key-stdin" test $? -eq 2
+
+# Default install without compute key never blocks and preserves unmanaged ~/.local/bin/nlprop
+fresh_home
+make_fake_clis
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\necho user-custom-nlprop\n' >"$HOME/.local/bin/nlprop"
+chmod 755 "$HOME/.local/bin/nlprop"
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --no-api-key --no-market-key >"$T/out" 2>&1
+check "install: default install does not prompt for compute key and preserves unmanaged ~/.local/bin/nlprop" \
+  bash -c 'test "$1" -eq 0 && grep -q "user-custom-nlprop" "$HOME/.local/bin/nlprop" && grep -q "leaving existing unmanaged command" "$2" && grep -q "compute — nlprop" "$2"' _ "$?" "$T/out"
 
 # ── manifests: Agent Plugins 1.0.0, Claude Code, Codex, and Antigravity ──────────────────────
 
@@ -3098,7 +3552,13 @@ m_api = re.search(r"nonlocally-plugin/([0-9]+\.[0-9]+\.[0-9]+)", open(sys.argv[7
 m_st = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[8]).read(), re.M)
 m_ask = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[9]).read(), re.M)
 m_bus = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[10]).read(), re.M)
-vals = [root_v, claude_v, mp_v, m_inst.group(1), m_mcp.group(1), m_bmcp.group(1), m_api.group(1), m_st.group(1), m_ask.group(1), m_bus.group(1)]
+m_prop = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[11]).read(), re.M)
+m_papi = re.search(r"nonlocally-plugin/([0-9]+\.[0-9]+\.[0-9]+)", open(sys.argv[12]).read())
+vals = [
+    root_v, claude_v, mp_v,
+    m_inst.group(1), m_mcp.group(1), m_bmcp.group(1), m_api.group(1),
+    m_st.group(1), m_ask.group(1), m_bus.group(1), m_prop.group(1), m_papi.group(1),
+]
 assert len(set(vals)) == 1, vals
 ' \
   "$PLUGIN/plugin.json" \
@@ -3110,13 +3570,15 @@ assert len(set(vals)) == 1, vals
   "$API" \
   "$NL_STATUS" \
   "$NL_ASK" \
-  "$NL_BUS"
+  "$NL_BUS" \
+  "$NLPROP" \
+  "$NLPROP_API"
 
-check "skills: market, models, and bus SKILL.md have valid frontmatter and executable scripts" \
+check "skills: market, models, bus, and compute SKILL.md have valid frontmatter and executable scripts" \
   python3 -c '
 import os, re, sys
 root = sys.argv[1]
-for skill in ("market", "models", "bus"):
+for skill in ("market", "models", "bus", "compute"):
     p = os.path.join(root, "skills", skill, "SKILL.md")
     text = open(p).read()
     m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
@@ -3129,6 +3591,44 @@ for skill in ("market", "models", "bus"):
         for fn in os.listdir(sdir):
             sp = os.path.join(sdir, fn)
             assert os.access(sp, os.X_OK), f"not executable: {sp}"
+' "$PLUGIN"
+
+check "skills: compute SKILL.md documents propagator URLs/guardrails and public repo leaks zero internal hostnames" \
+  python3 -c '
+import os, re, sys
+root = sys.argv[1]
+skill_md = open(os.path.join(root, "skills", "compute", "SKILL.md"), encoding="utf-8").read()
+for token in (
+    "https://propagator.nonlocally.org",
+    "https://docs.nonlocally.org/propagator/",
+    "podman-local",
+    "apple-container",
+    "slurm-engaging",
+    "slurm-aicr",
+    "cloud-run-job",
+    "lab_private_nda",
+    "save-compute-key",
+    "nlprop-api",
+    "--bound-account",
+    "Pattern 1",
+    "chat transcripts",
+):
+    assert token in skill_md, f"missing {token!r} in skills/compute/SKILL.md"
+forbidden = re.compile(r"(qpai|\.ts\.net|dirks-mac-studio|Mac Studio 2)", re.IGNORECASE)
+for rel in (
+    "skills/compute/SKILL.md",
+    "skills/compute/scripts/nlprop",
+    "skills/compute/scripts/nlprop-api",
+    "skills/compute/scripts/save-compute-key",
+    "install.sh",
+    "plugin.json",
+    ".claude-plugin/plugin.json",
+    ".claude-plugin/marketplace.json",
+    "README.md",
+):
+    txt = open(os.path.join(root, rel), encoding="utf-8").read()
+    m = forbidden.search(txt)
+    assert not m, f"forbidden internal reference {m.group(0)!r} found in {rel}"
 ' "$PLUGIN"
 
 check "manifests: Agent Plugins 1.0.0 schemas, closed keys, and executable command" python3 -c '

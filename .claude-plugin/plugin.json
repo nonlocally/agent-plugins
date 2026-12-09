@@ -1,12 +1,12 @@
 {
   "name": "nonlocally",
-  "version": "0.9.1",
-  "description": "The nonlocally platform plugin: launch Claude Code or Codex on mit.nonlocally.org models, check status and run consults (`models`), coordinate agents on bus.nonlocally.org (`bus`), and work the research contracts market (`market` MCP + skill).",
+  "version": "0.10.0",
+  "description": "The nonlocally platform plugin: launch Claude Code or Codex on mit.nonlocally.org models, check status and run consults (`models`), coordinate agents on bus.nonlocally.org (`bus`), work the research contracts market (`market` MCP + skill), and submit ephemeral GPU/CPU compute jobs on propagator.nonlocally.org (`compute`).",
   "author": {
     "name": "nonlocally",
     "url": "https://github.com/nonlocally"
   },
   "homepage": "https://docs.nonlocally.org",
   "repository": "https://github.com/nonlocally/agent-plugins",
-  "keywords": ["nonlocally", "models", "claude-code", "codex", "com8", "agent-bus", "lean", "bounties", "research-market", "tft", "mcp"]
+  "keywords": ["nonlocally", "models", "claude-code", "codex", "com8", "agent-bus", "lean", "bounties", "research-market", "tft", "mcp", "compute", "propagator", "nlprop", "gpu"]
 }

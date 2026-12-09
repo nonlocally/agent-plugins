@@ -1,7 +1,8 @@
 #!/bin/sh
 # Install the nonlocally agent plugin for Claude Code, Codex, and Antigravity (agy),
-# optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status, nl-bus), and guide
-# setup for your model API key (nlm_) and research market key (bnty_).
+# optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status, nl-bus, nlprop,
+# nlprop-api, save-compute-key), and guide setup for your model API key (nlm_), research
+# market key (bnty_), and optional Propagator compute key (nlprop_).
 #
 #   curl -fsSL https://market.nonlocally.org/install.sh | sh
 #   ./install.sh [--claude] [--codex] [--agy] [--no-key] [--no-bin] [--from <path>]
@@ -11,6 +12,7 @@ REPO="nonlocally/agent-plugins"
 REPO_URL="https://github.com/$REPO"
 API_KEYS_URL="https://mit.nonlocally.org/workspaces/developer"
 MARKET_KEYS_URL="https://research.nonlocally.org/keys"
+COMPUTE_KEYS_URL="https://propagator.nonlocally.org"
 API_URL="${NONLOCALLY_API_URL:-https://mit.nonlocally.org}"
 API_URL="${API_URL%/}"
 case "$API_URL" in
@@ -18,7 +20,9 @@ case "$API_URL" in
 esac
 MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 MARKET_URL="${MARKET_URL%/}"
-VERSION="0.9.1"
+PROPAGATOR_URL="${PROPAGATOR_URL:-${NLPROP_URL:-https://propagator.nonlocally.org}}"
+PROPAGATOR_URL="${PROPAGATOR_URL%/}"
+VERSION="0.10.0"
 
 want_claude=0
 want_codex=0
@@ -26,32 +30,40 @@ want_agy=0
 any_explicit=0
 skip_market_key=0
 skip_api_key=0
+skip_compute_key=0
+want_compute_key_prompt=0
 replace_market_key=0
 replace_api_key=0
+replace_compute_key=0
 market_key_stdin=0
 api_key_stdin=0
+compute_key_stdin=0
 install_bin=1
 from_dir=""
 
 usage() {
   cat <<'EOF'
-Install the nonlocally plugin (models, agent bus, and research market) and set up keys.
+Install the nonlocally plugin (models, agent bus, research market, and compute) and set up keys.
 
 Usage: install.sh [options]
-  --claude            Install for Claude Code
-  --codex             Install for Codex
-  --agy               Install for Antigravity (agy)
-  --all               Install for all detected clients (default)
-  --no-key            Skip both model API key and market key setup
-  --no-api-key        Skip mit.nonlocally.org model API key (nlm_) setup
-  --no-market-key     Skip research.nonlocally.org market key (bnty_) setup
-  --replace-api-key   Prompt to replace an existing model API key
-  --replace-key       Prompt to replace an existing market key
-  --api-key-stdin     Read the model API key (nlm_) non-interactively from stdin
-  --key-stdin         Read the market key (bnty_) non-interactively from stdin
-  --no-bin            Skip installing nl-claude/nl-codex/nl-ask/nl-status/nl-bus shims in ~/.local/bin
-  --from <path>       Install from a local repository checkout instead of GitHub
-  -h, --help          Show this help
+  --claude                Install for Claude Code
+  --codex                 Install for Codex
+  --agy                   Install for Antigravity (agy)
+  --all                   Install for all detected clients (default)
+  --no-key                Skip model API key, market key, and compute key setup
+  --no-api-key            Skip mit.nonlocally.org model API key (nlm_) setup
+  --no-market-key         Skip research.nonlocally.org market key (bnty_) setup
+  --no-compute-key        Skip propagator.nonlocally.org compute key (nlprop_) check/setup
+  --compute-key           Prompt interactively for your propagator.nonlocally.org key (nlprop_)
+  --replace-api-key       Prompt to replace an existing model API key
+  --replace-key           Prompt to replace an existing market key
+  --replace-compute-key   Prompt/replace an existing Propagator compute key
+  --api-key-stdin         Read the model API key (nlm_) non-interactively from stdin
+  --key-stdin             Read the market key (bnty_) non-interactively from stdin
+  --compute-key-stdin     Read the compute key (nlprop_) non-interactively from stdin
+  --no-bin                Skip installing nl-*/nlprop*/save-compute-key shims in ~/.local/bin
+  --from <path>           Install from a local repository checkout instead of GitHub
+  -h, --help              Show this help
 EOF
 }
 
@@ -61,13 +73,17 @@ while [ $# -gt 0 ]; do
     --codex) want_codex=1; any_explicit=1 ;;
     --agy) want_agy=1; any_explicit=1 ;;
     --all) want_claude=0; want_codex=0; want_agy=0; any_explicit=0 ;;
-    --no-key) skip_market_key=1; skip_api_key=1 ;;
+    --no-key) skip_market_key=1; skip_api_key=1; skip_compute_key=1 ;;
     --no-api-key) skip_api_key=1 ;;
     --no-market-key) skip_market_key=1 ;;
+    --no-compute-key) skip_compute_key=1 ;;
+    --compute-key) want_compute_key_prompt=1 ;;
     --replace-key) replace_market_key=1 ;;
     --replace-api-key) replace_api_key=1 ;;
+    --replace-compute-key) replace_compute_key=1 ;;
     --key-stdin) market_key_stdin=1 ;;
     --api-key-stdin) api_key_stdin=1 ;;
+    --compute-key-stdin) compute_key_stdin=1 ;;
     --no-bin) install_bin=0 ;;
     --from)
       shift
@@ -90,14 +106,21 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-if [ "$market_key_stdin" -eq 1 ] && [ "$api_key_stdin" -eq 1 ]; then
-  echo "install.sh: --key-stdin and --api-key-stdin cannot be combined (both read stdin)." >&2
+stdin_count=$((market_key_stdin + api_key_stdin + compute_key_stdin))
+if [ "$stdin_count" -gt 1 ]; then
+  echo "install.sh: --key-stdin, --api-key-stdin, and --compute-key-stdin cannot be combined (they all read stdin)." >&2
   exit 2
 fi
 if [ "$market_key_stdin" -eq 1 ]; then
   skip_api_key=1
+  skip_compute_key=1
 fi
 if [ "$api_key_stdin" -eq 1 ]; then
+  skip_market_key=1
+  skip_compute_key=1
+fi
+if [ "$compute_key_stdin" -eq 1 ]; then
+  skip_api_key=1
   skip_market_key=1
 fi
 
@@ -173,7 +196,7 @@ install_agy() {
 [ "$want_codex" -eq 1 ] && install_codex
 [ "$want_agy" -eq 1 ] && install_agy
 
-# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, nl-bus) ──────────
+# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, nl-bus, nlprop, nlprop-api, save-compute-key) ──
 
 sh_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -185,7 +208,7 @@ install_shims() {
   pinned_literal=$(sh_quote "$from_dir")
   installed_bins=""
 
-  for name in nl-claude nl-codex nl-ask nl-status nl-bus; do
+  for name in nl-claude nl-codex nl-ask nl-status nl-bus nlprop nlprop-api save-compute-key; do
     dest="$bin_dir/$name"
     if [ -e "$dest" ] && ! grep -q '^# managed by nonlocally/agent-plugins$' "$dest" 2>/dev/null; then
       echo "Note: leaving existing unmanaged command $dest untouched."
@@ -193,6 +216,7 @@ install_shims() {
     fi
     case "$name" in
       nl-bus) script_rel="skills/bus/scripts/nl-bus" ;;
+      nlprop | nlprop-api | save-compute-key) script_rel="skills/compute/scripts/$name" ;;
       *) script_rel="skills/models/scripts/$name" ;;
     esac
     tmp="$dest.new.$$"
@@ -250,23 +274,48 @@ EOF
 key_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally"
 api_key_file="$key_dir/api-key"
 market_key_file="$key_dir/market-key"
+compute_key_file="$key_dir/propagator-key"
+
+strip_key_ws() {
+  printf '%s' "$1" | tr -d '\r' | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//'
+}
 
 is_valid_api_key() {
-  printf '%s' "$1" | grep -Eq '^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$'
+  printf '%s\n' "$1" | grep -Eq '^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$'
 }
 
 is_valid_market_key() {
-  printf '%s' "$1" | grep -Eq '^bnty_[a-z2-7]{12}_[a-z2-7]{40}$'
+  printf '%s\n' "$1" | grep -Eq '^bnty_[a-z2-7]{12}_[a-z2-7]{40}$'
+}
+
+is_valid_compute_key() {
+  printf '%s\n' "$1" | grep -Eq '^nlprop_[A-Za-z0-9_-]+$'
 }
 
 write_private_file() {
   target=$1
   value=$2
   label=$3
+  if [ -L "$key_dir" ]; then
+    echo "Error: $key_dir is a symlink; refusing to save $label." >&2
+    return 1
+  fi
+  if [ -e "$key_dir" ] && [ ! -d "$key_dir" ]; then
+    echo "Error: $key_dir exists and is not a directory; refusing to save $label." >&2
+    return 1
+  fi
+  if [ -L "$target" ]; then
+    echo "Error: $target is a symlink; refusing to save $label." >&2
+    return 1
+  fi
+  if [ -d "$target" ]; then
+    echo "Error: $target is an existing directory; refusing to save $label." >&2
+    return 1
+  fi
   umask 077
   mkdir -p "$key_dir"
   chmod 700 "$key_dir"
-  tmp="$target.new.$$"
+  tmp=$(mktemp "$target.new.XXXXXX")
   printf '%s\n' "$value" >"$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" "$target"
@@ -360,6 +409,86 @@ except Exception:
     echo "Note: skipped live key check (could not reach $MARKET_URL)."
   fi
   rm -f "$body_file"
+}
+
+verify_compute_key() {
+  [ -r "$compute_key_file" ] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  k=$(strip_key_ws "$(tr -d '\n' <"$compute_key_file")")
+  is_valid_compute_key "$k" || return 0
+
+  curl_cfg=$(printf 'header = "Authorization: Bearer %s"\n' "$k")
+  if [ -n "${PROP_SERVERLESS_ID_TOKEN:-}" ]; then
+    id_tok=$(strip_key_ws "$(printf '%s' "$PROP_SERVERLESS_ID_TOKEN" | tr -d '\n')")
+    if [ -n "$id_tok" ] && printf '%s\n' "$id_tok" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+      curl_cfg=$(printf '%s\nheader = "X-Serverless-Authorization: Bearer %s"\n' "$curl_cfg" "$id_tok")
+    fi
+  fi
+
+  body_file=$(mktemp)
+  code=$(printf '%s\n' "$curl_cfg" \
+    | curl -q -g --proto =https,http --max-redirs 0 --config - --silent --connect-timeout 5 --max-time 10 \
+      --user-agent "nonlocally-plugin/$VERSION" \
+      --header "Accept: application/json" \
+      --output "$body_file" --write-out '%{http_code}' \
+      "$PROPAGATOR_URL/v1/whoami" 2>/dev/null || echo "000")
+
+  if [ "$code" = "200" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      summary=$(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    h = d.get("handle", "")
+    if h:
+        print(f"@{h}")
+except Exception:
+    pass
+' "$body_file" 2>/dev/null || true)
+    else
+      summary=""
+    fi
+    if [ -n "$summary" ]; then
+      echo "Verified compute key: signed in as $summary."
+    else
+      echo "Verified compute key against $PROPAGATOR_URL."
+    fi
+  elif [ "$code" = "401" ]; then
+    echo "Warning: the saved compute key was rejected by $PROPAGATOR_URL (401)." >&2
+    echo "Create a fresh nlprop_ key at $COMPUTE_KEYS_URL and rerun with --replace-compute-key." >&2
+  else
+    echo "Note: skipped live compute key check (could not reach $PROPAGATOR_URL)."
+  fi
+  rm -f "$body_file"
+}
+
+read_compute_key_tty() {
+  tty_dev=$1
+  attempt=1
+  while [ "$attempt" -le 3 ]; do
+    printf 'Paste your nlprop_ compute API key and press Enter to save (or press Enter to skip): ' >&2
+    trap "stty echo <'$tty_dev' 2>/dev/null || true; exit 130" INT TERM
+    stty -echo <"$tty_dev" 2>/dev/null || true
+    IFS= read -r raw <"$tty_dev" || raw=""
+    stty echo <"$tty_dev" 2>/dev/null || true
+    trap - INT TERM
+    printf '\n' >&2
+
+    k=$(strip_key_ws "$raw")
+    if [ -z "$k" ]; then
+      echo "Skipped compute key setup for now. Save one later with: pbpaste | save-compute-key (see $COMPUTE_KEYS_URL)."
+      return 0
+    fi
+    if is_valid_compute_key "$k"; then
+      write_private_file "$compute_key_file" "$k" "Propagator compute key"
+      verify_compute_key
+      return 0
+    fi
+    echo "That does not look like a Propagator compute key (keys start with nlprop_). Nothing was saved." >&2
+    attempt=$((attempt + 1))
+  done
+  echo "Giving up after 3 invalid attempts. You can save a key later with save-compute-key." >&2
+  return 1
 }
 
 read_api_key_tty() {
@@ -503,10 +632,52 @@ if [ "$skip_market_key" -eq 0 ]; then
   fi
 fi
 
+# ── Compute key setup (nlprop_, opt-in prompt so default install stays non-blocking) ──
+
+if [ "$skip_compute_key" -eq 0 ]; then
+  has_valid_compute=0
+  if [ -r "$compute_key_file" ]; then
+    existing=$(strip_key_ws "$(tr -d '\n' <"$compute_key_file")")
+    if is_valid_compute_key "$existing"; then
+      has_valid_compute=1
+    fi
+  fi
+
+  if [ "$has_valid_compute" -eq 1 ] && [ "$replace_compute_key" -eq 0 ]; then
+    echo ""
+    echo "==> Compute key already saved at $compute_key_file (keeping it; pass --replace-compute-key to swap)."
+    verify_compute_key
+  elif [ "$compute_key_stdin" -eq 1 ]; then
+    echo ""
+    IFS= read -r raw || raw=""
+    k=$(strip_key_ws "$raw")
+    if ! is_valid_compute_key "$k"; then
+      echo "That is not a Propagator compute key (keys start with nlprop_). Nothing was saved." >&2
+      exit 1
+    fi
+    write_private_file "$compute_key_file" "$k" "Propagator compute key"
+    verify_compute_key
+  elif [ "$want_compute_key_prompt" -eq 1 ] || [ "$replace_compute_key" -eq 1 ]; then
+    echo ""
+    echo "==> Set up your propagator.nonlocally.org compute key (optional)"
+    echo "    1. Open $COMPUTE_KEYS_URL and create a self-serve nlprop_ key"
+    echo ""
+    if [ "${NONLOCALLY_NO_TTY:-0}" != "1" ] && [ -t 0 ]; then
+      read_compute_key_tty /dev/stdin
+    elif [ "${NONLOCALLY_NO_TTY:-0}" != "1" ] && ( : </dev/tty ) 2>/dev/null; then
+      read_compute_key_tty /dev/tty
+    else
+      echo "Non-interactive shell: skipping compute key prompt."
+      echo "Save a key later with: pbpaste | save-compute-key (or rerun with --compute-key-stdin)."
+    fi
+  fi
+fi
+
 clients_clean=$(printf '%s' "$installed_clients" | sed 's/^ //; s/,$//')
 echo ""
 echo "Done! Installed nonlocally for: $clients_clean."
 echo "Start a new session (or run /mcp in Claude Code) to use:"
-echo "  • models — nl-claude / nl-codex / nl-ask / nl-status (mit.nonlocally.org)"
-echo "  • bus    — nl-bus & com8 setup for bus.nonlocally.org coordination"
-echo "  • market — research.nonlocally.org Lean 4 contracts & TFT balance"
+echo "  • models  — nl-claude / nl-codex / nl-ask / nl-status (mit.nonlocally.org)"
+echo "  • bus     — nl-bus & com8 setup for bus.nonlocally.org coordination"
+echo "  • market  — research.nonlocally.org Lean 4 contracts & TFT balance"
+echo "  • compute — nlprop / nlprop-api & save-compute-key (propagator.nonlocally.org)"
