@@ -1,0 +1,11 @@
+{
+  "bus-unread-mailbox": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -S ./scripts/bus-unread-hook",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -16,22 +17,27 @@ import os
 import platform
 import random
 import re
+import select
 import shutil
 import signal
 import socket
+import ssl
+import stat
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.sax.saxutils
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_HOSTED_HUB = "https://bus.nonlocally.org"
 MAX_INVITE_BYTES = 8192
@@ -51,11 +57,24 @@ HTTP_TIMEOUT = 15.0
 LONG_POLL_HTTP_TIMEOUT = 20.0
 MAX_TRANSIENT_RETRIES = 3
 AGENT_ID_RE = re.compile(r"a_[0-9a-f]{32}")
+MAILBOX_AGENT_ID_RE = re.compile(r"^a_[A-Za-z0-9_-]{8,64}$")
+HUB_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 CLIENT_MSG_ID_RE = re.compile(r"m_[0-9a-f]{32}")
 BUS_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 SWARM_RUN_ID_RE = re.compile(r"sr_[0-9a-f]{24}")
 MAX_POLL_PER_TARGET = 16
+MAX_UNREAD_SENDERS = 8
+RECENT_MSG_IDS_CAP = 2048
+INBOX_COMPACT_THRESHOLD = 2000
+INBOX_COMPACT_KEEP_ACKED = 200
+ACK_ON_STDIN_TIMEOUT_S = 8.0
+WAIT_POLL_INTERVAL_S = 0.075
+DAEMON_MANAGED_MARKER = "managed-by: nonlocally/agent-plugins nl-bus-daemon"
+LAUNCHD_LABEL = "org.nonlocally.nl-bus-daemon"
+SYSTEMD_UNIT_NAME = "nl-bus-daemon.service"
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 TRANSIENT_STATUSES = frozenset((502, 503, 504))
 TRANSIENT_CODES = frozenset(("unreachable", "timeout", "unavailable"))
 
@@ -84,7 +103,10 @@ _OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
 def _state_root() -> Path:
-    comm_state = os.environ.get("COMM_STATE", "").strip()
+    comm_state = (
+        os.environ.get("COMM_STATE", "").strip()
+        or os.environ.get("COMMUNICATE_STATE_DIR", "").strip()
+    )
     if comm_state:
         return Path(comm_state)
     xdg = os.environ.get("XDG_STATE_HOME", "").strip()
@@ -92,19 +114,35 @@ def _state_root() -> Path:
     return base / "communicate"
 
 
-def _bus_dir(*, create: bool = False) -> Path:
-    bdir = _state_root() / "bus"
+def _ensure_no_symlink(path: Path, label: str = "state path") -> None:
+    if path.is_symlink():
+        raise BusCliError(f"refusing symlinked {label}: {path.name}", code="unsafe_state")
+
+
+def _ensure_safe_dir(path: Path, label: str, *, create: bool = False) -> Path:
+    if path.is_symlink():
+        raise BusCliError(f"{label} must not be a symlink", code="unsafe_state")
     if create:
-        bdir.mkdir(parents=True, exist_ok=True)
-    if bdir.exists() or bdir.is_symlink():
-        if bdir.is_symlink():
-            raise BusCliError("bus state directory must not be a symlink", code="unsafe_state")
-        st = bdir.stat()
+        path.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        if path.is_symlink():
+            raise BusCliError(f"{label} must not be a symlink", code="unsafe_state")
+        if not path.is_dir():
+            raise BusCliError(f"{label} is not a directory", code="unsafe_state")
+        st = path.stat()
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise BusCliError("bus state directory is not owned by the current user", code="unsafe_state")
+            raise BusCliError(f"{label} is not owned by the current user", code="unsafe_state")
         if create:
-            os.chmod(bdir, 0o700)
-    return bdir
+            os.chmod(path, 0o700)
+    return path
+
+
+def _bus_dir(*, create: bool = False) -> Path:
+    sroot = _state_root()
+    if sroot.is_symlink():
+        raise BusCliError("state root directory must not be a symlink", code="unsafe_state")
+    bdir = sroot / "bus"
+    return _ensure_safe_dir(bdir, "bus state directory", create=create)
 
 
 def _client_json_path() -> Path:
@@ -115,13 +153,56 @@ def _sessions_dir() -> Path:
     return _bus_dir() / "nl-bus-sessions"
 
 
+def _safe_open(path: Path, flags: int, mode: int = 0o600) -> int:
+    _ensure_no_symlink(path, "state file")
+    try:
+        fd = os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK, mode)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BusCliError(f"refusing symlinked state file: {path.name}", code="unsafe_state") from None
+        if exc.errno == errno.ENXIO:
+            raise BusCliError(f"refusing non-regular state file (FIFO/device): {path.name}", code="unsafe_state") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BusCliError(f"refusing non-regular state file: {path.name}", code="unsafe_state")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _safe_read_text(path: Path) -> str | None:
+    _ensure_no_symlink(path, "state file")
+    try:
+        fd = _safe_open(path, os.O_RDONLY, 0o600)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _safe_read_json(path: Path, default: Any) -> Any:
+    raw = _safe_read_text(path)
+    if raw is None:
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return default
+
+
 @contextlib.contextmanager
-def _locked(name: str) -> Iterator[None]:
-    bdir = _bus_dir(create=True)
-    lock_path = bdir / f"{name}.lock"
-    if lock_path.is_symlink():
-        raise BusCliError(f"refusing symlinked lock file {lock_path.name}", code="unsafe_state")
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+def _file_flock(lock_path: Path) -> Iterator[None]:
+    _ensure_no_symlink(lock_path.parent, "lock directory")
+    _ensure_no_symlink(lock_path, f"lock file {lock_path.name}")
+    fd = _safe_open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         os.chmod(lock_path, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -133,23 +214,38 @@ def _locked(name: str) -> Iterator[None]:
         os.close(fd)
 
 
+@contextlib.contextmanager
+def _locked(name: str) -> Iterator[None]:
+    bdir = _bus_dir(create=True)
+    lock_path = bdir / f"{name}.lock"
+    with _file_flock(lock_path):
+        yield
+
+
 def _read_json(path: Path, default: Any) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
+    return _safe_read_json(path, default)
 
 
-def _write_private_json(path: Path, value: Any) -> None:
+def _write_private_json(path: Path, value: Any, *, compact: bool = False) -> None:
+    if path.parent.is_symlink():
+        raise BusCliError("refusing to write inside a symlinked state directory", code="unsafe_state")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.is_symlink():
         raise BusCliError("refusing to write inside a symlinked state directory", code="unsafe_state")
+    _ensure_no_symlink(path, "state file")
+    if os.path.lexists(path):
+        lst = os.lstat(path)
+        if not stat.S_ISREG(lst.st_mode):
+            raise BusCliError(f"refusing non-regular state file: {path.name}", code="unsafe_state")
     os.chmod(path.parent, 0o700)
     tmp = path.with_name(f".{path.name}.new.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = _safe_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True)
+            if compact:
+                json.dump(value, handle, separators=(",", ":"), sort_keys=True)
+            else:
+                json.dump(value, handle, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -180,6 +276,34 @@ def _validate_hub_url(raw: str) -> str:
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         raise BusCliError("hub URL must be an origin without path, query, or fragment", code="invalid_url")
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _normalize_hub_origin(raw: str) -> str:
+    cleaned = _validate_hub_url(raw)
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        netloc = f"{host}:{port}"
+    else:
+        netloc = host
+    return f"{scheme}://{netloc}"
+
+
+def _hub_hash(hub_url: str) -> str:
+    return hashlib.sha256(_normalize_hub_origin(hub_url).encode("utf-8")).hexdigest()[:16]
+
+
+def _validate_mailbox_agent_id(agent_id: str) -> str:
+    if not isinstance(agent_id, str) or not MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
+        raise BusCliError(
+            "agent ids must match ^a_[A-Za-z0-9_-]{8,64}$",
+            code="invalid_argument",
+        )
+    return agent_id
 
 
 def _canonical_hub(cfg: dict[str, Any], url: str) -> str:
@@ -346,8 +470,7 @@ def _native_com8_session() -> bool:
 
 
 def _session_path(agent_id: str) -> Path:
-    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
-        raise BusCliError("agent ids must be a_ followed by 32 lowercase hex characters", code="invalid_argument")
+    _validate_mailbox_agent_id(agent_id)
     return _sessions_dir() / f"{agent_id}.json"
 
 
@@ -435,6 +558,22 @@ def _save_enrollment_connection(
                 kept = {k: v for k, v in regs.items() if not (isinstance(v, dict) and v.get("url") == hub_url)}
                 if len(kept) != len(regs):
                     _write_private_json(reg_path, kept)
+        with _locked("nl-daemon-registrations"):
+            dreg_path = _daemon_registrations_path()
+            dregs = _safe_read_json(dreg_path, None)
+            if isinstance(dregs, dict):
+                norm_hub = _normalize_hub_origin(hub_url)
+                kept_d = {
+                    k: v
+                    for k, v in dregs.items()
+                    if not (
+                        isinstance(v, dict)
+                        and isinstance(v.get("hub"), str)
+                        and _normalize_hub_origin(v["hub"]) == norm_hub
+                    )
+                }
+                if len(kept_d) != len(dregs):
+                    _write_private_json(dreg_path, kept_d)
 
     return {
         "ok": True,
@@ -566,10 +705,33 @@ def _cmd_status(args: argparse.Namespace) -> int:
     enrolled = bool(conn.get("token"))
     hub_url = conn["url"]
 
+    daemon_running, daemon_pid = _daemon_is_running()
+    com8_worker_running, com8_worker_pid = _com8_worker_is_running()
+    mailbox_errors: list[dict[str, str]] = []
+    mailboxes_list = _discover_mailboxes(errors_out=mailbox_errors)
+    total_unread = sum(int(mb["meta"].get("unread_count") or 0) for mb in mailboxes_list)
+    total_dirty = sum(len(mb["meta"].get("channels_dirty") or []) for mb in mailboxes_list)
+
     out: dict[str, Any] = {
         "ok": True,
         "version": VERSION,
-        "com8": {"installed": bool(com8_path), "path": com8_path, "version": com8_version},
+        "com8": {
+            "installed": bool(com8_path),
+            "path": com8_path,
+            "version": com8_version,
+            "worker_running": com8_worker_running,
+            "worker_pid": com8_worker_pid,
+        },
+        "daemon": {
+            "running": daemon_running,
+            "pid": daemon_pid,
+        },
+        "mailboxes": {
+            "count": len(mailboxes_list),
+            "total_unread": total_unread,
+            "total_channels_dirty": total_dirty,
+            **({"errors": mailbox_errors} if mailbox_errors else {}),
+        },
         "clients": {
             "claude": bool(shutil.which("claude")),
             "codex": bool(shutil.which("codex")),
@@ -932,7 +1094,12 @@ def _cmd_agents(args: argparse.Namespace) -> int:
 
 def _cmd_register(args: argparse.Namespace) -> int:
     allow_patterns = _parse_allow_from(args.allow_from)
-    if not args.direct and _native_com8_session():
+    want_mailbox = bool(getattr(args, "mailbox", False))
+    raw_channels = getattr(args, "channel", None) or []
+    if raw_channels and not want_mailbox:
+        raise BusCliError("--channel on register requires --mailbox", code="invalid_argument")
+
+    if not args.direct and not want_mailbox and _native_com8_session():
         argv = ["com8", "bus"]
         hub_arg = args.hub or os.environ.get("NONLOCALLY_BUS_URL", "").strip() or None
         if hub_arg:
@@ -947,6 +1114,12 @@ def _cmd_register(args: argparse.Namespace) -> int:
         if args.json:
             argv.append("--json")
         return subprocess.run(argv).returncode
+
+    watched_channels = (
+        _parse_channel_watches(raw_channels, {"bus": args.bus, "buses": [args.bus]})
+        if raw_channels
+        else []
+    )
 
     conn = _get_connection(args.hub)
     kind = args.kind or "service"
@@ -975,11 +1148,15 @@ def _cmd_register(args: argparse.Namespace) -> int:
     if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
         raise BusCliError("hub register response has no valid agent id", code="bad_response")
 
-    rec = {
+    buses_list = [str(b) for b in (res.get("buses") or [args.bus]) if isinstance(b, str) and b.strip()]
+    if args.bus not in buses_list:
+        buses_list.append(args.bus)
+
+    rec: dict[str, Any] = {
         "id": agent_id,
         "name": res.get("name") or args.name,
         "bus": args.bus,
-        "buses": res.get("buses") or [args.bus],
+        "buses": buses_list,
         "hub": conn["url"],
         "kind": kind,
         "session_key": session_key,
@@ -989,7 +1166,83 @@ def _cmd_register(args: argparse.Namespace) -> int:
         "allow_from": allow_patterns,
         "registered_at": time.time(),
     }
+    if want_mailbox:
+        rec["mode"] = "mailbox"
     _save_session_record(agent_id, rec)
+
+    if want_mailbox:
+        norm_hub = _normalize_hub_origin(conn["url"])
+        hhash = _hub_hash(norm_hub)
+        meta = _mailbox_init(
+            norm_hub,
+            agent_id,
+            bus=args.bus,
+            buses=buses_list,
+            name=str(rec["name"]),
+            owner="nl-bus",
+        )
+        if watched_channels:
+            saved_cur = _load_channel_cursors(norm_hub, agent_id)
+            cur_changed = False
+            for w in watched_channels:
+                ckey = f"{w['bus']}/{w['channel']}"
+                if w.get("explicit_since") or ckey not in saved_cur:
+                    saved_cur[ckey] = int(w["since_seq"])
+                    cur_changed = True
+            if cur_changed:
+                _save_channel_cursors(norm_hub, agent_id, saved_cur)
+
+        dreg_entry: dict[str, Any] = {
+            "agent_id": agent_id,
+            "hub": norm_hub,
+            "hub_hash": hhash,
+            "bus": args.bus,
+            "buses": buses_list,
+            "name": str(rec["name"]),
+            "kind": kind,
+            "description": args.description or "",
+            "session_key": session_key,
+            "allow_from": allow_patterns,
+            "channels": [
+                {"bus": w["bus"], "channel": w["channel"], "since_seq": int(w["since_seq"])}
+                for w in watched_channels
+            ],
+            "protocol_1_1": bool(rec["protocol_1_1"]),
+            "registered_at": rec["registered_at"],
+        }
+        _save_daemon_registration(dreg_entry)
+
+        daemon_info: dict[str, Any]
+        if getattr(args, "no_start_daemon", False):
+            running, pid = _daemon_is_running()
+            daemon_info = {"running": running, "pid": pid, "auto_started": False}
+        else:
+            daemon_info = _ensure_daemon_running(reload_if_running=True)
+
+        mdir = _mailbox_dir_by_hash(hhash, agent_id)
+        out: dict[str, Any] = {
+            "ok": True,
+            "mode": "mailbox",
+            "mailbox_dir": str(mdir),
+            "hub_hash": hhash,
+            "owner": meta.get("owner", "nl-bus"),
+            "channels": dreg_entry["channels"],
+            "daemon": daemon_info,
+            **rec,
+        }
+        if args.json:
+            _print_json(out)
+        else:
+            d_state = f"running pid={daemon_info.get('pid')}" if daemon_info.get("running") else "stopped"
+            print(
+                f"Registered {_shown(rec['name'])} ({agent_id}) on {args.bus} @ {norm_hub} "
+                f"[mode=mailbox, status=live, daemon={d_state}]"
+            )
+            print(f"  inbox:  nl-bus inbox --agent {agent_id}")
+            print(f"  wait:   nl-bus wait --agent {agent_id} --timeout 0")
+            print(f"  send:   nl-bus send <target> --bus {args.bus} --from {agent_id} -- \"<message>\"")
+            print(f"  retire: nl-bus retire --agent {agent_id}")
+        return 0
 
     out = {"ok": True, "mode": "direct", **rec}
     if args.json:
@@ -1005,13 +1258,19 @@ def _cmd_register(args: argparse.Namespace) -> int:
 def _resolve_hub_for_agent(agent_id: str, explicit_hub: str | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     sess = _load_session_record(agent_id)
     hub_hint = explicit_hub or (sess.get("hub") if sess else None)
+    if not hub_hint and isinstance(agent_id, str) and MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
+        try:
+            mbs = _discover_mailboxes(agent_filter=agent_id)
+            if len(mbs) == 1 and isinstance(mbs[0]["meta"].get("hub"), str) and mbs[0]["meta"]["hub"]:
+                hub_hint = mbs[0]["meta"]["hub"]
+        except BusCliError:
+            pass
     return _get_connection(hub_hint), sess
 
 
 def _consumer_lock_path(hub_url: str, agent_id: str) -> Path:
-    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
-        raise BusCliError("agent ids must be a_ followed by 32 lowercase hex characters", code="invalid_argument")
-    hub_hash = hashlib.sha256(hub_url.encode("utf-8")).hexdigest()[:16]
+    _validate_mailbox_agent_id(agent_id)
+    hub_hash = _hub_hash(hub_url)
     return _sessions_dir() / f"consumer-{hub_hash}-{agent_id}.lock"
 
 
@@ -1021,14 +1280,17 @@ def _read_lock_holder_pid(fd: int) -> int | None:
         raw = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
         if not raw:
             return None
+        if raw.isdigit():
+            pid_i = int(raw)
+            return pid_i if pid_i > 1 else None
         parsed = json.loads(raw)
         pid = parsed.get("pid") if isinstance(parsed, dict) else None
-        return pid if isinstance(pid, int) and pid > 1 else None
+        return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 else None
     except (OSError, ValueError):
         return None
 
 
-def _is_nl_bus_process(pid: int) -> bool:
+def _process_cmdline(pid: int) -> str | None:
     try:
         proc = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="],
@@ -1037,11 +1299,31 @@ def _is_nl_bus_process(pid: int) -> bool:
             timeout=2,
         )
         if proc.returncode != 0:
-            return False
-        cmd = (proc.stdout or "").strip()
-        return "nl-bus" in cmd
+            return None
+        return (proc.stdout or "").strip()
     except Exception:
+        return None
+
+
+def _is_nl_bus_process(pid: int) -> bool:
+    cmd = _process_cmdline(pid)
+    return bool(cmd and "nl-bus" in cmd)
+
+
+def _is_nl_bus_listener_process(pid: int) -> bool:
+    cmd = _process_cmdline(pid)
+    if not cmd or "nl-bus" not in cmd:
         return False
+    tokens = cmd.split()
+    return ("daemon" not in tokens) and any(t in tokens for t in ("listen", "watch", "send"))
+
+
+def _is_bus_waiter_process(pid: int) -> bool:
+    cmd = _process_cmdline(pid)
+    if not cmd or not ("nl-bus" in cmd or "com8" in cmd):
+        return False
+    tokens = cmd.split()
+    return ("wait" in tokens) and ("daemon" not in tokens) and ("__worker" not in tokens)
 
 
 def _ensure_parent_alive_at_start(start_ppid: int, *, no_parent_check: bool) -> None:
@@ -1123,7 +1405,7 @@ def _consumer_lock(
     if lock_path.is_symlink():
         raise BusCliError(f"refusing symlinked consumer lock {lock_path.name}", code="unsafe_state")
 
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _safe_open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     acquired = False
     try:
         os.chmod(lock_path, 0o600)
@@ -1149,14 +1431,14 @@ def _consumer_lock(
                     )
                 raise BusCliError(msg, code="already_listening", extra={"pid": holder_pid}) from None
             if holder_pid and holder_pid != os.getpid():
-                if not _is_nl_bus_process(holder_pid):
+                if not _is_nl_bus_listener_process(holder_pid):
                     # Re-try lock once in case the old holder just exited and PID was recycled
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         acquired = True
                     except BlockingIOError:
                         raise BusCliError(
-                            f"refusing to signal pid {holder_pid} for {agent_id} (command line is not nl-bus)",
+                            f"refusing to signal pid {holder_pid} for {agent_id} (command line is not an nl-bus listener)",
                             code="already_listening",
                             extra={"pid": holder_pid},
                         ) from None
@@ -1405,8 +1687,7 @@ def _infer_single_session_bus(sess: dict[str, Any] | None) -> str | None:
 
 
 def _channel_cursors_path(hub_url: str, agent_id: str) -> Path:
-    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
-        raise BusCliError("agent ids must be a_ followed by 32 lowercase hex characters", code="invalid_argument")
+    _validate_mailbox_agent_id(agent_id)
     hub_hash = hashlib.sha256(hub_url.encode("utf-8")).hexdigest()[:16]
     return _sessions_dir() / f"channel-cursors-{hub_hash}-{agent_id}.json"
 
@@ -1571,11 +1852,12 @@ def _annotate_channels_dirty(
         cname = item.get("channel")
         if not (isinstance(cbus, str) and isinstance(cname, str)):
             continue
-        head = item.get("head_seq", 0)
+        raw_head = item.get("head_seq", 0)
+        if isinstance(raw_head, bool) or not isinstance(raw_head, int) or not (0 <= raw_head < 2**63 - 1):
+            continue
+        head = int(raw_head)
         prev = pre_by_key.get((cbus, cname), 0)
-        is_reset = bool(item.get("reset")) or (
-            isinstance(head, int) and not isinstance(head, bool) and head < prev
-        )
+        is_reset = bool(item.get("reset")) or (head < prev)
         entry: dict[str, Any] = {
             "bus": cbus,
             "channel": cname,
@@ -1586,6 +1868,8 @@ def _annotate_channels_dirty(
             entry["reset"] = True
         if item.get("mentioned"):
             entry["mentioned"] = True
+        if isinstance(item.get("channel_id"), str) and item["channel_id"]:
+            entry["channel_id"] = item["channel_id"]
         annotated.append(entry)
     return annotated
 
@@ -1603,27 +1887,45 @@ def _merge_channels_dirty(
         cname = item.get("channel")
         if not (isinstance(cbus, str) and isinstance(cname, str)):
             continue
+        raw_head = item.get("head_seq")
+        if isinstance(raw_head, bool) or not isinstance(raw_head, int) or not (0 <= raw_head < 2**63 - 1):
+            continue
+        head = int(raw_head)
+        raw_since = item.get("since_seq", 0)
+        since_i = int(raw_since) if isinstance(raw_since, int) and not isinstance(raw_since, bool) and raw_since >= 0 else 0
         key = (cbus, cname)
         if key not in by_key:
-            by_key[key] = dict(item)
+            clean_item: dict[str, Any] = {
+                "bus": cbus,
+                "channel": cname,
+                "since_seq": since_i,
+                "head_seq": head,
+            }
+            if item.get("reset"):
+                clean_item["reset"] = True
+            if item.get("mentioned"):
+                clean_item["mentioned"] = True
+            if isinstance(item.get("channel_id"), str) and item["channel_id"]:
+                clean_item["channel_id"] = item["channel_id"]
+            by_key[key] = clean_item
             order.append(key)
         else:
             cur = by_key[key]
-            head = item.get("head_seq")
-            cur_head = cur.get("head_seq")
+            cur_head = int(cur.get("head_seq", 0))
             if item.get("reset") and not cur.get("reset"):
                 cur["reset"] = True
-                if isinstance(head, int) and not isinstance(head, bool):
-                    cur["head_seq"] = head
+                cur["since_seq"] = 0
+                cur["head_seq"] = head
                 cur["mentioned"] = bool(item.get("mentioned"))
             else:
-                if isinstance(head, int) and not isinstance(head, bool):
-                    if not isinstance(cur_head, int) or head > cur_head:
-                        cur["head_seq"] = head
+                if head > cur_head:
+                    cur["head_seq"] = head
                 if item.get("reset"):
                     cur["reset"] = True
                 if item.get("mentioned"):
                     cur["mentioned"] = True
+            if isinstance(item.get("channel_id"), str) and item["channel_id"]:
+                cur["channel_id"] = item["channel_id"]
     return [by_key[k] for k in order]
 
 
@@ -1823,6 +2125,14 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     _ensure_parent_alive_at_start(start_ppid, no_parent_check=no_parent_check)
 
     conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
+    mb_owner = _is_any_managed_mailbox(conn["url"], args.agent)
+    if mb_owner:
+        mgr = "com8 bus worker" if mb_owner == "com8" else "nl-bus daemon"
+        raise BusCliError(
+            f"agent {args.agent} is managed by {mgr} (mailbox mode); "
+            "use 'nl-bus wait' or 'nl-bus inbox' instead",
+            code="mailbox_managed",
+        )
     watched_channels = _parse_channel_watches(getattr(args, "channel", None), sess)
     allow_patterns = _parse_allow_from(args.allow_from)
     if not allow_patterns and sess and isinstance(sess.get("allow_from"), list):
@@ -2010,6 +2320,14 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     _ensure_parent_alive_at_start(start_ppid, no_parent_check=no_parent_check)
 
     conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
+    mb_owner = _is_any_managed_mailbox(conn["url"], args.agent)
+    if mb_owner:
+        mgr = "com8 bus worker" if mb_owner == "com8" else "nl-bus daemon"
+        raise BusCliError(
+            f"agent {args.agent} is managed by {mgr} (mailbox mode); "
+            "use 'nl-bus wait' or 'nl-bus inbox' instead",
+            code="mailbox_managed",
+        )
     watched_channels = _parse_channel_watches(getattr(args, "channel", None), sess)
     allow_patterns = _parse_allow_from(args.allow_from)
     if not allow_patterns and sess and isinstance(sess.get("allow_from"), list):
@@ -2228,20 +2546,74 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _cmd_ack(args: argparse.Namespace) -> int:
-    conn, _ = _resolve_hub_for_agent(args.agent, args.hub)
-    payload: dict[str, Any] = {
-        "agent": args.agent,
-        "id": args.id,
-        "lease": args.lease,
-        "status": args.status,
+    has_lease_args = bool(args.id or args.lease)
+    has_mailbox_args = (args.through is not None) or bool(args.all) or bool(args.clear_channels)
+
+    if has_lease_args and has_mailbox_args:
+        raise BusCliError(
+            "cannot combine hub lease ack (--id/--lease) with local mailbox ack (--through/--all/--clear-channels)",
+            code="invalid_argument",
+        )
+
+    if has_lease_args:
+        if not (args.agent and args.id and args.lease):
+            raise BusCliError(
+                "hub lease ack requires --agent, --id, and --lease",
+                code="invalid_argument",
+            )
+        conn, _ = _resolve_hub_for_agent(args.agent, args.hub)
+        payload: dict[str, Any] = {
+            "agent": args.agent,
+            "id": args.id,
+            "lease": args.lease,
+            "status": args.status,
+        }
+        if args.detail:
+            payload["detail"] = args.detail
+        res, _ = _v1_call(conn["url"], conn["token"], "ack", payload)
+        if args.json:
+            _print_json(res)
+        else:
+            print(f"Acknowledged {_shown(args.id)} as {args.status}.")
+        return 0
+
+    if not has_mailbox_args:
+        raise BusCliError(
+            "specify --through <SEQ>, --all, or --clear-channels for local mailbox ack "
+            "(or --agent + --id + --lease for manual hub lease ack)",
+            code="invalid_argument",
+        )
+    if args.through is not None and args.all:
+        raise BusCliError("--through and --all are mutually exclusive", code="invalid_argument")
+
+    mb = _resolve_single_mailbox(args.agent, args.hub)
+    meta = _mailbox_ack(
+        mb["dir"],
+        through=args.through,
+        ack_all=bool(args.all),
+        clear_channels=bool(args.clear_channels),
+    )
+    out = {
+        "ok": True,
+        "agent_id": meta["agent_id"],
+        "hub": meta["hub"],
+        "hub_hash": meta["hub_hash"],
+        "bus": meta["bus"],
+        "name": meta["name"],
+        "owner": meta["owner"],
+        "head_seq": meta["head_seq"],
+        "acked_seq": meta["acked_seq"],
+        "unread_count": meta["unread_count"],
+        "channels_dirty": meta["channels_dirty"],
     }
-    if args.detail:
-        payload["detail"] = args.detail
-    res, _ = _v1_call(conn["url"], conn["token"], "ack", payload)
     if args.json:
-        _print_json(res)
+        _print_json(out)
     else:
-        print(f"Acknowledged {_shown(args.id)} as {args.status}.")
+        print(
+            f"Acknowledged mailbox {_escape_untrusted_line(meta['name'])} ({meta['agent_id']}): "
+            f"acked_seq={meta['acked_seq']}/{meta['head_seq']} unread={meta['unread_count']} "
+            f"channels_dirty={len(meta['channels_dirty'])}"
+        )
     return 0
 
 
@@ -2402,6 +2774,26 @@ def _cmd_send(args: argparse.Namespace) -> int:
                 f"(conversation {_shown(sent.get('conversation_id'))})."
             )
         return 0
+
+    mb_owner = _is_any_managed_mailbox(conn["url"], args.sender)
+    if mb_owner:
+        norm_sender_hub = _normalize_hub_origin(conn["url"])
+        sender_mdir = _mailboxes_root(create=False) / _hub_hash(norm_sender_hub) / args.sender
+        if mb_owner == "nl-bus" or (sender_mdir.is_dir() and not sender_mdir.is_symlink() and (sender_mdir / "meta.json").is_file()):
+            return _send_wait_via_mailbox(
+                conn,
+                args.sender,
+                target=target,
+                bus_name=bus_name,
+                message=message,
+                client_msg_id=client_msg_id,
+                wait_sec=wait_sec,
+                as_json=bool(args.json),
+            )
+        raise BusCliError(
+            f"agent {args.sender} is managed by com8 bus worker; send without --wait so com8 delivers the reply",
+            code="mailbox_managed",
+        )
 
     allow_patterns = [str(p) for p in (sess.get("allow_from") or []) if isinstance(p, str)] if sess else []
     last_hb = 0.0
@@ -3232,9 +3624,2651 @@ def _cmd_runs(args: argparse.Namespace) -> int:
     raise BusCliError(f"unknown runs action: {action}", code="invalid_argument")
 
 
+# ── Canonical Shared Mailbox Store & Standalone Daemon (v0.9.0) ──────────────
+
+
+def _daemon_registrations_path() -> Path:
+    return _bus_dir() / "nl-daemon-registrations.json"
+
+
+def _daemon_lock_path() -> Path:
+    return _bus_dir() / "nl-daemon.lock"
+
+
+def _daemon_status_path() -> Path:
+    return _bus_dir() / "nl-daemon.json"
+
+
+def _daemon_log_path() -> Path:
+    return _bus_dir() / "nl-daemon.log"
+
+
+def _com8_worker_lock_path() -> Path:
+    return _bus_dir() / "worker.lock"
+
+
+def _mailboxes_root(*, create: bool = False) -> Path:
+    bdir = _bus_dir(create=create)
+    return _ensure_safe_dir(bdir / "mailboxes", "mailboxes directory", create=create)
+
+
+def _summary_json_path(*, create: bool = False) -> Path:
+    return _mailboxes_root(create=create) / "summary.json"
+
+
+def _summary_lock_path(*, create: bool = False) -> Path:
+    return _mailboxes_root(create=create) / "summary.lock"
+
+
+def _mailbox_dir_by_hash(hub_hash: str, agent_id: str, *, create: bool = False) -> Path:
+    if not isinstance(hub_hash, str) or not HUB_HASH_RE.fullmatch(hub_hash):
+        raise BusCliError("invalid hub hash", code="invalid_argument")
+    _validate_mailbox_agent_id(agent_id)
+    root = _mailboxes_root(create=create)
+    hdir = _ensure_safe_dir(root / hub_hash, f"mailbox hub dir {hub_hash}", create=create)
+    return _ensure_safe_dir(hdir / agent_id, f"mailbox dir {agent_id}", create=create)
+
+
+def _mailbox_dir(hub_url: str, agent_id: str, *, create: bool = False) -> tuple[Path, str, str]:
+    norm_hub = _normalize_hub_origin(hub_url)
+    hhash = _hub_hash(norm_hub)
+    mdir = _mailbox_dir_by_hash(hhash, agent_id, create=create)
+    return mdir, norm_hub, hhash
+
+
+@contextlib.contextmanager
+def _mailbox_lock(mdir: Path) -> Iterator[None]:
+    with _file_flock(mdir / "mailbox.lock"):
+        yield
+
+
+@contextlib.contextmanager
+def _summary_lock() -> Iterator[None]:
+    with _file_flock(_summary_lock_path(create=True)):
+        yield
+
+
+@contextlib.contextmanager
+def _wait_lock(
+    mdir: Path,
+    hub_url: str,
+    agent_id: str,
+    *,
+    takeover: bool = False,
+) -> Iterator[None]:
+    _ensure_safe_dir(mdir, f"mailbox dir {agent_id}", create=True)
+    lock_path = mdir / "wait.lock"
+    _ensure_no_symlink(lock_path, "wait.lock")
+    fd = _safe_open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
+    try:
+        os.chmod(lock_path, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            holder_pid = _read_lock_holder_pid(fd)
+            if holder_pid is None:
+                time.sleep(0.05)
+                holder_pid = _read_lock_holder_pid(fd)
+            if not takeover:
+                pid_part = f" (pid {holder_pid})" if holder_pid else ""
+                raise BusCliError(
+                    f"another waiter{pid_part} is already waiting on mailbox {agent_id} ({hub_url}); "
+                    "pass --takeover to replace it",
+                    code="already_waiting",
+                    extra={"pid": holder_pid},
+                ) from None
+            if holder_pid and holder_pid != os.getpid():
+                if not _is_bus_waiter_process(holder_pid):
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                    except BlockingIOError:
+                        raise BusCliError(
+                            f"refusing to signal pid {holder_pid} for {agent_id} (command line is not an nl-bus/com8 waiter)",
+                            code="already_waiting",
+                            extra={"pid": holder_pid},
+                        ) from None
+                else:
+                    try:
+                        os.kill(holder_pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        raise BusCliError(
+                            f"cannot take over waiter pid {holder_pid} for {agent_id} (permission denied)",
+                            code="already_waiting",
+                            extra={"pid": holder_pid},
+                        ) from None
+            if not acquired:
+                wait_until = time.monotonic() + 2.5
+                while time.monotonic() < wait_until:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except BlockingIOError:
+                        time.sleep(0.05)
+            if not acquired:
+                holder_pid = _read_lock_holder_pid(fd)
+                raise BusCliError(
+                    f"timed out waiting to take over mailbox waiter (pid {holder_pid}) for {agent_id}",
+                    code="already_waiting",
+                    extra={"pid": holder_pid},
+                ) from None
+
+        info = (
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "agent": agent_id,
+                    "hub": hub_url,
+                    "started_at": time.time(),
+                    "cmd": "nl-bus",
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, info)
+        os.fsync(fd)
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _format_unread_sender(record: dict[str, Any]) -> str:
+    sender = record.get("sender") if isinstance(record.get("sender"), dict) else {}
+    name = sender.get("name") if isinstance(sender.get("name"), str) else ""
+    user = record.get("verified_user") if isinstance(record.get("verified_user"), str) else ""
+    if not user and isinstance(sender.get("user"), str):
+        user = sender["user"]
+    sid = sender.get("id") if isinstance(sender.get("id"), str) else ""
+    name = name.strip()
+    user = user.strip()
+    if name and user and name != user:
+        return f"{name} ({user})"
+    return name or user or sid or "unknown"
+
+
+def _read_inbox_records(mdir: Path) -> tuple[list[dict[str, Any]], set[str], int]:
+    inbox_path = mdir / "inbox.jsonl"
+    raw = _safe_read_text(inbox_path)
+    if not raw:
+        return [], set(), 0
+    records: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    head_seq = 0
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        seq = obj.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq > head_seq:
+            head_seq = seq
+        mid = obj.get("msg_id")
+        if isinstance(mid, str) and mid:
+            seen_ids.add(mid)
+        records.append(obj)
+    return records, seen_ids, head_seq
+
+
+def _read_cursor(mdir: Path, *, fallback: int = 0) -> int:
+    cursor_path = mdir / "cursor.json"
+    cur = _safe_read_json(cursor_path, None)
+    if isinstance(cur, dict):
+        acked = cur.get("acked_seq")
+        if isinstance(acked, int) and not isinstance(acked, bool) and acked >= 0:
+            return acked
+    return max(0, int(fallback))
+
+
+def _compute_unread_senders(records: list[dict[str, Any]], acked_seq: int) -> list[str]:
+    senders: list[str] = []
+    seen: set[str] = set()
+    for row in records:
+        seq = row.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq > acked_seq:
+            label = _format_unread_sender(row)
+            if label not in seen:
+                seen.add(label)
+                senders.append(label)
+                if len(senders) >= MAX_UNREAD_SENDERS:
+                    break
+    return senders
+
+
+def _build_meta(
+    *,
+    agent_id: str,
+    hub: str,
+    hub_hash: str,
+    bus: str,
+    buses: list[str],
+    name: str,
+    owner: str,
+    head_seq: int,
+    acked_seq: int,
+    unread_senders: list[str],
+    channels_dirty: list[dict[str, Any]],
+    now: float | None = None,
+    recent_msg_ids: list[str] | None = None,
+    inbox_lines: int | None = None,
+    inbox_bytes: int | None = None,
+) -> dict[str, Any]:
+    ts = time.time() if now is None else now
+    clean_acked = max(0, min(int(acked_seq), int(head_seq))) if head_seq >= 0 else 0
+    meta: dict[str, Any] = {
+        "version": 1,
+        "agent_id": agent_id,
+        "hub": hub,
+        "hub_hash": hub_hash,
+        "bus": bus,
+        "buses": list(buses),
+        "name": name,
+        "owner": owner,
+        "head_seq": int(head_seq),
+        "acked_seq": clean_acked,
+        "unread_count": max(0, int(head_seq) - clean_acked),
+        "unread_senders": list(unread_senders[:MAX_UNREAD_SENDERS]),
+        "channels_dirty": list(channels_dirty),
+        "updated_at": ts,
+    }
+    if recent_msg_ids is not None:
+        meta["recent_msg_ids"] = list(recent_msg_ids[-RECENT_MSG_IDS_CAP:])
+    if inbox_lines is not None:
+        meta["inbox_lines"] = max(0, int(inbox_lines))
+    if inbox_bytes is not None:
+        meta["inbox_bytes"] = max(0, int(inbox_bytes))
+    return meta
+
+
+def _regular_file_size(path: Path) -> int:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return 0
+    if stat.S_ISLNK(st.st_mode):
+        raise BusCliError(f"refusing symlinked mailbox file: {path.name}", code="unsafe_state")
+    if not stat.S_ISREG(st.st_mode):
+        raise BusCliError(f"refusing non-regular mailbox file: {path.name}", code="unsafe_state")
+    return int(st.st_size)
+
+
+def _summary_agent_entry(meta: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "agent_id": meta["agent_id"],
+        "hub": meta["hub"],
+        "bus": meta["bus"],
+        "name": meta["name"],
+        "owner": meta["owner"],
+        "head_seq": int(meta["head_seq"]),
+        "acked_seq": int(meta["acked_seq"]),
+        "unread_count": int(meta["unread_count"]),
+        "unread_senders": list(meta.get("unread_senders") or [])[:MAX_UNREAD_SENDERS],
+        "channels_dirty": list(meta.get("channels_dirty") or []),
+    }
+
+
+def _update_summary_agent(meta: dict[str, Any]) -> None:
+    now = time.time()
+    key = f"{meta['hub_hash']}:{meta['agent_id']}"
+    with _summary_lock():
+        spath = _summary_json_path(create=True)
+        existing = _safe_read_json(spath, None)
+        agents = dict(existing.get("agents")) if isinstance(existing, dict) and isinstance(existing.get("agents"), dict) else {}
+        agents[key] = _summary_agent_entry(meta)
+        total_unread = sum(
+            max(0, int(a.get("unread_count") or 0))
+            for a in agents.values()
+            if isinstance(a, dict)
+        )
+        total_dirty = sum(
+            len(a.get("channels_dirty") or [])
+            for a in agents.values()
+            if isinstance(a, dict) and isinstance(a.get("channels_dirty"), list)
+        )
+        summary = {
+            "version": 1,
+            "updated_at": now,
+            "total_unread": total_unread,
+            "total_channels_dirty": total_dirty,
+            "agents": agents,
+        }
+        _write_private_json(spath, summary, compact=True)
+
+
+def _remove_summary_agent(hub_hash: str, agent_id: str) -> None:
+    if not _mailboxes_root(create=False).is_dir():
+        return
+    now = time.time()
+    key = f"{hub_hash}:{agent_id}"
+    with _summary_lock():
+        spath = _summary_json_path(create=True)
+        existing = _safe_read_json(spath, None)
+        if not isinstance(existing, dict) or not isinstance(existing.get("agents"), dict):
+            return
+        agents = dict(existing["agents"])
+        if key not in agents:
+            return
+        agents.pop(key, None)
+        total_unread = sum(
+            max(0, int(a.get("unread_count") or 0))
+            for a in agents.values()
+            if isinstance(a, dict)
+        )
+        total_dirty = sum(
+            len(a.get("channels_dirty") or [])
+            for a in agents.values()
+            if isinstance(a, dict) and isinstance(a.get("channels_dirty"), list)
+        )
+        summary = {
+            "version": 1,
+            "updated_at": now,
+            "total_unread": total_unread,
+            "total_channels_dirty": total_dirty,
+            "agents": agents,
+        }
+        _write_private_json(spath, summary, compact=True)
+
+
+def _best_effort_update_summary_agent(meta: dict[str, Any]) -> None:
+    try:
+        _update_summary_agent(meta)
+    except (BusCliError, OSError, ValueError) as exc:
+        msg = f"warning: could not refresh mailboxes/summary.json for {meta.get('agent_id')}: {exc}"
+        _daemon_log(msg)
+        print(f"nl-bus: {msg}", file=sys.stderr)
+
+
+def _best_effort_remove_summary_agent(hub_hash: str, agent_id: str) -> None:
+    try:
+        _remove_summary_agent(hub_hash, agent_id)
+    except (BusCliError, OSError, ValueError) as exc:
+        msg = f"warning: could not remove {agent_id} from mailboxes/summary.json: {exc}"
+        _daemon_log(msg)
+        print(f"nl-bus: {msg}", file=sys.stderr)
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write to mailbox file")
+        written += n
+
+
+def _compact_inbox_locked(mdir: Path, acked_seq: int) -> int:
+    inbox_path = mdir / "inbox.jsonl"
+    records, _, _ = _read_inbox_records(mdir)
+    acked_rows = [
+        r for r in records if isinstance(r.get("seq"), int) and not isinstance(r.get("seq"), bool) and r["seq"] <= acked_seq
+    ]
+    unread_rows = [
+        r for r in records if not (isinstance(r.get("seq"), int) and not isinstance(r.get("seq"), bool) and r["seq"] <= acked_seq)
+    ]
+    kept = acked_rows[-INBOX_COMPACT_KEEP_ACKED:] + unread_rows
+    payload = b"".join(
+        (json.dumps(r, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii") for r in kept
+    )
+    tmp = inbox_path.with_name(f".{inbox_path.name}.compact.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    fd = _safe_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            _write_all_fd(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, inbox_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return len(kept)
+
+
+def _mailbox_init(
+    hub_url: str,
+    agent_id: str,
+    *,
+    bus: str,
+    buses: list[str],
+    name: str,
+    owner: str = "nl-bus",
+) -> dict[str, Any]:
+    mdir, norm_hub, hhash = _mailbox_dir(hub_url, agent_id, create=True)
+    now = time.time()
+    with _mailbox_lock(mdir):
+        cursor_path = mdir / "cursor.json"
+        if not cursor_path.exists():
+            _write_private_json(cursor_path, {"version": 1, "acked_seq": 0, "updated_at": now}, compact=True)
+        records, _, head_seq = _read_inbox_records(mdir)
+        acked_seq = _read_cursor(mdir)
+        old_meta = _safe_read_json(mdir / "meta.json", None)
+        old_dirty = (
+            list(old_meta.get("channels_dirty"))
+            if isinstance(old_meta, dict) and isinstance(old_meta.get("channels_dirty"), list)
+            else []
+        )
+        old_head = (
+            int(old_meta["head_seq"])
+            if isinstance(old_meta, dict)
+            and isinstance(old_meta.get("head_seq"), int)
+            and not isinstance(old_meta.get("head_seq"), bool)
+            else 0
+        )
+        head_seq = max(head_seq, old_head)
+        recent_ids = [str(r["msg_id"]) for r in records if isinstance(r.get("msg_id"), str) and r["msg_id"]][-RECENT_MSG_IDS_CAP:]
+        if isinstance(old_meta, dict) and isinstance(old_meta.get("recent_msg_ids"), list):
+            merged_ids = [str(x) for x in old_meta["recent_msg_ids"] if isinstance(x, str) and x]
+            for mid in recent_ids:
+                if mid not in merged_ids:
+                    merged_ids.append(mid)
+            recent_ids = merged_ids[-RECENT_MSG_IDS_CAP:]
+        unread_senders = _compute_unread_senders(records, acked_seq)
+        inbox_bytes = _regular_file_size(mdir / "inbox.jsonl")
+        meta = _build_meta(
+            agent_id=agent_id,
+            hub=norm_hub,
+            hub_hash=hhash,
+            bus=bus,
+            buses=buses,
+            name=name,
+            owner=owner,
+            head_seq=head_seq,
+            acked_seq=acked_seq,
+            unread_senders=unread_senders,
+            channels_dirty=old_dirty,
+            now=now,
+            recent_msg_ids=recent_ids,
+            inbox_lines=len(records),
+            inbox_bytes=inbox_bytes,
+        )
+        _write_private_json(mdir / "meta.json", meta, compact=True)
+        _best_effort_update_summary_agent(meta)
+        return meta
+
+
+def _mailbox_append_envelopes(
+    hub_url: str,
+    agent_id: str,
+    envelopes: list[dict[str, Any]],
+    *,
+    fallback_meta: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    mdir, norm_hub, hhash = _mailbox_dir(hub_url, agent_id, create=True)
+    now = time.time()
+    appended: list[dict[str, Any]] = []
+    with _mailbox_lock(mdir):
+        acked_seq = _read_cursor(mdir)
+        old_meta = _safe_read_json(mdir / "meta.json", None)
+        if not isinstance(old_meta, dict):
+            old_meta = {}
+        meta_bus = str(old_meta.get("bus") or fallback_meta.get("bus") or "")
+        meta_buses = (
+            list(old_meta["buses"])
+            if isinstance(old_meta.get("buses"), list) and old_meta["buses"]
+            else list(fallback_meta.get("buses") or ([meta_bus] if meta_bus else []))
+        )
+        meta_name = str(old_meta.get("name") or fallback_meta.get("name") or agent_id)
+        meta_owner = str(old_meta.get("owner") or fallback_meta.get("owner") or "nl-bus")
+        old_dirty = (
+            list(old_meta.get("channels_dirty"))
+            if isinstance(old_meta.get("channels_dirty"), list)
+            else []
+        )
+
+        inbox_path = mdir / "inbox.jsonl"
+        cur_inbox_bytes = _regular_file_size(inbox_path)
+
+        # O(1) hot path when meta.json holds recent_msg_ids + head_seq + inbox_lines + matching inbox_bytes
+        meta_inbox_bytes = old_meta.get("inbox_bytes")
+        can_o1 = (
+            meta_owner == "nl-bus"
+            and isinstance(old_meta.get("recent_msg_ids"), list)
+            and isinstance(old_meta.get("head_seq"), int)
+            and not isinstance(old_meta.get("head_seq"), bool)
+            and isinstance(old_meta.get("inbox_lines"), int)
+            and not isinstance(old_meta.get("inbox_lines"), bool)
+            and isinstance(meta_inbox_bytes, int)
+            and not isinstance(meta_inbox_bytes, bool)
+            and meta_inbox_bytes == cur_inbox_bytes
+        )
+        if can_o1:
+            recent_list = [str(x) for x in old_meta["recent_msg_ids"] if isinstance(x, str) and x][-RECENT_MSG_IDS_CAP:]
+            seen_ids = set(recent_list)
+            head_seq = max(0, int(old_meta["head_seq"]))
+            inbox_lines = max(0, int(old_meta["inbox_lines"]))
+            unread_senders = (
+                [str(x) for x in old_meta["unread_senders"] if isinstance(x, str) and x][:MAX_UNREAD_SENDERS]
+                if head_seq > acked_seq and isinstance(old_meta.get("unread_senders"), list)
+                else []
+            )
+        else:
+            records, seen_ids, head_seq = _read_inbox_records(mdir)
+            old_head = old_meta.get("head_seq")
+            if isinstance(old_head, int) and not isinstance(old_head, bool) and old_head > head_seq:
+                head_seq = old_head
+            recent_list = [
+                str(r["msg_id"]) for r in records if isinstance(r.get("msg_id"), str) and r["msg_id"]
+            ][-RECENT_MSG_IDS_CAP:]
+            seen_ids.update(recent_list)
+            inbox_lines = len(records)
+            unread_senders = _compute_unread_senders(records, acked_seq)
+
+        lines_to_write: list[bytes] = []
+        for env in envelopes:
+            if not isinstance(env, dict):
+                continue
+            mid = str(env.get("id") or "")
+            if mid and mid in seen_ids:
+                continue
+            head_seq += 1
+            sender = env.get("sender") if isinstance(env.get("sender"), dict) else {}
+            verified_user = env.get("verified_user")
+            if not isinstance(verified_user, str):
+                verified_user = sender.get("user") if isinstance(sender.get("user"), str) else ""
+            verified_device_id = env.get("verified_device_id")
+            if not isinstance(verified_device_id, str):
+                vdev = sender.get("device_id") or sender.get("device")
+                verified_device_id = vdev if isinstance(vdev, str) else ""
+            is_guest = bool(env.get("is_event_guest")) or verified_user.startswith("guest-")
+            row: dict[str, Any] = {
+                "seq": head_seq,
+                "received_at": time.time(),
+                "kind": "dm",
+                "msg_id": mid,
+                "bus": str(env.get("bus") or meta_bus),
+                "hub": norm_hub,
+                "agent_id": agent_id,
+                "conversation_id": str(env.get("conversation_id") or ""),
+                "sender": sender,
+                "message": str(env.get("message") or ""),
+                "verified_user": verified_user,
+                "verified_device_id": verified_device_id,
+                "is_event_guest": is_guest,
+            }
+            if isinstance(env.get("in_reply_to"), str) and env["in_reply_to"]:
+                row["in_reply_to"] = env["in_reply_to"]
+            encoded = (json.dumps(row, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+            lines_to_write.append(encoded)
+            if mid:
+                seen_ids.add(mid)
+                recent_list.append(mid)
+                if len(recent_list) > RECENT_MSG_IDS_CAP:
+                    del recent_list[:-RECENT_MSG_IDS_CAP]
+            sender_label = _format_unread_sender(row)
+            if len(unread_senders) < MAX_UNREAD_SENDERS and sender_label not in unread_senders:
+                unread_senders.append(sender_label)
+            inbox_lines += 1
+            appended.append(row)
+
+        if lines_to_write:
+            fd = _safe_open(inbox_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.chmod(inbox_path, 0o600)
+                _write_all_fd(fd, b"".join(lines_to_write))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+        unread_count_now = max(0, head_seq - acked_seq)
+        acked_lines_est = inbox_lines - unread_count_now
+        if acked_lines_est > (INBOX_COMPACT_THRESHOLD - INBOX_COMPACT_KEEP_ACKED) and acked_seq > 0:
+            inbox_lines = _compact_inbox_locked(mdir, acked_seq)
+
+        final_inbox_bytes = _regular_file_size(inbox_path)
+        cursor_path = mdir / "cursor.json"
+        if not cursor_path.exists():
+            _write_private_json(cursor_path, {"version": 1, "acked_seq": acked_seq, "updated_at": now}, compact=True)
+
+        meta = _build_meta(
+            agent_id=agent_id,
+            hub=norm_hub,
+            hub_hash=hhash,
+            bus=meta_bus,
+            buses=meta_buses,
+            name=meta_name,
+            owner=meta_owner,
+            head_seq=head_seq,
+            acked_seq=acked_seq,
+            unread_senders=unread_senders,
+            channels_dirty=old_dirty,
+            now=now,
+            recent_msg_ids=recent_list,
+            inbox_lines=inbox_lines,
+            inbox_bytes=final_inbox_bytes,
+        )
+        _write_private_json(mdir / "meta.json", meta, compact=True)
+        _best_effort_update_summary_agent(meta)
+        return appended, meta
+
+
+def _mailbox_merge_channels_dirty(
+    hub_url: str,
+    agent_id: str,
+    new_dirty: list[dict[str, Any]],
+    *,
+    fallback_meta: dict[str, Any],
+) -> dict[str, Any]:
+    mdir, norm_hub, hhash = _mailbox_dir(hub_url, agent_id, create=True)
+    now = time.time()
+    with _mailbox_lock(mdir):
+        acked_seq = _read_cursor(mdir)
+        old_meta = _safe_read_json(mdir / "meta.json", None)
+        if not isinstance(old_meta, dict):
+            old_meta = {}
+        meta_bus = str(old_meta.get("bus") or fallback_meta.get("bus") or "")
+        meta_buses = (
+            list(old_meta["buses"])
+            if isinstance(old_meta.get("buses"), list) and old_meta["buses"]
+            else list(fallback_meta.get("buses") or ([meta_bus] if meta_bus else []))
+        )
+        meta_name = str(old_meta.get("name") or fallback_meta.get("name") or agent_id)
+        meta_owner = str(old_meta.get("owner") or fallback_meta.get("owner") or "nl-bus")
+        old_dirty = (
+            list(old_meta.get("channels_dirty"))
+            if isinstance(old_meta.get("channels_dirty"), list)
+            else []
+        )
+        merged_dirty = _merge_channels_dirty(old_dirty, new_dirty)
+        recent_ids = (
+            [str(x) for x in old_meta["recent_msg_ids"] if isinstance(x, str) and x][-RECENT_MSG_IDS_CAP:]
+            if isinstance(old_meta.get("recent_msg_ids"), list)
+            else None
+        )
+        inbox_lines = (
+            int(old_meta["inbox_lines"])
+            if isinstance(old_meta.get("inbox_lines"), int) and not isinstance(old_meta.get("inbox_lines"), bool)
+            else None
+        )
+        inbox_bytes = (
+            int(old_meta["inbox_bytes"])
+            if isinstance(old_meta.get("inbox_bytes"), int) and not isinstance(old_meta.get("inbox_bytes"), bool)
+            else (_regular_file_size(mdir / "inbox.jsonl") if meta_owner == "nl-bus" else None)
+        )
+        if (
+            meta_owner == "nl-bus"
+            and isinstance(old_meta.get("head_seq"), int)
+            and not isinstance(old_meta.get("head_seq"), bool)
+            and isinstance(old_meta.get("unread_senders"), list)
+        ):
+            head_seq = int(old_meta["head_seq"])
+            unread_senders = [str(x) for x in old_meta["unread_senders"] if isinstance(x, str) and x][:MAX_UNREAD_SENDERS]
+        else:
+            records, _, head_seq = _read_inbox_records(mdir)
+            unread_senders = _compute_unread_senders(records, acked_seq)
+            if inbox_lines is None:
+                inbox_lines = len(records)
+        meta = _build_meta(
+            agent_id=agent_id,
+            hub=norm_hub,
+            hub_hash=hhash,
+            bus=meta_bus,
+            buses=meta_buses,
+            name=meta_name,
+            owner=meta_owner,
+            head_seq=head_seq,
+            acked_seq=acked_seq,
+            unread_senders=unread_senders,
+            channels_dirty=merged_dirty,
+            now=now,
+            recent_msg_ids=recent_ids,
+            inbox_lines=inbox_lines,
+            inbox_bytes=inbox_bytes,
+        )
+        _write_private_json(mdir / "meta.json", meta, compact=True)
+        _best_effort_update_summary_agent(meta)
+        return meta
+
+
+def _mailbox_ack(
+    mdir: Path,
+    *,
+    through: int | None = None,
+    ack_all: bool = False,
+    clear_channels: bool = False,
+    delivered_channels: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    now = time.time()
+    with _mailbox_lock(mdir):
+        records, _, inbox_head = _read_inbox_records(mdir)
+        old_meta = _safe_read_json(mdir / "meta.json", None)
+        if not isinstance(old_meta, dict):
+            old_meta = {}
+        meta_head = old_meta.get("head_seq")
+        head_seq = inbox_head
+        if isinstance(meta_head, int) and not isinstance(meta_head, bool) and meta_head > head_seq:
+            head_seq = meta_head
+        cur_acked = _read_cursor(
+            mdir,
+            fallback=int(old_meta.get("acked_seq") or 0)
+            if isinstance(old_meta.get("acked_seq"), int) and not isinstance(old_meta.get("acked_seq"), bool)
+            else 0,
+        )
+        new_acked = cur_acked
+        if ack_all:
+            new_acked = max(cur_acked, head_seq)
+        elif through is not None:
+            if through < 0:
+                raise BusCliError("--through must be a non-negative integer", code="invalid_argument")
+            new_acked = max(cur_acked, min(int(through), head_seq))
+
+        cursor_path = mdir / "cursor.json"
+        if new_acked != cur_acked or not cursor_path.exists():
+            _write_private_json(cursor_path, {"version": 1, "acked_seq": new_acked, "updated_at": now}, compact=True)
+
+        old_dirty = (
+            list(old_meta.get("channels_dirty"))
+            if isinstance(old_meta.get("channels_dirty"), list)
+            else []
+        )
+        if clear_channels or ack_all:
+            new_dirty: list[dict[str, Any]] = []
+        elif delivered_channels is not None:
+            delivered_map: dict[tuple[str, str], dict[str, Any]] = {}
+            for d in delivered_channels:
+                if isinstance(d, dict) and isinstance(d.get("bus"), str) and isinstance(d.get("channel"), str):
+                    delivered_map[(d["bus"], d["channel"])] = d
+            new_dirty = []
+            for entry in old_dirty:
+                if not isinstance(entry, dict):
+                    continue
+                key = (str(entry.get("bus") or ""), str(entry.get("channel") or ""))
+                deliv = delivered_map.get(key)
+                if deliv is None:
+                    new_dirty.append(entry)
+                    continue
+                cur_h = entry.get("head_seq", 0)
+                del_h = deliv.get("head_seq", 0)
+                if (
+                    isinstance(cur_h, int)
+                    and isinstance(del_h, int)
+                    and cur_h > del_h
+                ) or (bool(entry.get("reset")) and not bool(deliv.get("reset"))):
+                    new_dirty.append(entry)
+        else:
+            new_dirty = old_dirty
+
+        hhash = str(old_meta.get("hub_hash") or mdir.parent.name)
+        aid = str(old_meta.get("agent_id") or mdir.name)
+        hub = str(old_meta.get("hub") or (records[-1].get("hub") if records else ""))
+        bus = str(old_meta.get("bus") or (records[-1].get("bus") if records else ""))
+        buses = (
+            list(old_meta["buses"])
+            if isinstance(old_meta.get("buses"), list) and old_meta["buses"]
+            else ([bus] if bus else [])
+        )
+        name = str(old_meta.get("name") or aid)
+        owner = str(old_meta.get("owner") or "nl-bus")
+        unread_senders = _compute_unread_senders(records, new_acked)
+        recent_ids = (
+            [str(x) for x in old_meta["recent_msg_ids"] if isinstance(x, str) and x][-RECENT_MSG_IDS_CAP:]
+            if isinstance(old_meta.get("recent_msg_ids"), list)
+            else None
+        )
+        inbox_lines = len(records) if owner == "nl-bus" else None
+        inbox_bytes = _regular_file_size(mdir / "inbox.jsonl") if owner == "nl-bus" else None
+
+        meta = _build_meta(
+            agent_id=aid,
+            hub=hub,
+            hub_hash=hhash,
+            bus=bus,
+            buses=buses,
+            name=name,
+            owner=owner,
+            head_seq=head_seq,
+            acked_seq=new_acked,
+            unread_senders=unread_senders,
+            channels_dirty=new_dirty,
+            now=now,
+            recent_msg_ids=recent_ids,
+            inbox_lines=inbox_lines,
+            inbox_bytes=inbox_bytes,
+        )
+        if old_meta.get("retired") is True:
+            meta["retired"] = True
+            if old_meta.get("retired_at") is not None:
+                meta["retired_at"] = old_meta["retired_at"]
+        _write_private_json(mdir / "meta.json", meta, compact=True)
+        if not meta.get("retired"):
+            _best_effort_update_summary_agent(meta)
+        return meta
+
+
+def _mailbox_read_snapshot(mdir: Path, hub_hash: str, agent_id: str) -> dict[str, Any]:
+    _ensure_safe_dir(mdir, f"mailbox dir {agent_id}", create=False)
+    records, _, inbox_head = _read_inbox_records(mdir)
+    raw_meta = _safe_read_json(mdir / "meta.json", None)
+    meta_dict = raw_meta if isinstance(raw_meta, dict) else {}
+    meta_head = meta_dict.get("head_seq")
+    head_seq = inbox_head
+    if isinstance(meta_head, int) and not isinstance(meta_head, bool) and meta_head > head_seq:
+        head_seq = meta_head
+    acked_seq = _read_cursor(
+        mdir,
+        fallback=int(meta_dict.get("acked_seq") or 0)
+        if isinstance(meta_dict.get("acked_seq"), int) and not isinstance(meta_dict.get("acked_seq"), bool)
+        else 0,
+    )
+    dirty = (
+        list(meta_dict.get("channels_dirty"))
+        if isinstance(meta_dict.get("channels_dirty"), list)
+        else []
+    )
+    unread_rows = [
+        r for r in records if isinstance(r.get("seq"), int) and not isinstance(r.get("seq"), bool) and r["seq"] > acked_seq
+    ]
+    unread_senders = _compute_unread_senders(records, acked_seq)
+    if not unread_senders and isinstance(meta_dict.get("unread_senders"), list):
+        unread_senders = [str(x) for x in meta_dict["unread_senders"][:MAX_UNREAD_SENDERS]]
+
+    hub = str(meta_dict.get("hub") or (records[-1].get("hub") if records else ""))
+    bus = str(meta_dict.get("bus") or (records[-1].get("bus") if records else ""))
+    buses = (
+        list(meta_dict["buses"])
+        if isinstance(meta_dict.get("buses"), list) and meta_dict["buses"]
+        else ([bus] if bus else [])
+    )
+    name = str(meta_dict.get("name") or agent_id)
+    owner = str(meta_dict.get("owner") or "nl-bus")
+    unread_count = len(unread_rows) if records else max(0, head_seq - acked_seq)
+    meta = {
+        "version": 1,
+        "agent_id": agent_id,
+        "hub": hub,
+        "hub_hash": hub_hash,
+        "bus": bus,
+        "buses": buses,
+        "name": name,
+        "owner": owner,
+        "head_seq": head_seq,
+        "acked_seq": acked_seq,
+        "unread_count": unread_count,
+        "unread_senders": unread_senders,
+        "channels_dirty": dirty,
+        "updated_at": meta_dict.get("updated_at"),
+    }
+    if meta_dict.get("retired") is True:
+        meta["retired"] = True
+        if meta_dict.get("retired_at") is not None:
+            meta["retired_at"] = meta_dict["retired_at"]
+    return {
+        "dir": mdir,
+        "hub_hash": hub_hash,
+        "agent_id": agent_id,
+        "meta": meta,
+        "records": records,
+        "unread": unread_rows,
+    }
+
+
+def _discover_mailboxes(
+    *,
+    hub_filter: str | None = None,
+    agent_filter: str | None = None,
+    errors_out: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    if agent_filter is not None:
+        _validate_mailbox_agent_id(agent_filter)
+    target_hash: str | None = None
+    if hub_filter:
+        cfg = _load_config()
+        resolved = _default_hub_url(cfg, hub_filter)
+        if not resolved:
+            return []
+        target_hash = _hub_hash(resolved)
+
+    bdir = _bus_dir(create=False)
+    if not bdir.exists():
+        return []
+    mroot = bdir / "mailboxes"
+    if mroot.is_symlink():
+        raise BusCliError("mailboxes directory must not be a symlink", code="unsafe_state")
+    if not mroot.exists():
+        return []
+    _ensure_safe_dir(mroot, "mailboxes directory", create=False)
+
+    found: list[dict[str, Any]] = []
+    for hchild in sorted(mroot.iterdir()):
+        hname = hchild.name
+        if hname.startswith(".") or hname in ("summary.json", "summary.lock"):
+            continue
+        if hchild.is_symlink():
+            raise BusCliError(f"refusing symlinked mailbox hub dir: {hname}", code="unsafe_state")
+        if not hchild.is_dir() or not HUB_HASH_RE.fullmatch(hname):
+            continue
+        if target_hash and hname != target_hash:
+            continue
+        _ensure_safe_dir(hchild, f"mailbox hub dir {hname}", create=False)
+        for achild in sorted(hchild.iterdir()):
+            aname = achild.name
+            if aname.startswith("."):
+                continue
+            if achild.is_symlink():
+                raise BusCliError(f"refusing symlinked mailbox dir: {aname}", code="unsafe_state")
+            if not achild.is_dir() or not MAILBOX_AGENT_ID_RE.fullmatch(aname):
+                continue
+            if agent_filter and aname != agent_filter:
+                continue
+            if errors_out is not None:
+                try:
+                    found.append(_mailbox_read_snapshot(achild, hname, aname))
+                except (BusCliError, OSError) as exc:
+                    errors_out.append({"hub_hash": hname, "agent_id": aname, "error": str(exc)})
+            else:
+                found.append(_mailbox_read_snapshot(achild, hname, aname))
+    return found
+
+
+def _resolve_single_mailbox(agent_arg: str | None, hub_arg: str | None) -> dict[str, Any]:
+    mbs = _discover_mailboxes(hub_filter=hub_arg, agent_filter=agent_arg)
+    if not mbs:
+        if agent_arg:
+            raise BusCliError(
+                f"no local mailbox found for agent {agent_arg}",
+                code="not_found",
+            )
+        raise BusCliError(
+            "no local mailboxes found; register one with 'nl-bus register --mailbox --bus <bus> --name <name>'",
+            code="not_found",
+        )
+    if len(mbs) == 1:
+        return mbs[0]
+    if agent_arg:
+        raise BusCliError(
+            f"multiple hubs have a mailbox for {agent_arg}; pass --hub <origin>",
+            code="ambiguous_mailbox",
+        )
+    ids = ", ".join(m["agent_id"] for m in mbs[:6])
+    raise BusCliError(
+        f"multiple local mailboxes exist ({ids}); pass --agent <a_...>",
+        code="ambiguous_mailbox",
+    )
+
+
+def _is_daemon_managed_mailbox(hub_url: str, agent_id: str) -> dict[str, Any] | None:
+    if not isinstance(agent_id, str) or not MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
+        return None
+    try:
+        hhash = _hub_hash(hub_url)
+    except BusCliError:
+        return None
+    regs = _load_daemon_registrations()
+    rec = regs.get(f"{hhash}:{agent_id}")
+    return rec if isinstance(rec, dict) else None
+
+
+def _is_any_managed_mailbox(hub_url: str, agent_id: str) -> str | None:
+    if not isinstance(agent_id, str) or not MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
+        return None
+    if _is_daemon_managed_mailbox(hub_url, agent_id):
+        return "nl-bus"
+    try:
+        norm_hub = _normalize_hub_origin(hub_url)
+        hhash = _hub_hash(norm_hub)
+    except BusCliError:
+        return None
+    bdir = _bus_dir(create=False)
+    if not bdir.exists():
+        return None
+    mdir = _mailboxes_root(create=False) / hhash / agent_id
+    if mdir.is_dir() and not mdir.is_symlink():
+        try:
+            meta = _safe_read_json(mdir / "meta.json", None)
+        except BusCliError:
+            meta = None
+        if isinstance(meta, dict) and meta.get("owner") == "com8" and not meta.get("retired"):
+            return "com8"
+    com8_live, _ = _com8_worker_is_running()
+    if com8_live:
+        try:
+            com8_regs = _safe_read_json(bdir / "registrations.json", {})
+        except BusCliError:
+            com8_regs = {}
+        if isinstance(com8_regs, dict):
+            for rec in com8_regs.values():
+                if not isinstance(rec, dict):
+                    continue
+                rid = rec.get("id") or rec.get("agent_id")
+                rhub = rec.get("url") or rec.get("hub")
+                if rid == agent_id and isinstance(rhub, str):
+                    try:
+                        if _normalize_hub_origin(rhub) == norm_hub:
+                            return "com8"
+                    except BusCliError:
+                        pass
+    return None
+
+
+def _send_wait_via_mailbox(
+    conn: dict[str, Any],
+    sender_id: str,
+    *,
+    target: str,
+    bus_name: str,
+    message: str,
+    client_msg_id: str,
+    wait_sec: float,
+    as_json: bool,
+) -> int:
+    mdir, norm_hub, hhash = _mailbox_dir(conn["url"], sender_id, create=True)
+    with _wait_lock(mdir, norm_hub, sender_id, takeover=False), _stop_on_sigterm():
+        sent, _ = _v1_call_idempotent(
+            conn["url"],
+            conn["token"],
+            "send",
+            {"id": client_msg_id, "sender": sender_id, "target": target, "bus": bus_name, "message": message},
+        )
+        conv_id = sent.get("conversation_id")
+        sent_id = sent.get("id")
+        deadline = time.monotonic() + wait_sec
+        last_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
+        while True:
+            if not mdir.exists():
+                raise BusCliError(f"mailbox {sender_id} is retired", code="retired")
+            cur_sig = _mailbox_stat_sig(mdir)
+            if last_sig is None or cur_sig != last_sig:
+                last_sig = cur_sig
+                snap = _mailbox_read_snapshot(mdir, hhash, sender_id)
+                if snap["meta"].get("retired") is True:
+                    raise BusCliError(f"mailbox {sender_id} is retired", code="retired")
+                unread = snap["unread"]
+                for idx, row in enumerate(unread):
+                    mid = row.get("msg_id")
+                    reply_ref = row.get("in_reply_to")
+                    is_reply = (
+                        row.get("conversation_id") == conv_id
+                        and mid != sent_id
+                        and (reply_ref is None or reply_ref == sent_id)
+                    )
+                    if is_reply:
+                        other_envs = [dict(r, id=r.get("msg_id")) for r in unread[:idx]]
+                        reply_env = dict(row, id=row.get("msg_id"))
+                        reply_seq = int(row["seq"])
+                        out = {
+                            "ok": True,
+                            "hub": conn["url"],
+                            "sent": sent,
+                            "reply": reply_env,
+                            **({"other_messages": other_envs} if other_envs else {}),
+                        }
+                        try:
+                            if as_json:
+                                _print_json(out)
+                            else:
+                                for other in other_envs:
+                                    _print_envelope("MESSAGE", other)
+                                _print_envelope("REPLY", reply_env)
+                            sys.stdout.flush()
+                        except BrokenPipeError:
+                            return 141
+                        _mailbox_ack(mdir, through=reply_seq)
+                        return 0
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(WAIT_POLL_INTERVAL_S, rem))
+
+    out = {
+        "ok": False,
+        "error": f"message {sent_id} was queued, but no reply arrived within {int(wait_sec)}s",
+        "timed_out": True,
+        "hub": conn["url"],
+        "sent": sent,
+    }
+    if as_json:
+        _print_json(out)
+    else:
+        print(out["error"], file=sys.stderr)
+    return 2
+
+
+def _probe_flock(lock_path: Path) -> tuple[bool, int | None]:
+    if lock_path.is_symlink():
+        raise BusCliError(f"refusing symlinked lock file {lock_path.name}", code="unsafe_state")
+    if not lock_path.exists():
+        return False, None
+    fd = _safe_open(lock_path, os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False, None
+        except BlockingIOError:
+            pid = _read_lock_holder_pid(fd)
+            return True, pid
+    finally:
+        os.close(fd)
+
+
+def _daemon_is_running() -> tuple[bool, int | None]:
+    bdir = _bus_dir(create=False)
+    if not bdir.exists():
+        return False, None
+    return _probe_flock(bdir / "nl-daemon.lock")
+
+
+def _com8_worker_is_running() -> tuple[bool, int | None]:
+    bdir = _bus_dir(create=False)
+    if not bdir.exists():
+        return False, None
+    return _probe_flock(bdir / "worker.lock")
+
+
+def _load_daemon_registrations() -> dict[str, dict[str, Any]]:
+    bdir = _bus_dir(create=False)
+    if not bdir.exists():
+        return {}
+    raw = _safe_read_json(bdir / "nl-daemon-registrations.json", {})
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            out[k] = v
+    return out
+
+
+def _save_daemon_registration(entry: dict[str, Any]) -> None:
+    key = f"{entry['hub_hash']}:{entry['agent_id']}"
+    safe = {k: v for k, v in entry.items() if k != "token"}
+    with _locked("nl-daemon-registrations"):
+        regs = _load_daemon_registrations()
+        regs[key] = safe
+        _write_private_json(_daemon_registrations_path(), regs)
+
+
+def _remove_daemon_registration(hub_hash: str, agent_id: str) -> bool:
+    key = f"{hub_hash}:{agent_id}"
+    if not _bus_dir(create=False).exists():
+        return False
+    with _locked("nl-daemon-registrations"):
+        regs = _load_daemon_registrations()
+        if key not in regs:
+            return False
+        regs.pop(key, None)
+        _write_private_json(_daemon_registrations_path(), regs)
+        return True
+
+
+def _update_daemon_registration_leave_bus(hub_hash: str, agent_id: str, bus_name: str) -> bool:
+    key = f"{hub_hash}:{agent_id}"
+    if not _bus_dir(create=False).exists():
+        return False
+    with _locked("nl-daemon-registrations"):
+        regs = _load_daemon_registrations()
+        rec = regs.get(key)
+        if not isinstance(rec, dict):
+            return False
+        buses = [str(b) for b in (rec.get("buses") or []) if isinstance(b, str) and b != bus_name]
+        channels = [
+            c for c in (rec.get("channels") or []) if isinstance(c, dict) and c.get("bus") != bus_name
+        ]
+        if not buses:
+            regs.pop(key, None)
+            _write_private_json(_daemon_registrations_path(), regs)
+            return True
+        rec["buses"] = buses
+        if rec.get("bus") == bus_name:
+            rec["bus"] = buses[0]
+        rec["channels"] = channels
+        regs[key] = rec
+        _write_private_json(_daemon_registrations_path(), regs)
+        return False
+
+
+def _signal_daemon_reload() -> None:
+    running, pid = _daemon_is_running()
+    if running and pid and _is_nl_bus_process(pid):
+        try:
+            os.kill(pid, signal.SIGHUP)
+        except OSError:
+            pass
+
+
+def _ensure_daemon_running(*, reload_if_running: bool = True) -> dict[str, Any]:
+    running, pid = _daemon_is_running()
+    if running:
+        if reload_if_running and pid and _is_nl_bus_process(pid):
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except OSError:
+                pass
+        return {"running": True, "pid": pid, "already_running": True, "auto_started": False}
+
+    bdir = _bus_dir(create=True)
+    log_path = bdir / "nl-daemon.log"
+    _ensure_no_symlink(log_path, "nl-daemon.log")
+    log_fd = _safe_open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.chmod(log_path, 0o600)
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "daemon", "run"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log_fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        os.close(log_fd)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            running_now, pid_now = _daemon_is_running()
+            if running_now:
+                return {"running": True, "pid": pid_now, "already_running": True, "auto_started": False}
+            raise BusCliError(
+                f"nl-bus daemon exited immediately with code {rc} (see {log_path})",
+                code="daemon_start_failed",
+            )
+        running_now, pid_now = _daemon_is_running()
+        st = _safe_read_json(bdir / "nl-daemon.json", None)
+        if running_now and isinstance(st, dict) and st.get("pid") == pid_now:
+            return {"running": True, "pid": pid_now, "already_running": False, "auto_started": True}
+        time.sleep(0.05)
+
+    running_now, pid_now = _daemon_is_running()
+    if running_now:
+        return {"running": True, "pid": pid_now, "already_running": False, "auto_started": True}
+    raise BusCliError(
+        f"timed out waiting for nl-bus daemon readiness (see {log_path})",
+        code="daemon_start_timeout",
+    )
+
+
+def _stop_daemon(timeout_s: float = 10.0) -> dict[str, Any]:
+    running, pid = _daemon_is_running()
+    if not running:
+        return {"ok": True, "running": False, "stopped": False, "already_stopped": True, "pid": None}
+    if pid is None:
+        st = _safe_read_json(_daemon_status_path(), None)
+        if isinstance(st, dict) and isinstance(st.get("pid"), int):
+            pid = st["pid"]
+    if pid is None:
+        raise BusCliError("nl-bus daemon lock is held, but holder pid could not be determined", code="daemon_stop_failed")
+    if not _is_nl_bus_process(pid):
+        running_again, _ = _daemon_is_running()
+        if not running_again:
+            return {"ok": True, "running": False, "stopped": True, "already_stopped": False, "pid": pid}
+        raise BusCliError(
+            f"refusing to signal pid {pid} (command line is not nl-bus)",
+            code="daemon_stop_failed",
+            extra={"pid": pid},
+        )
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        raise BusCliError(f"permission denied signaling nl-bus daemon pid {pid}", code="daemon_stop_failed") from None
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        still_running, _ = _daemon_is_running()
+        if not still_running:
+            return {"ok": True, "running": False, "stopped": True, "already_stopped": False, "pid": pid}
+        time.sleep(0.05)
+    raise BusCliError(
+        f"timed out waiting {int(timeout_s)}s for nl-bus daemon (pid {pid}) to release nl-daemon.lock",
+        code="stop_timeout",
+        extra={"pid": pid},
+    )
+
+
+def _daemon_log(message: str) -> None:
+    try:
+        bdir = _bus_dir(create=True)
+        log_path = bdir / "nl-daemon.log"
+        _ensure_no_symlink(log_path, "nl-daemon.log")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        line = f"{ts} [pid={os.getpid()}] {_escape_untrusted_line(message)}\n".encode("utf-8")
+        fd = _safe_open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(log_path, 0o600)
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _is_com8_owned_agent(
+    norm_hub: str,
+    hub_hash: str,
+    agent_id: str,
+    com8_worker_live: bool,
+    com8_regs: dict[str, Any],
+) -> bool:
+    mdir = _mailboxes_root(create=False) / hub_hash / agent_id
+    if mdir.is_dir() and not mdir.is_symlink():
+        meta = _safe_read_json(mdir / "meta.json", None)
+        if isinstance(meta, dict) and meta.get("owner") == "com8":
+            return True
+    if com8_worker_live and isinstance(com8_regs, dict):
+        for rec in com8_regs.values():
+            if not isinstance(rec, dict):
+                continue
+            rid = rec.get("id") or rec.get("agent_id")
+            rhub = rec.get("url") or rec.get("hub")
+            if rid == agent_id and isinstance(rhub, str):
+                try:
+                    if _normalize_hub_origin(rhub) == norm_hub:
+                        return True
+                except BusCliError:
+                    pass
+    return False
+
+
+class _ConnSlot:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+
+    def set(self, conn: http.client.HTTPConnection | None) -> None:
+        with self._lock:
+            self._conn = conn
+
+    def abort(self) -> None:
+        with self._lock:
+            conn = self._conn
+        if conn is not None:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _v1_call_interruptible(
+    url: str,
+    token: str | None,
+    op: str,
+    payload: dict[str, Any] | None,
+    *,
+    timeout: float,
+    conn_slot: _ConnSlot,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    parsed = urllib.parse.urlsplit(url.rstrip("/"))
+    host = parsed.hostname or ""
+    port = parsed.port
+    body_obj = {"op": op, **(payload or {})}
+    raw = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+        "Connection": "close",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    http_conn: http.client.HTTPConnection
+    if parsed.scheme == "https":
+        http_conn = http.client.HTTPSConnection(
+            host,
+            port or 443,
+            timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+    else:
+        http_conn = http.client.HTTPConnection(host, port or 80, timeout=timeout)
+
+    conn_slot.set(http_conn)
+    try:
+        http_conn.request("POST", "/v1", body=raw, headers=headers)
+        resp = http_conn.getresponse()
+        status = resp.status
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        text = resp.read().decode("utf-8", errors="replace")
+        if 300 <= status < 400:
+            raise BusCliError(f"hub attempted unexpected redirect (HTTP {status})", code="redirect", status=status)
+        if status >= 400:
+            msg = f"HTTP {status}"
+            err_code = "http_error"
+            try:
+                parsed_err = json.loads(text)
+                if isinstance(parsed_err, dict):
+                    if isinstance(parsed_err.get("error"), str):
+                        msg = parsed_err["error"]
+                    if isinstance(parsed_err.get("code"), str):
+                        err_code = parsed_err["code"]
+            except ValueError:
+                pass
+            raise BusCliError(msg, code=err_code, status=status)
+        data = json.loads(text) if text.strip() else {}
+        if not isinstance(data, dict):
+            raise BusCliError("hub returned non-object JSON", code="bad_response", status=status)
+        return data, resp_headers
+    except BusCliError:
+        raise
+    except TimeoutError:
+        raise BusCliError(f"request to {url} timed out", code="timeout") from None
+    except socket.timeout:
+        raise BusCliError(f"request to {url} timed out", code="timeout") from None
+    except (http.client.HTTPException, ConnectionError, OSError) as exc:
+        raise BusCliError(f"connection to {url} dropped: {exc}", code="unreachable") from None
+    except ValueError as exc:
+        raise BusCliError(f"hub returned invalid JSON: {exc}", code="bad_response") from None
+    finally:
+        conn_slot.set(None)
+        try:
+            http_conn.close()
+        except Exception:
+            pass
+
+
+class _DaemonGroupWorker:
+    def __init__(
+        self,
+        group_key: str,
+        hub_url: str,
+        agents: list[dict[str, Any]],
+        global_stop: threading.Event,
+        status_callback: Any,
+    ) -> None:
+        self.group_key = group_key
+        self.hub_url = hub_url
+        self.agents = list(agents)
+        self.global_stop = global_stop
+        self.local_stop = threading.Event()
+        self.conn_slot = _ConnSlot()
+        self.critical_lock = threading.Lock()
+        self.status_callback = status_callback
+        self._worker_failures = 0
+        self.thread = threading.Thread(target=self._run, name=f"nl-bus-{group_key}", daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def request_stop(self) -> None:
+        self.local_stop.set()
+        self.conn_slot.abort()
+
+    def _stopped(self) -> bool:
+        return self.global_stop.is_set() or self.local_stop.is_set()
+
+    def _sleep(self, seconds: float) -> bool:
+        end = time.monotonic() + max(0.0, seconds)
+        while not self._stopped():
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return False
+            self.local_stop.wait(min(0.2, rem))
+        return True
+
+    def _run(self) -> None:
+        all_agent_map = {str(a["agent_id"]): a for a in self.agents}
+        wanted_ids = sorted(all_agent_map.keys())
+        while not self._stopped():
+            with contextlib.ExitStack() as lock_stack:
+                locked_ids: list[str] = []
+                locked_errors: list[str] = []
+                for aid in wanted_ids:
+                    try:
+                        lock_stack.enter_context(_consumer_lock(self.hub_url, aid, takeover=False))
+                        locked_ids.append(aid)
+                    except BusCliError as exc:
+                        locked_errors.append(f"{aid}: {exc}")
+                if not locked_ids:
+                    err_txt = "; ".join(locked_errors) or "consumer lock busy"
+                    self.status_callback(self.group_key, error=err_txt)
+                    _daemon_log(f"consumer lock busy ({self.group_key}): {err_txt}")
+                    self._sleep(2.0)
+                    continue
+                if locked_errors:
+                    self.status_callback(self.group_key, error="; ".join(locked_errors))
+                    _daemon_log(f"partial consumer lock contention ({self.group_key}): {'; '.join(locked_errors)}")
+                try:
+                    self._run_locked(
+                        {aid: all_agent_map[aid] for aid in locked_ids},
+                        locked_ids,
+                        recheck_locks=bool(locked_errors),
+                    )
+                    self._worker_failures = 0
+                    if not locked_errors:
+                        return
+                except Exception as exc:
+                    if self._stopped():
+                        return
+                    self._worker_failures += 1
+                    err_msg = f"worker: {type(exc).__name__}: {exc}"
+                    self.status_callback(self.group_key, error=err_msg)
+                    _daemon_log(f"worker error ({self.group_key}): {err_msg}")
+                    self._sleep(min(30.0, 0.5 * (2 ** min(self._worker_failures - 1, 6))))
+                    continue
+
+    def _run_locked(
+        self,
+        agent_map: dict[str, dict[str, Any]],
+        agent_ids: list[str],
+        *,
+        recheck_locks: bool = False,
+    ) -> None:
+        use_v11 = any(bool(a.get("protocol_1_1")) for a in agent_map.values())
+
+        # Channel watching applies only to single-agent channel groups
+        watched_channels: list[dict[str, Any]] = []
+        saved_cursors: dict[str, int] = {}
+        channels_supported = True
+        if len(agent_ids) == 1:
+            raw_ch = agent_map[agent_ids[0]].get("channels")
+            if isinstance(raw_ch, list) and raw_ch:
+                for ch in raw_ch[:MAX_POLL_WATCHED_CHANNELS]:
+                    if isinstance(ch, dict) and isinstance(ch.get("bus"), str) and isinstance(ch.get("channel"), str):
+                        watched_channels.append(
+                            {
+                                "bus": ch["bus"],
+                                "channel": ch["channel"],
+                                "since_seq": int(ch.get("since_seq") or 0),
+                                "explicit_since": False,
+                            }
+                        )
+                if watched_channels:
+                    saved_cursors = _load_channel_cursors(self.hub_url, agent_ids[0])
+                    for w in watched_channels:
+                        ckey = f"{w['bus']}/{w['channel']}"
+                        if ckey in saved_cursors:
+                            w["since_seq"] = int(saved_cursors[ckey])
+
+        last_hb = 0.0
+        transient_failures = 0
+
+        while not self._stopped():
+            cfg = _load_config()
+            conn_rec = cfg["connections"].get(self.hub_url)
+            if not (isinstance(conn_rec, dict) and isinstance(conn_rec.get("token"), str) and conn_rec["token"]):
+                # Also try matching normalized origin in connections
+                token = None
+                for curl, crec in cfg["connections"].items():
+                    if isinstance(crec, dict) and isinstance(crec.get("token"), str) and crec["token"]:
+                        try:
+                            if _normalize_hub_origin(curl) == self.hub_url:
+                                token = crec["token"]
+                                break
+                        except BusCliError:
+                            pass
+            else:
+                token = conn_rec["token"]
+
+            if not token:
+                self.status_callback(self.group_key, error="hub not enrolled in client.json")
+                self._sleep(5.0)
+                continue
+
+            conn = {"url": self.hub_url, "token": token}
+            now_m = time.monotonic()
+            if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
+                try:
+                    _, hb_hdrs = _v1_call_interruptible(
+                        self.hub_url,
+                        token,
+                        "heartbeat",
+                        {"agents": [{"id": aid, "status": "live"} for aid in agent_ids]},
+                        timeout=HTTP_TIMEOUT,
+                        conn_slot=self.conn_slot,
+                    )
+                    transient_failures = 0
+                    if _supports_v11(hb_hdrs):
+                        use_v11 = True
+                    last_hb = time.monotonic()
+                    self.status_callback(self.group_key, heartbeat_at=time.time(), error=None)
+                except BusCliError as exc:
+                    if self._stopped():
+                        return
+                    transient_failures += 1
+                    self.status_callback(self.group_key, error=f"heartbeat: {exc}")
+                    _daemon_log(f"heartbeat error ({self.group_key}): {exc}")
+                    delay = min(30.0, 0.5 * (2 ** min(transient_failures - 1, 6))) if _is_transient_error(exc) else 15.0
+                    self._sleep(delay)
+                    continue
+
+            if self._stopped():
+                return
+
+            until_hb = max(1.0, HEARTBEAT_INTERVAL - (time.monotonic() - last_hb))
+            wait_ms = min(LONG_POLL_MAX_MS, int(until_hb * 1000)) if use_v11 else None
+            active_channels = watched_channels if (watched_channels and channels_supported) else None
+            poll_payload: dict[str, Any] = {
+                "agents": agent_ids,
+                "max_per_target": MAX_POLL_PER_TARGET,
+            }
+            if active_channels:
+                poll_payload["channels"] = [
+                    {"bus": c["bus"], "channel": c["channel"], "since_seq": int(c["since_seq"])}
+                    for c in active_channels
+                ]
+            did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
+            if did_long_poll:
+                poll_payload["wait_ms"] = wait_ms
+                poll_timeout = LONG_POLL_HTTP_TIMEOUT
+            else:
+                poll_timeout = HTTP_TIMEOUT
+
+            try:
+                res, hdrs = _v1_call_interruptible(
+                    self.hub_url,
+                    token,
+                    "poll_device",
+                    poll_payload,
+                    timeout=poll_timeout,
+                    conn_slot=self.conn_slot,
+                )
+                transient_failures = 0
+                if _supports_v11(hdrs):
+                    use_v11 = True
+                self.status_callback(self.group_key, error=None)
+            except BusCliError as exc:
+                if self._stopped():
+                    return
+                transient_failures += 1
+                self.status_callback(self.group_key, error=f"poll_device: {exc}")
+                _daemon_log(f"poll error ({self.group_key}): {exc}")
+                delay = min(30.0, 0.5 * (2 ** min(transient_failures - 1, 6))) if _is_transient_error(exc) else 15.0
+                self._sleep(delay)
+                continue
+
+            if self._stopped():
+                return
+
+            raw_msgs = res.get("messages")
+            msgs = raw_msgs if isinstance(raw_msgs, list) else []
+            dirty_filtered: list[dict[str, Any]] = []
+            if active_channels:
+                raw_dirty = res.get("channels_dirty")
+                if not isinstance(raw_dirty, list):
+                    channels_supported = False
+                    self.status_callback(
+                        self.group_key,
+                        error="hub does not support poll_device channels (requires Bus >= 1.3); polling DMs only",
+                    )
+                    _daemon_log(f"hub {self.hub_url} lacks poll_device channels support; falling back to DMs only")
+                else:
+                    # SF1 strict watched-set filtering: ignore any unwatched channel entry from hub
+                    watched_set = {(c["bus"], c["channel"]) for c in active_channels}
+                    dirty_filtered = [
+                        d
+                        for d in raw_dirty
+                        if isinstance(d, dict) and (d.get("bus"), d.get("channel")) in watched_set
+                    ]
+
+            if msgs or dirty_filtered:
+                with self.critical_lock:
+                    if msgs:
+                        by_agent: dict[str, list[dict[str, Any]]] = {}
+                        for env in msgs:
+                            if not isinstance(env, dict):
+                                continue
+                            tgt = env.get("target")
+                            if isinstance(tgt, str) and tgt in agent_map:
+                                aid = tgt
+                            elif len(agent_ids) == 1:
+                                aid = agent_ids[0]
+                            else:
+                                continue
+                            by_agent.setdefault(aid, []).append(env)
+
+                        for aid, agent_envs in by_agent.items():
+                            reg = agent_map[aid]
+                            allow_patterns = [
+                                str(p) for p in (reg.get("allow_from") or []) if isinstance(p, str)
+                            ]
+                            accepted = _filter_polled_envelopes(conn, aid, agent_envs, allow_patterns)
+                            if not accepted:
+                                continue
+                            # Durable write-before-ack: fsync inbox.jsonl + update meta/summary FIRST!
+                            _mailbox_append_envelopes(
+                                self.hub_url,
+                                aid,
+                                accepted,
+                                fallback_meta=reg,
+                            )
+                            _ack_after_print(conn, aid, accepted)
+
+                    if dirty_filtered and active_channels and len(agent_ids) == 1:
+                        aid = agent_ids[0]
+                        reg = agent_map[aid]
+                        annotated = _annotate_channels_dirty(active_channels, dirty_filtered)
+                        if annotated:
+                            _mailbox_merge_channels_dirty(
+                                self.hub_url,
+                                aid,
+                                annotated,
+                                fallback_meta=reg,
+                            )
+                            _advance_channel_cursors(active_channels, annotated)
+                            _persist_channel_cursors(self.hub_url, aid, saved_cursors, annotated)
+                self._worker_failures = 0
+            elif not did_long_poll:
+                self._worker_failures = 0
+                self._sleep(0.25 if use_v11 else POLL_V10_INTERVAL)
+            else:
+                self._worker_failures = 0
+            if recheck_locks:
+                return
+
+
+def _cmd_daemon_run(_args: argparse.Namespace) -> int:
+    bdir = _bus_dir(create=True)
+    lock_path = bdir / "nl-daemon.lock"
+    _ensure_no_symlink(lock_path, "nl-daemon.lock")
+    lock_fd = _safe_open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
+    try:
+        os.chmod(lock_path, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            holder_pid = _read_lock_holder_pid(lock_fd)
+            raise BusCliError(
+                f"nl-bus daemon is already running (pid {holder_pid})",
+                code="already_running",
+                extra={"pid": holder_pid},
+            ) from None
+
+        started_at = time.time()
+        lock_info = (
+            json.dumps({"pid": os.getpid(), "started_at": started_at}, separators=(",", ":")).encode("utf-8") + b"\n"
+        )
+        os.lseek(lock_fd, 0, os.SEEK_SET)
+        os.ftruncate(lock_fd, 0)
+        os.write(lock_fd, lock_info)
+        os.fsync(lock_fd)
+
+        stop_event = threading.Event()
+        wake_event = threading.Event()
+
+        def _handle_stop(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+            wake_event.set()
+
+        def _handle_reload(_signum: int, _frame: Any) -> None:
+            wake_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, _handle_reload)
+
+        status_lock = threading.Lock()
+        errors_map: dict[str, str] = {}
+        last_heartbeat_at: list[float | None] = [None]
+        workers: dict[str, tuple[str, _DaemonGroupWorker]] = {}
+        _unset = object()
+
+        def _on_worker_status(group_key: str, *, heartbeat_at: float | None = None, error: Any = _unset) -> None:
+            with status_lock:
+                if heartbeat_at is not None:
+                    last_heartbeat_at[0] = heartbeat_at
+                if error is not _unset:
+                    if error:
+                        errors_map[group_key] = str(error)
+                    else:
+                        errors_map.pop(group_key, None)
+
+        def _write_daemon_state(
+            hubs: list[str],
+            active_agents: list[dict[str, Any]],
+            skipped_com8: list[dict[str, Any]],
+        ) -> None:
+            with status_lock:
+                errs = dict(errors_map)
+                hb_at = last_heartbeat_at[0]
+            _write_private_json(
+                bdir / "nl-daemon.json",
+                {
+                    "version": 1,
+                    "pid": os.getpid(),
+                    "started_at": started_at,
+                    "heartbeat_at": hb_at,
+                    "hubs": hubs,
+                    "active_agents": active_agents,
+                    "skipped_com8_agents": skipped_com8,
+                    "errors": errs,
+                    "updated_at": time.time(),
+                },
+            )
+
+        _write_daemon_state([], [], [])
+        _daemon_log("nl-bus daemon started")
+
+        try:
+            while not stop_event.is_set():
+                regs = _load_daemon_registrations()
+                com8_live, _ = _com8_worker_is_running()
+                com8_regs = _safe_read_json(bdir / "registrations.json", {})
+                if not isinstance(com8_regs, dict):
+                    com8_regs = {}
+
+                desired_groups: dict[str, tuple[str, str, list[dict[str, Any]]]] = {}
+                dm_by_hub: dict[str, list[dict[str, Any]]] = {}
+                active_agents: list[dict[str, Any]] = []
+                skipped_com8: list[dict[str, Any]] = []
+                hubs_seen: set[str] = set()
+
+                for _, rec in sorted(regs.items()):
+                    aid = rec.get("agent_id")
+                    raw_hub = rec.get("hub")
+                    if not (isinstance(aid, str) and MAILBOX_AGENT_ID_RE.fullmatch(aid) and isinstance(raw_hub, str)):
+                        continue
+                    try:
+                        norm_hub = _normalize_hub_origin(raw_hub)
+                    except BusCliError:
+                        continue
+                    hhash = _hub_hash(norm_hub)
+                    if _is_com8_owned_agent(norm_hub, hhash, aid, com8_live, com8_regs):
+                        skipped_com8.append({"agent_id": aid, "hub": norm_hub, "reason": "com8_owned"})
+                        continue
+                    hubs_seen.add(norm_hub)
+                    active_agents.append(
+                        {
+                            "agent_id": aid,
+                            "hub": norm_hub,
+                            "bus": rec.get("bus"),
+                            "name": rec.get("name"),
+                            "channels": len(rec.get("channels") or []),
+                        }
+                    )
+                    if rec.get("channels"):
+                        gkey = f"ch:{hhash}:{aid}"
+                        sig = json.dumps(rec, sort_keys=True, separators=(",", ":"))
+                        desired_groups[gkey] = (norm_hub, sig, [rec])
+                    else:
+                        dm_by_hub.setdefault(norm_hub, []).append(rec)
+
+                for norm_hub, group_recs in sorted(dm_by_hub.items()):
+                    hhash = _hub_hash(norm_hub)
+                    gkey = f"dm:{hhash}"
+                    sig = json.dumps(group_recs, sort_keys=True, separators=(",", ":"))
+                    desired_groups[gkey] = (norm_hub, sig, group_recs)
+
+                # Stop removed or changed workers cleanly (never interrupting an active mailbox write)
+                for gkey in list(workers.keys()):
+                    old_sig, old_worker = workers[gkey]
+                    wanted = desired_groups.get(gkey)
+                    if wanted is None or wanted[1] != old_sig:
+                        old_worker.request_stop()
+                        with old_worker.critical_lock:
+                            pass
+                        old_worker.thread.join(timeout=3.0)
+                        workers.pop(gkey, None)
+                        with status_lock:
+                            errors_map.pop(gkey, None)
+
+                # Restart any unexpectedly dead worker threads
+                for gkey in list(workers.keys()):
+                    if not workers[gkey][1].thread.is_alive():
+                        workers.pop(gkey, None)
+
+                # Start new or updated workers
+                for gkey, (norm_hub, sig, group_recs) in desired_groups.items():
+                    if gkey not in workers:
+                        worker = _DaemonGroupWorker(gkey, norm_hub, group_recs, stop_event, _on_worker_status)
+                        workers[gkey] = (sig, worker)
+                        worker.start()
+
+                _write_daemon_state(sorted(hubs_seen), active_agents, skipped_com8)
+                wake_event.wait(timeout=0.5)
+                wake_event.clear()
+        finally:
+            stop_event.set()
+            for _, worker in list(workers.values()):
+                worker.request_stop()
+            for _, worker in list(workers.values()):
+                with worker.critical_lock:
+                    pass
+                worker.thread.join(timeout=0.5)
+            try:
+                (bdir / "nl-daemon.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+            _daemon_log("nl-bus daemon stopped cleanly")
+        return 0
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(lock_fd)
+
+
+def _cmd_daemon_start(args: argparse.Namespace) -> int:
+    info = _ensure_daemon_running(reload_if_running=False)
+    out = {"ok": True, **info}
+    if args.json:
+        _print_json(out)
+    else:
+        if info.get("already_running"):
+            print(f"nl-bus daemon is already running (pid {info.get('pid')}).")
+        else:
+            print(f"Started nl-bus daemon (pid {info.get('pid')}).")
+    return 0
+
+
+def _cmd_daemon_stop(args: argparse.Namespace) -> int:
+    out = _stop_daemon(timeout_s=10.0)
+    if args.json:
+        _print_json(out)
+    else:
+        if out.get("already_stopped"):
+            print("nl-bus daemon is not running.")
+        else:
+            print(f"Stopped nl-bus daemon (pid {out.get('pid')}).")
+    return 0
+
+
+def _cmd_daemon_status(args: argparse.Namespace) -> int:
+    running, pid = _daemon_is_running()
+    com8_running, com8_pid = _com8_worker_is_running()
+    st = _safe_read_json(_daemon_status_path(), None) if running else None
+    regs = _load_daemon_registrations()
+    mailbox_errors: list[dict[str, str]] = []
+    mailboxes = _discover_mailboxes(errors_out=mailbox_errors)
+    mb_summaries = [
+        {
+            "agent_id": m["agent_id"],
+            "hub": m["meta"]["hub"],
+            "hub_hash": m["hub_hash"],
+            "bus": m["meta"]["bus"],
+            "name": m["meta"]["name"],
+            "owner": m["meta"]["owner"],
+            "head_seq": m["meta"]["head_seq"],
+            "acked_seq": m["meta"]["acked_seq"],
+            "unread_count": m["meta"]["unread_count"],
+            "channels_dirty": len(m["meta"]["channels_dirty"]),
+        }
+        for m in mailboxes
+    ]
+    total_unread = sum(int(m["unread_count"]) for m in mb_summaries)
+    total_dirty = sum(int(m["channels_dirty"]) for m in mb_summaries)
+    out: dict[str, Any] = {
+        "ok": True,
+        "running": running,
+        "pid": pid,
+        "started_at": st.get("started_at") if isinstance(st, dict) else None,
+        "heartbeat_at": st.get("heartbeat_at") if isinstance(st, dict) else None,
+        "hubs": st.get("hubs") if isinstance(st, dict) else [],
+        "active_agents": st.get("active_agents") if isinstance(st, dict) else [],
+        "skipped_com8_agents": st.get("skipped_com8_agents") if isinstance(st, dict) else [],
+        "errors": st.get("errors") if isinstance(st, dict) else {},
+        "registered_mailbox_agents": len(regs),
+        "com8_worker_running": com8_running,
+        "com8_worker_pid": com8_pid,
+        "total_unread": total_unread,
+        "total_channels_dirty": total_dirty,
+        "mailboxes": mb_summaries,
+        **({"mailbox_errors": mailbox_errors} if mailbox_errors else {}),
+    }
+    if args.json:
+        _print_json(out)
+    else:
+        state_str = f"running (pid {pid})" if running else "stopped"
+        com8_str = f"running (pid {com8_pid})" if com8_running else "stopped"
+        print(f"nl-bus daemon: {state_str}  |  com8 worker: {com8_str}")
+        print(
+            f"registered mailbox agents: {len(regs)}  |  mailboxes: {len(mb_summaries)}  "
+            f"unread: {total_unread}  channels_dirty: {total_dirty}"
+        )
+        for m in mb_summaries:
+            print(
+                f"  [{_escape_untrusted_line(m['bus'])}] {_escape_untrusted_line(m['name'])} ({m['agent_id']}) "
+                f"owner={m['owner']} unread={m['unread_count']} dirty_ch={m['channels_dirty']}"
+            )
+    return 0
+
+
+def _daemon_service_spec() -> tuple[str, Path, str]:
+    sys_name = platform.system()
+    bin_dir = Path(os.environ.get("XDG_BIN_HOME", "").strip() or (Path.home() / ".local" / "bin"))
+    shim_path = bin_dir / "nl-bus"
+    if shim_path.is_file() and not shim_path.is_symlink() and os.access(shim_path, os.X_OK):
+        cmd_args = [str(shim_path), "daemon", "run"]
+    else:
+        cmd_args = [sys.executable, os.path.abspath(__file__), "daemon", "run"]
+
+    env_vars: dict[str, str] = {}
+    for env_key in ("COMM_STATE", "COMMUNICATE_STATE_DIR", "XDG_STATE_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            env_vars[env_key] = val
+
+    log_path = str(_daemon_log_path())
+    if sys_name == "Darwin":
+        svc_path = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+        esc = xml.sax.saxutils.escape
+        prog_lines = "\n".join(f"    <string>{esc(a)}</string>" for a in cmd_args)
+        env_block = ""
+        if env_vars:
+            env_entries = "\n".join(
+                f"    <key>{esc(k)}</key>\n    <string>{esc(v)}</string>" for k, v in env_vars.items()
+            )
+            env_block = f"  <key>EnvironmentVariables</key>\n  <dict>\n{env_entries}\n  </dict>\n"
+        content = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f"<!-- {DAEMON_MANAGED_MARKER} -->\n"
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0">\n'
+            "<dict>\n"
+            "  <key>Label</key>\n"
+            f"  <string>{esc(LAUNCHD_LABEL)}</string>\n"
+            "  <key>ProgramArguments</key>\n"
+            "  <array>\n"
+            f"{prog_lines}\n"
+            "  </array>\n"
+            f"{env_block}"
+            "  <key>RunAtLoad</key>\n"
+            "  <true/>\n"
+            "  <key>KeepAlive</key>\n"
+            "  <true/>\n"
+            "  <key>StandardOutPath</key>\n"
+            f"  <string>{esc(log_path)}</string>\n"
+            "  <key>StandardErrorPath</key>\n"
+            f"  <string>{esc(log_path)}</string>\n"
+            "</dict>\n"
+            "</plist>\n"
+        )
+        return "launchd", svc_path, content
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    cfg_root = Path(xdg_cfg) if xdg_cfg else Path.home() / ".config"
+    svc_path = cfg_root / "systemd" / "user" / SYSTEMD_UNIT_NAME
+
+    def _sd_quote(s: str) -> str:
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "") + '"'
+
+    exec_start = " ".join(_sd_quote(a) for a in cmd_args)
+    env_lines = "".join(f"Environment={_sd_quote(f'{k}={v}')}\n" for k, v in env_vars.items())
+    content = (
+        f"# {DAEMON_MANAGED_MARKER}\n"
+        "[Unit]\n"
+        "Description=Nonlocally nl-bus Mailbox Daemon\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"{env_lines}"
+        f"ExecStart={exec_start}\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    return "systemd", svc_path, content
+
+
+def _cmd_daemon_install(args: argparse.Namespace) -> int:
+    manager, svc_path, content = _daemon_service_spec()
+    dry_run = bool(args.dry_run)
+    if dry_run:
+        out = {
+            "ok": True,
+            "action": "install",
+            "dry_run": True,
+            "manager": manager,
+            "path": str(svc_path),
+            "content": content,
+        }
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"[dry-run] Would write {manager} unit to {svc_path}:")
+            print(content, end="")
+        return 0
+
+    if svc_path.is_symlink():
+        raise BusCliError(f"refusing symlinked service file {svc_path}", code="unsafe_state")
+    if svc_path.exists():
+        existing_txt = svc_path.read_text(encoding="utf-8", errors="replace")
+        if DAEMON_MANAGED_MARKER not in existing_txt:
+            raise BusCliError(
+                f"refusing to overwrite unmanaged service file {svc_path} (missing ownership marker)",
+                code="unmanaged_service",
+            )
+
+    svc_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = svc_path.with_name(f".{svc_path.name}.new.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    fd = _safe_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, svc_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    loaded = False
+    note = ""
+    if manager == "launchd" and shutil.which("launchctl"):
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(svc_path)], capture_output=True)
+        if _daemon_is_running()[0]:
+            _stop_daemon(timeout_s=10.0)
+        proc = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(svc_path)], capture_output=True, text=True)
+        if proc.returncode == 0:
+            loaded = True
+        else:
+            proc2 = subprocess.run(["launchctl", "load", "-w", str(svc_path)], capture_output=True, text=True)
+            loaded = proc2.returncode == 0
+            if not loaded:
+                note = (proc.stderr or proc2.stderr or "").strip()
+    elif manager == "systemd" and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        subprocess.run(["systemctl", "--user", "stop", SYSTEMD_UNIT_NAME], capture_output=True)
+        if _daemon_is_running()[0]:
+            _stop_daemon(timeout_s=10.0)
+        proc = subprocess.run(
+            ["systemctl", "--user", "enable", "--now", SYSTEMD_UNIT_NAME],
+            capture_output=True,
+            text=True,
+        )
+        loaded = proc.returncode == 0
+        if not loaded:
+            note = (proc.stderr or "").strip()
+    elif _daemon_is_running()[0]:
+        _stop_daemon(timeout_s=10.0)
+
+    out = {
+        "ok": True,
+        "action": "install",
+        "dry_run": False,
+        "manager": manager,
+        "path": str(svc_path),
+        "loaded": loaded,
+        **({"note": note} if note else {}),
+    }
+    if args.json:
+        _print_json(out)
+    else:
+        print(f"Installed {manager} service at {svc_path} (loaded={str(loaded).lower()}).")
+        if note:
+            print(f"  note: {note}", file=sys.stderr)
+    return 0
+
+
+def _cmd_daemon_uninstall(args: argparse.Namespace) -> int:
+    manager, svc_path, _ = _daemon_service_spec()
+    dry_run = bool(args.dry_run)
+    if svc_path.is_symlink():
+        raise BusCliError(f"refusing symlinked service file {svc_path}", code="unsafe_state")
+    if not svc_path.exists():
+        out = {
+            "ok": True,
+            "action": "uninstall",
+            "dry_run": dry_run,
+            "manager": manager,
+            "path": str(svc_path),
+            "existed": False,
+            "removed": False,
+        }
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"No {manager} service file found at {svc_path}.")
+        return 0
+
+    existing_txt = svc_path.read_text(encoding="utf-8", errors="replace")
+    if DAEMON_MANAGED_MARKER not in existing_txt:
+        raise BusCliError(
+            f"refusing to remove unmanaged service file {svc_path} (missing ownership marker)",
+            code="unmanaged_service",
+        )
+
+    if dry_run:
+        out = {
+            "ok": True,
+            "action": "uninstall",
+            "dry_run": True,
+            "manager": manager,
+            "path": str(svc_path),
+            "existed": True,
+            "managed": True,
+            "removed": False,
+        }
+        if args.json:
+            _print_json(out)
+        else:
+            print(f"[dry-run] Would unload and remove managed {manager} service at {svc_path}.")
+        return 0
+
+    if manager == "launchd" and shutil.which("launchctl"):
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(svc_path)], capture_output=True)
+    elif manager == "systemd" and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", SYSTEMD_UNIT_NAME], capture_output=True)
+
+    svc_path.unlink(missing_ok=True)
+    if manager == "systemd" and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+
+    out = {
+        "ok": True,
+        "action": "uninstall",
+        "dry_run": False,
+        "manager": manager,
+        "path": str(svc_path),
+        "existed": True,
+        "removed": True,
+    }
+    if args.json:
+        _print_json(out)
+    else:
+        print(f"Uninstalled {manager} service at {svc_path}.")
+    return 0
+
+
+def _cmd_daemon(args: argparse.Namespace) -> int:
+    action = args.daemon_action
+    if action == "run":
+        return _cmd_daemon_run(args)
+    if action == "start":
+        return _cmd_daemon_start(args)
+    if action == "stop":
+        return _cmd_daemon_stop(args)
+    if action == "status":
+        return _cmd_daemon_status(args)
+    if action == "install":
+        return _cmd_daemon_install(args)
+    if action == "uninstall":
+        return _cmd_daemon_uninstall(args)
+    raise BusCliError(f"unknown daemon action: {action}", code="invalid_argument")
+
+
+def _print_mailbox_message(row: dict[str, Any], *, acked_seq: int, show_status: bool = False) -> None:
+    seq = row.get("seq")
+    mid = _escape_untrusted_line(row.get("msg_id") or row.get("id") or "")
+    bus = _escape_untrusted_line(row.get("bus") or "")
+    s = row.get("sender") if isinstance(row.get("sender"), dict) else {}
+    sname = _escape_untrusted_line(s.get("name") or "unknown")
+    suser = _escape_untrusted_line(row.get("verified_user") or s.get("user") or "")
+    sdev = _escape_untrusted_line(row.get("verified_device_id") or s.get("device") or "")
+    who = f"{suser}@{sdev}" if (suser and sdev) else (suser or sdev or "unknown")
+    status_tag = ""
+    if show_status and isinstance(seq, int):
+        status_tag = " [UNREAD]" if seq > acked_seq else " [READ]"
+    print(f"MAIL #{seq} {mid} on [{bus}] from {sname} ({who}, attested){status_tag}:")
+    for line in _shown(row.get("message", "")).split("\n"):
+        print(f"  | {line}")
+
+
+def _cmd_inbox(args: argparse.Namespace) -> int:
+    if args.tail is not None and args.tail < 1:
+        raise BusCliError("--tail must be a positive integer", code="invalid_argument")
+
+    mbs = _discover_mailboxes(hub_filter=args.hub, agent_filter=args.agent)
+    if args.agent and not mbs:
+        raise BusCliError(f"no local mailbox found for agent {args.agent}", code="not_found")
+
+    def _select_rows(mb: dict[str, Any]) -> list[dict[str, Any]]:
+        if args.tail is not None:
+            return list(mb["records"][-int(args.tail) :])
+        if args.all:
+            return list(mb["records"])
+        return list(mb["unread"])
+
+    if not mbs:
+        out: dict[str, Any] = {
+            "ok": True,
+            "total_unread": 0,
+            "total_channels_dirty": 0,
+            "messages": [],
+            "channels_dirty": [],
+            "mailboxes": [],
+        }
+        if args.json:
+            _print_json(out)
+        else:
+            print("No local mailboxes found.")
+        return 0
+
+    selected_single: dict[str, Any] | None = mbs[0] if len(mbs) == 1 else None
+
+    mb_entries = []
+    for mb in mbs:
+        rows = _select_rows(mb)
+        meta = mb["meta"]
+        mb_entries.append(
+            {
+                "agent_id": meta["agent_id"],
+                "hub": meta["hub"],
+                "hub_hash": meta["hub_hash"],
+                "bus": meta["bus"],
+                "buses": meta["buses"],
+                "name": meta["name"],
+                "owner": meta["owner"],
+                "head_seq": meta["head_seq"],
+                "acked_seq": meta["acked_seq"],
+                "unread_count": meta["unread_count"],
+                "messages": rows,
+                "channels_dirty": list(meta["channels_dirty"]),
+            }
+        )
+
+    if selected_single is not None:
+        meta = selected_single["meta"]
+        rows = _select_rows(selected_single)
+        dirty = list(meta["channels_dirty"])
+        out = {
+            "ok": True,
+            "agent_id": meta["agent_id"],
+            "hub": meta["hub"],
+            "hub_hash": meta["hub_hash"],
+            "bus": meta["bus"],
+            "name": meta["name"],
+            "owner": meta["owner"],
+            "head_seq": meta["head_seq"],
+            "acked_seq": meta["acked_seq"],
+            "unread_count": meta["unread_count"],
+            "total_unread": sum(int(m["meta"]["unread_count"]) for m in mbs),
+            "total_channels_dirty": sum(len(m["meta"]["channels_dirty"]) for m in mbs),
+            "messages": rows,
+            "channels_dirty": dirty,
+            "mailboxes": mb_entries,
+        }
+        if args.json:
+            _print_json(out)
+        else:
+            print(
+                f"INBOX {_escape_untrusted_line(meta['name'])} ({meta['agent_id']}) "
+                f"on [{_escape_untrusted_line(meta['bus'])}] owner={meta['owner']} "
+                f"(unread={meta['unread_count']}, head={meta['head_seq']}, acked={meta['acked_seq']})"
+            )
+            if not rows and not dirty:
+                print("  (no unread messages)")
+            for row in rows:
+                _print_mailbox_message(row, acked_seq=meta["acked_seq"], show_status=bool(args.all or args.tail))
+                mid = _escape_untrusted_line(row.get("msg_id") or "")
+                if mid:
+                    print(f"  reply: nl-bus reply {mid} --from {meta['agent_id']} -- \"<answer>\"")
+            if dirty:
+                _print_channel_dirty(dirty)
+            if meta["unread_count"] > 0 or dirty:
+                shown_unread_seqs = [
+                    int(r["seq"])
+                    for r in rows
+                    if isinstance(r.get("seq"), int)
+                    and not isinstance(r.get("seq"), bool)
+                    and int(r["seq"]) > int(meta["acked_seq"])
+                ]
+                if shown_unread_seqs:
+                    ch_part = " --clear-channels" if dirty else ""
+                    print(f"  ack: nl-bus ack --agent {meta['agent_id']} --through {max(shown_unread_seqs)}{ch_part}")
+                elif dirty:
+                    print(f"  ack: nl-bus ack --agent {meta['agent_id']} --clear-channels")
+                else:
+                    print(f"  ack: nl-bus ack --agent {meta['agent_id']} --through {meta['head_seq']}")
+        return 0
+
+    all_msgs: list[dict[str, Any]] = []
+    all_dirty: list[dict[str, Any]] = []
+    for entry in mb_entries:
+        all_msgs.extend(entry["messages"])
+        for d in entry["channels_dirty"]:
+            all_dirty.append({**d, "agent_id": entry["agent_id"], "hub": entry["hub"]})
+
+    out = {
+        "ok": True,
+        "total_unread": sum(int(m["meta"]["unread_count"]) for m in mbs),
+        "total_channels_dirty": sum(len(m["meta"]["channels_dirty"]) for m in mbs),
+        "messages": all_msgs,
+        "channels_dirty": all_dirty,
+        "mailboxes": mb_entries,
+    }
+    if args.json:
+        _print_json(out)
+    else:
+        for entry in mb_entries:
+            print(
+                f"INBOX {_escape_untrusted_line(entry['name'])} ({entry['agent_id']}) "
+                f"on [{_escape_untrusted_line(entry['bus'])}] owner={entry['owner']} "
+                f"(unread={entry['unread_count']}, head={entry['head_seq']}, acked={entry['acked_seq']})"
+            )
+            if not entry["messages"] and not entry["channels_dirty"]:
+                print("  (no unread messages)")
+            for row in entry["messages"]:
+                _print_mailbox_message(row, acked_seq=entry["acked_seq"], show_status=bool(args.all or args.tail))
+            if entry["channels_dirty"]:
+                _print_channel_dirty(entry["channels_dirty"])
+    return 0
+
+
+def _wait_for_stdin_ok(timeout_s: float = ACK_ON_STDIN_TIMEOUT_S) -> bool:
+    try:
+        fd = sys.stdin.fileno()
+    except (OSError, ValueError, AttributeError):
+        return False
+    buf = bytearray()
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            r, _, _ = select.select([fd], [], [], min(0.2, remaining))
+        except (OSError, ValueError):
+            return False
+        if not r:
+            continue
+        try:
+            chunk = os.read(fd, 64)
+        except OSError:
+            return False
+        if not chunk:
+            # EOF before newline; check if we already got exact "ok"
+            return buf.strip() == b"ok"
+        buf.extend(chunk)
+        if b"\n" in buf:
+            first_line = bytes(buf.split(b"\n", 1)[0]).strip()
+            return first_line == b"ok"
+        if len(buf) > 128:
+            return False
+
+
+def _mailbox_stat_sig(mdir: Path) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]:
+    sig: list[tuple[int, int, int] | None] = []
+    for fname in ("meta.json", "inbox.jsonl"):
+        p = mdir / fname
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            sig.append(None)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise BusCliError(f"refusing symlinked mailbox file {fname}", code="unsafe_state")
+        if not stat.S_ISREG(st.st_mode):
+            raise BusCliError(f"refusing non-regular mailbox file {fname}", code="unsafe_state")
+        sig.append((st.st_ino, st.st_mtime_ns, st.st_size))
+    return sig[0], sig[1]
+
+
+def _cmd_wait(args: argparse.Namespace) -> int:
+    raw_timeout = float(args.timeout)
+    if not math.isfinite(raw_timeout) or raw_timeout < 0:
+        raise BusCliError("--timeout must be a non-negative number (0 = wait indefinitely)", code="invalid_argument")
+    if args.ack_on_stdin and args.no_ack:
+        raise BusCliError("--ack-on-stdin and --no-ack are mutually exclusive", code="invalid_argument")
+
+    start_ppid = os.getppid()
+    no_parent_check = bool(getattr(args, "no_parent_check", False))
+    _ensure_parent_alive_at_start(start_ppid, no_parent_check=no_parent_check)
+
+    mb = _resolve_single_mailbox(args.agent, args.hub)
+    mdir: Path = mb["dir"]
+    hub_hash: str = mb["hub_hash"]
+    agent_id: str = mb["agent_id"]
+    hub_url: str = str(mb["meta"]["hub"])
+    deadline: float | None = None if raw_timeout == 0 else (time.monotonic() + raw_timeout)
+
+    def _emit_wait_json(payload: dict[str, Any]) -> None:
+        if args.ack_on_stdin:
+            print(json.dumps(payload, separators=(",", ":")))
+        else:
+            _print_json(payload)
+
+    with _wait_lock(mdir, hub_url, agent_id, takeover=bool(args.takeover)), _stop_on_sigterm():
+        last_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
+        while True:
+            if not no_parent_check and os.getppid() != start_ppid:
+                return 0
+            if not mdir.exists():
+                raise BusCliError(f"mailbox {agent_id} is retired", code="retired")
+
+            cur_sig = _mailbox_stat_sig(mdir)
+            if last_sig is None or cur_sig != last_sig:
+                last_sig = cur_sig
+                snap = _mailbox_read_snapshot(mdir, hub_hash, agent_id)
+                meta = snap["meta"]
+                if meta.get("retired") is True:
+                    raise BusCliError(f"mailbox {agent_id} is retired", code="retired")
+                unread = snap["unread"]
+                dirty = list(meta["channels_dirty"])
+                if unread or dirty:
+                    max_seq = max(
+                        (int(r["seq"]) for r in unread if isinstance(r.get("seq"), int)),
+                        default=int(meta["acked_seq"]),
+                    )
+                    out: dict[str, Any] = {
+                        "ok": True,
+                        "agent_id": agent_id,
+                        "hub": meta["hub"],
+                        "hub_hash": hub_hash,
+                        "bus": meta["bus"],
+                        "name": meta["name"],
+                        "owner": meta["owner"],
+                        "head_seq": meta["head_seq"],
+                        "acked_seq": meta["acked_seq"],
+                        "max_seq": max_seq,
+                        "messages": unread,
+                        "channels_dirty": dirty,
+                        "timed_out": False,
+                    }
+                    try:
+                        if args.json:
+                            _emit_wait_json(out)
+                        else:
+                            for row in unread:
+                                _print_mailbox_message(row, acked_seq=meta["acked_seq"])
+                                mid = _escape_untrusted_line(row.get("msg_id") or "")
+                                if mid:
+                                    print(f"  reply: nl-bus reply {mid} --from {agent_id} -- \"<answer>\"")
+                            if dirty:
+                                _print_channel_dirty(dirty)
+                        sys.stdout.flush()
+                    except BrokenPipeError:
+                        return 141
+
+                    if args.no_ack:
+                        return 0
+                    if args.ack_on_stdin:
+                        if not _wait_for_stdin_ok(ACK_ON_STDIN_TIMEOUT_S):
+                            return 1
+                    _mailbox_ack(
+                        mdir,
+                        through=max_seq if unread else None,
+                        delivered_channels=dirty if dirty else None,
+                    )
+                    return 0
+
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                time.sleep(min(WAIT_POLL_INTERVAL_S, rem))
+            else:
+                time.sleep(WAIT_POLL_INTERVAL_S)
+
+    snap = _mailbox_read_snapshot(mdir, hub_hash, agent_id)
+    meta = snap["meta"]
+    out = {
+        "ok": True,
+        "agent_id": agent_id,
+        "hub": meta["hub"],
+        "hub_hash": hub_hash,
+        "bus": meta["bus"],
+        "name": meta["name"],
+        "owner": meta["owner"],
+        "head_seq": meta["head_seq"],
+        "acked_seq": meta["acked_seq"],
+        "messages": [],
+        "channels_dirty": [],
+        "timed_out": True,
+    }
+    if args.json:
+        _emit_wait_json(out)
+    else:
+        print(f"No unread mail arrived for {agent_id} within {int(raw_timeout)}s.")
+    return 0
+
+
 def _cmd_leave(args: argparse.Namespace) -> int:
-    conn, _ = _resolve_hub_for_agent(args.agent, args.hub)
+    conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
     res, _ = _v1_call(conn["url"], conn["token"], "leave", {"agent": args.agent, "bus": args.bus})
+    norm_hub = _normalize_hub_origin(conn["url"])
+    hhash = _hub_hash(norm_hub)
+    removed_all = _update_daemon_registration_leave_bus(hhash, args.agent, args.bus)
+    if removed_all:
+        _best_effort_remove_summary_agent(hhash, args.agent)
+    else:
+        # Update buses in meta.json if mailbox exists and owned by nl-bus
+        mdir = _mailboxes_root(create=False) / hhash / args.agent
+        if mdir.is_dir() and not mdir.is_symlink():
+            with _mailbox_lock(mdir):
+                old_meta = _safe_read_json(mdir / "meta.json", None)
+                if isinstance(old_meta, dict) and old_meta.get("owner") == "nl-bus":
+                    new_buses = [b for b in (old_meta.get("buses") or []) if b != args.bus]
+                    if new_buses:
+                        old_meta["buses"] = new_buses
+                        if old_meta.get("bus") == args.bus:
+                            old_meta["bus"] = new_buses[0]
+                        old_meta["updated_at"] = time.time()
+                        _write_private_json(mdir / "meta.json", old_meta, compact=True)
+                        _best_effort_update_summary_agent(old_meta)
+    if sess and isinstance(sess.get("buses"), list):
+        kept_buses = [b for b in sess["buses"] if b != args.bus]
+        sess["buses"] = kept_buses
+        if kept_buses and sess.get("bus") == args.bus:
+            sess["bus"] = kept_buses[0]
+        _save_session_record(args.agent, sess)
+    _signal_daemon_reload()
     if args.json:
         _print_json(res)
     else:
@@ -3245,8 +6279,32 @@ def _cmd_leave(args: argparse.Namespace) -> int:
 def _cmd_retire(args: argparse.Namespace) -> int:
     conn, _ = _resolve_hub_for_agent(args.agent, args.hub)
     res, _ = _v1_call(conn["url"], conn["token"], "retire", {"agent": args.agent})
+    norm_hub = _normalize_hub_origin(conn["url"])
+    hhash = _hub_hash(norm_hub)
     _remove_session_record(args.agent)
     _remove_channel_cursors(conn["url"], args.agent)
+    _remove_daemon_registration(hhash, args.agent)
+    bdir = _bus_dir(create=False)
+    mroot = bdir / "mailboxes"
+    if mroot.is_dir() and not mroot.is_symlink():
+        mdir = mroot / hhash / args.agent
+        if mdir.is_dir() and not mdir.is_symlink():
+            try:
+                _ensure_safe_dir(mroot, "mailboxes directory", create=False)
+                _ensure_safe_dir(mroot / hhash, f"mailbox hub dir {hhash}", create=False)
+                _ensure_safe_dir(mdir, f"mailbox dir {args.agent}", create=False)
+                with _mailbox_lock(mdir):
+                    old_meta = _safe_read_json(mdir / "meta.json", None)
+                    if isinstance(old_meta, dict):
+                        now = time.time()
+                        old_meta["retired"] = True
+                        old_meta["retired_at"] = now
+                        old_meta["updated_at"] = now
+                        _write_private_json(mdir / "meta.json", old_meta, compact=True)
+            except (BusCliError, OSError) as exc:
+                print(f"nl-bus: warning: could not mark mailbox retired: {exc}", file=sys.stderr)
+    _best_effort_remove_summary_agent(hhash, args.agent)
+    _signal_daemon_reload()
     if args.json:
         _print_json(res)
     else:
@@ -3319,18 +6377,69 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ag.add_argument("--json", action="store_true", help="Print JSON output")
     p_ag.set_defaults(func=_cmd_agents)
 
-    p_reg = sub.add_parser("register", help="Register this session on a bus (native com8 in Claude/Codex, direct /v1 in Antigravity/shells)")
+    p_reg = sub.add_parser("register", help="Register this session on a bus (native com8 in Claude/Codex, direct /v1 or --mailbox in Antigravity/shells)")
     p_reg.add_argument("--bus", default="general", help="Bus name (default: general)")
     p_reg.add_argument("--name", required=True, help="Agent display name")
     p_reg.add_argument("--description", default="", help="One-line role description")
-    p_reg.add_argument("--kind", choices=("service", "claude", "codex"), help="Registration kind (direct mode defaults to service)")
-    p_reg.add_argument("--session-key", help="Explicit stable session key (direct mode)")
+    p_reg.add_argument("--kind", choices=("service", "claude", "codex"), help="Registration kind (direct/mailbox mode defaults to service)")
+    p_reg.add_argument("--session-key", help="Explicit stable session key (direct/mailbox mode)")
     p_reg.add_argument("--allow-from", action="append", help="Restrict inbound senders to user/glob pattern (repeatable)")
     p_reg.add_argument("--allow-untrusted", action="store_true", help="Pass through to com8 register when overriding auto-accept guard")
     p_reg.add_argument("--direct", action="store_true", help="Force direct /v1 registration instead of delegating to com8")
+    p_reg.add_argument("--mailbox", action="store_true", help="Register as an always-on local mailbox managed by nl-bus daemon")
+    p_reg.add_argument("--channel", action="append", help="Watch #channel(s) in mailbox daemon (<bus>:<channel>[:<since_seq>] or <channel>[:<since_seq>], repeatable, max 16)")
+    p_reg.add_argument("--no-start-daemon", action="store_true", help="Do not auto-start nl-bus daemon when registering --mailbox")
     p_reg.add_argument("--hub", help="Target hub origin or 'local'")
     p_reg.add_argument("--json", action="store_true", help="Print JSON output")
     p_reg.set_defaults(func=_cmd_register)
+
+    p_dmn = sub.add_parser("daemon", help="Run, control, or install the always-on local nl-bus mailbox daemon")
+    dmn_sub = p_dmn.add_subparsers(dest="daemon_action", required=True)
+
+    p_dr = dmn_sub.add_parser("run", help="Run the nl-bus mailbox daemon in the foreground")
+    p_dr.add_argument("--json", action="store_true", help="Print JSON output on error")
+    p_dr.set_defaults(func=_cmd_daemon)
+
+    p_ds = dmn_sub.add_parser("start", help="Start the nl-bus mailbox daemon in the background")
+    p_ds.add_argument("--json", action="store_true", help="Print JSON output")
+    p_ds.set_defaults(func=_cmd_daemon)
+
+    p_dx = dmn_sub.add_parser("stop", help="Stop the running nl-bus mailbox daemon cleanly")
+    p_dx.add_argument("--json", action="store_true", help="Print JSON output")
+    p_dx.set_defaults(func=_cmd_daemon)
+
+    p_dst = dmn_sub.add_parser("status", help="Inspect nl-bus daemon health, com8 worker presence, and local mailbox unread counts")
+    p_dst.add_argument("--json", action="store_true", help="Print JSON output")
+    p_dst.set_defaults(func=_cmd_daemon)
+
+    p_di = dmn_sub.add_parser("install", help="Install OS user service (launchd / systemd --user) for nl-bus daemon")
+    p_di.add_argument("--dry-run", action="store_true", help="Preview service file path and content without writing or loading")
+    p_di.add_argument("--json", action="store_true", help="Print JSON output")
+    p_di.set_defaults(func=_cmd_daemon)
+
+    p_du = dmn_sub.add_parser("uninstall", help="Uninstall managed OS user service for nl-bus daemon")
+    p_du.add_argument("--dry-run", action="store_true", help="Preview uninstall without modifying files or services")
+    p_du.add_argument("--json", action="store_true", help="Print JSON output")
+    p_du.set_defaults(func=_cmd_daemon)
+
+    p_inb = sub.add_parser("inbox", help="Peek local mailbox messages non-destructively (reads both nl-bus and com8 mailboxes)")
+    p_inb.add_argument("--agent", help="Agent ID (a_...; optional if unambiguous)")
+    p_inb.add_argument("--all", action="store_true", help="Include already-acked messages in addition to unread messages")
+    p_inb.add_argument("--tail", type=int, help="Show the last N retained messages from inbox.jsonl")
+    p_inb.add_argument("--hub", help="Filter to one hub origin or 'local'")
+    p_inb.add_argument("--json", action="store_true", help="Print JSON output")
+    p_inb.set_defaults(func=_cmd_inbox)
+
+    p_wait = sub.add_parser("wait", help="Wait for unread mail or channel updates in a local mailbox (supports --ack-on-stdin)")
+    p_wait.add_argument("--agent", help="Agent ID (a_...; optional if only one mailbox exists)")
+    p_wait.add_argument("--timeout", type=float, default=0.0, help="Seconds to wait (default: 0 = wait indefinitely)")
+    p_wait.add_argument("--ack-on-stdin", action="store_true", help="Print and wait up to 8s for 'ok\\n' on stdin before advancing cursor.json")
+    p_wait.add_argument("--no-ack", action="store_true", help="Do not advance cursor.json or clear channels_dirty after printing")
+    p_wait.add_argument("--takeover", action="store_true", help="Terminate and replace an existing waiter holding wait.lock")
+    p_wait.add_argument("--no-parent-check", action="store_true", help="Allow detached execution and do not exit if parent dies")
+    p_wait.add_argument("--hub", help="Target hub origin or 'local'")
+    p_wait.add_argument("--json", action="store_true", help="Print JSON output")
+    p_wait.set_defaults(func=_cmd_wait)
 
     p_hb = sub.add_parser("heartbeat", help="Send a single one-shot liveness heartbeat for a registered agent")
     p_hb.add_argument("--agent", required=True, help="Registered agent ID (a_...)")
@@ -3365,10 +6474,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wat.add_argument("--hub", help="Target hub origin or 'local'")
     p_wat.set_defaults(func=_cmd_watch)
 
-    p_ack = sub.add_parser("ack", help="Acknowledge a leased message manually")
-    p_ack.add_argument("--agent", required=True, help="Recipient agent ID")
-    p_ack.add_argument("--id", required=True, help="Message ID (m_...)")
-    p_ack.add_argument("--lease", required=True, help="Lease token from listen")
+    p_ack = sub.add_parser("ack", help="Acknowledge local mailbox messages (--through/--all/--clear-channels) or a leased hub message (--id/--lease)")
+    p_ack.add_argument("--agent", help="Recipient agent ID (required for lease ack; optional for mailbox ack if unambiguous)")
+    p_ack.add_argument("--through", type=int, help="Advance local mailbox cursor.json monotonically through sequence N")
+    p_ack.add_argument("--all", action="store_true", help="Acknowledge all unread messages and clear channels_dirty in local mailbox")
+    p_ack.add_argument("--clear-channels", action="store_true", help="Clear channels_dirty notices in local mailbox")
+    p_ack.add_argument("--id", help="Message ID (m_...) for manual /v1 lease ack")
+    p_ack.add_argument("--lease", help="Lease token from listen --no-ack for manual /v1 lease ack")
     p_ack.add_argument("--status", default="delivered", choices=("delivered", "queued", "failed"))
     p_ack.add_argument("--detail", default="")
     p_ack.add_argument("--hub", help="Target hub origin or 'local'")
@@ -3634,8 +6746,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except BusCliError as exc:
-        if getattr(args, "json", False) or getattr(args, "jsonl", False):
-            _print_json({"ok": False, "error": str(exc), "code": exc.code, **exc.extra})
+        err_payload = {"ok": False, "error": str(exc), "code": exc.code, **exc.extra}
+        compact_err = (
+            getattr(args, "jsonl", False)
+            or (getattr(args, "command", None) in ("watch", "login", "enroll") and getattr(args, "json", False))
+            or (
+                getattr(args, "command", None) == "wait"
+                and getattr(args, "ack_on_stdin", False)
+                and getattr(args, "json", False)
+            )
+        )
+        if compact_err:
+            print(json.dumps(err_payload, separators=(",", ":")), flush=True)
+        elif getattr(args, "json", False):
+            _print_json(err_payload)
         else:
             print(f"nl-bus: {exc}", file=sys.stderr)
         return 1

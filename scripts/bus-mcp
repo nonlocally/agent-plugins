@@ -1,0 +1,1018 @@
+#!/usr/bin/env python3
+"""Stdlib-only JSON-RPC 2.0 stdio MCP server for the nonlocally agent bus (nl-bus).
+
+Wraps skills/bus/scripts/nl-bus for Antigravity (agy), Claude Code, and Codex.
+Supports concurrent tool execution, MCP notifications/cancelled, immediate
+in-flight cancellation on stdin EOF, and cancel-safe at-least-once mailbox
+waits via `nl-bus wait --ack-on-stdin`.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+VERSION = "0.9.0"
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+NL_BUS_PATH = Path(__file__).resolve().parent.parent / "skills" / "bus" / "scripts" / "nl-bus"
+
+_stdout_lock = threading.Lock()
+_inflight_lock = threading.Lock()
+_terminating = threading.Event()
+
+
+def _is_valid_rpc_id(value: Any) -> bool:
+    return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def _ensure_valid_utf8(value: str, label: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"argument '{label}' contains invalid UTF-8 surrogate code points") from None
+    return value
+
+
+class _RequestState:
+    def __init__(self, req_id: Any) -> None:
+        self.req_id = req_id
+        self.cancelled = threading.Event()
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.lock = threading.Lock()
+
+    def attach(self, proc: subprocess.Popen[bytes]) -> bool:
+        with self.lock:
+            if self.cancelled.is_set() or _terminating.is_set():
+                return False
+            self.proc = proc
+            return True
+
+    def detach(self) -> None:
+        with self.lock:
+            self.proc = None
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        with self.lock:
+            proc = self.proc
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
+_inflight: dict[Any, _RequestState] = {}
+_early_cancelled: list[Any] = []
+
+
+def _emit(payload: Any) -> bool:
+    try:
+        line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    except (ValueError, TypeError, UnicodeEncodeError):
+        return False
+    with _stdout_lock:
+        try:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
+
+def _emit_error(msg_id: Any, code: int, message: str) -> None:
+    if msg_id is None or not _is_valid_rpc_id(msg_id):
+        return
+    _emit({"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}})
+
+
+def _tool_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
+    res: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        res["isError"] = True
+    return res
+
+
+def _tool_json_result(obj: Any, *, is_error: bool = False) -> dict[str, Any]:
+    return _tool_result(json.dumps(obj, indent=2, ensure_ascii=True), is_error=is_error)
+
+
+def _req_str(args: dict[str, Any], *names: str, required: bool = True, allow_dash: bool = True) -> str | None:
+    for name in names:
+        if name in args and args[name] is not None:
+            val = args[name]
+            if not isinstance(val, str):
+                raise ValueError(f"argument '{name}' must be a string")
+            _ensure_valid_utf8(val, name)
+            if not allow_dash and val.startswith("-"):
+                raise ValueError(f"argument '{name}' must not start with '-'")
+            if required and not val:
+                raise ValueError(f"argument '{name}' must not be empty")
+            return val
+    if required:
+        raise ValueError(f"missing required argument '{names[0]}'")
+    return None
+
+
+def _opt_bool(args: dict[str, Any], name: str, default: bool = False) -> bool:
+    if name not in args or args[name] is None:
+        return default
+    val = args[name]
+    if not isinstance(val, bool):
+        raise ValueError(f"argument '{name}' must be a boolean")
+    return val
+
+
+def _opt_int(args: dict[str, Any], name: str) -> int | None:
+    if name not in args or args[name] is None:
+        return None
+    val = args[name]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"argument '{name}' must be an integer")
+    return val
+
+
+def _opt_number(args: dict[str, Any], name: str, default: float | None = None) -> float | None:
+    if name not in args or args[name] is None:
+        return default
+    val = args[name]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"argument '{name}' must be a number")
+    return float(val)
+
+
+def _opt_str_list(args: dict[str, Any], name: str) -> list[str]:
+    if name not in args or args[name] is None:
+        return []
+    val = args[name]
+    if isinstance(val, str):
+        _ensure_valid_utf8(val, name)
+        return [val] if val else []
+    if isinstance(val, list) and all(isinstance(x, str) for x in val):
+        return [_ensure_valid_utf8(x, name) for x in val if x]
+    raise ValueError(f"argument '{name}' must be an array of strings")
+
+
+def _run_nl_bus(
+    argv: list[str],
+    state: _RequestState,
+    *,
+    stdin_text: str | None = None,
+    timeout: float | None = 60.0,
+) -> tuple[int, str, str]:
+    inp = stdin_text.encode("utf-8") if stdin_text is not None else None
+    cmd = [sys.executable, str(NL_BUS_PATH), *argv]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if inp is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if not state.attach(proc):
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        return -1, "", "cancelled"
+    try:
+        out_b, err_b = proc.communicate(input=inp, timeout=timeout)
+        return proc.returncode, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            out_b, err_b = proc.communicate(timeout=2)
+        except Exception:
+            proc.kill()
+            out_b, err_b = b"", b""
+        return 124, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace") or "command timed out"
+    finally:
+        state.detach()
+
+
+def _format_cli_result(rc: int, stdout: str, stderr: str) -> dict[str, Any]:
+    text = stdout.strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            is_err = (rc != 0) or (isinstance(parsed, dict) and parsed.get("ok") is False)
+            return _tool_json_result(parsed, is_error=is_err)
+        except ValueError:
+            pass
+    if rc == 0:
+        return _tool_result(text or "ok", is_error=False)
+    err_msg = stderr.strip() or text or f"nl-bus exited with status {rc}"
+    return _tool_json_result({"ok": False, "error": err_msg, "exit_code": rc}, is_error=True)
+
+
+def _handle_bus_wait(msg_id: Any, args: dict[str, Any], state: _RequestState) -> None:
+    agent = _req_str(args, "agent", "agent_id", required=True, allow_dash=False)
+    assert agent is not None
+    timeout_val = _opt_number(args, "timeout", default=0.0)
+    assert timeout_val is not None
+    if timeout_val < 0:
+        raise ValueError("argument 'timeout' must be non-negative")
+    no_ack = _opt_bool(args, "no_ack", default=False)
+    takeover = _opt_bool(args, "takeover", default=False)
+    hub = _req_str(args, "hub", required=False)
+
+    argv = ["wait", f"--agent={agent}", f"--timeout={timeout_val}", "--json"]
+    if hub:
+        argv.append(f"--hub={hub}")
+    if takeover:
+        argv.append("--takeover")
+    if no_ack:
+        argv.append("--no-ack")
+    else:
+        argv.append("--ack-on-stdin")
+
+    cmd = [sys.executable, str(NL_BUS_PATH), *argv]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if not state.attach(proc):
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        return
+
+    try:
+        assert proc.stdout is not None
+        assert proc.stdin is not None
+        raw_line = proc.stdout.readline()
+        if state.cancelled.is_set() or _terminating.is_set():
+            # Cancelled before emitting: close stdin WITHOUT writing ok\n so mail stays unacked!
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            return
+
+        if not raw_line:
+            rest_out = proc.stdout.read().decode("utf-8", errors="replace")
+            rest_err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            rc = proc.wait(timeout=5)
+            result = _format_cli_result(rc, rest_out, rest_err)
+            if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
+                _emit({"jsonrpc": "2.0", "id": msg_id, "result": result})
+            return
+
+        line_str = raw_line.decode("utf-8", errors="replace").strip()
+        try:
+            parsed = json.loads(line_str)
+        except ValueError:
+            rest_out = proc.stdout.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(line_str + "\n" + rest_out)
+            except ValueError:
+                parsed = {"ok": False, "error": line_str or "invalid nl-bus wait output"}
+
+        is_error = isinstance(parsed, dict) and parsed.get("ok") is False
+        needs_stdin_ack = (
+            not no_ack
+            and not is_error
+            and isinstance(parsed, dict)
+            and parsed.get("timed_out") is not True
+            and (bool(parsed.get("messages")) or bool(parsed.get("channels_dirty")))
+        )
+
+        # Hold _stdout_lock while checking cancellation AND flushing response so we NEVER
+        # write ok\n to nl-bus wait if the request was cancelled or stdout broke!
+        flushed = False
+        with _stdout_lock:
+            if state.cancelled.is_set() or _terminating.is_set():
+                flushed = False
+            elif msg_id is not None:
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": _tool_json_result(parsed, is_error=is_error),
+                }
+                try:
+                    encoded = (json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+                    sys.stdout.buffer.write(encoded)
+                    sys.stdout.buffer.flush()
+                    flushed = True
+                except (BrokenPipeError, OSError, ValueError, TypeError, UnicodeEncodeError):
+                    flushed = False
+            else:
+                flushed = True
+
+        if needs_stdin_ack and flushed and not state.cancelled.is_set() and not _terminating.is_set():
+            try:
+                proc.stdin.write(b"ok\n")
+                proc.stdin.flush()
+            except OSError:
+                pass
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+    finally:
+        state.detach()
+
+
+def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dict[str, Any]:
+    if name == "bus_status":
+        hub = _req_str(args, "hub", required=False)
+        argv = ["status", "--json"]
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_agents":
+        bus = _req_str(args, "bus", required=False)
+        hub = _req_str(args, "hub", required=False)
+        argv = ["agents", "--json"]
+        if bus:
+            argv.append(f"--bus={bus}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_register":
+        reg_name = _req_str(args, "name", required=True)
+        assert reg_name is not None
+        bus = _req_str(args, "bus", required=False) or "general"
+        desc = _req_str(args, "description", required=False) or ""
+        mailbox = _opt_bool(args, "mailbox", default=True)
+        channels = _opt_str_list(args, "channels")
+        allow_from = _opt_str_list(args, "allow_from")
+        kind = _req_str(args, "kind", required=False)
+        session_key = _req_str(args, "session_key", required=False)
+        no_start = _opt_bool(args, "no_start_daemon", default=False)
+        hub = _req_str(args, "hub", required=False)
+
+        argv = ["register", f"--bus={bus}", f"--name={reg_name}", "--json"]
+        if desc:
+            argv.append(f"--description={desc}")
+        if mailbox:
+            argv.append("--mailbox")
+        else:
+            argv.append("--direct")
+        for ch in channels:
+            argv.append(f"--channel={ch}")
+        for pat in allow_from:
+            argv.append(f"--allow-from={pat}")
+        if kind:
+            argv.append(f"--kind={kind}")
+        if session_key:
+            argv.append(f"--session-key={session_key}")
+        if no_start and mailbox:
+            argv.append("--no-start-daemon")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_inbox":
+        agent = _req_str(args, "agent", "agent_id", required=False)
+        show_all = _opt_bool(args, "all", default=False)
+        tail = _opt_int(args, "tail")
+        hub = _req_str(args, "hub", required=False)
+        argv = ["inbox", "--json"]
+        if agent:
+            argv.append(f"--agent={agent}")
+        if show_all:
+            argv.append("--all")
+        if tail is not None:
+            argv.append(f"--tail={tail}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_ack":
+        agent = _req_str(args, "agent", "agent_id", required=True, allow_dash=False)
+        assert agent is not None
+        through = _opt_int(args, "through")
+        ack_all = _opt_bool(args, "all", default=False)
+        clear_ch = _opt_bool(args, "clear_channels", default=False)
+        if through is None and not ack_all and not clear_ch:
+            raise ValueError("bus_ack requires explicit 'through', 'all: true', or 'clear_channels: true'")
+        if through is not None and ack_all:
+            raise ValueError("bus_ack arguments 'through' and 'all' are mutually exclusive")
+        if through is not None and through < 0:
+            raise ValueError("argument 'through' must be non-negative")
+        hub = _req_str(args, "hub", required=False)
+        argv = ["ack", f"--agent={agent}", "--json"]
+        if through is not None:
+            argv.append(f"--through={through}")
+        if ack_all:
+            argv.append("--all")
+        if clear_ch:
+            argv.append("--clear-channels")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_send":
+        targets = _opt_str_list(args, "to")
+        if not targets:
+            raise ValueError("missing required argument 'to'")
+        message = _req_str(args, "message", required=True)
+        assert message is not None
+        sender = _req_str(args, "from", "from_agent", "sender", required=True)
+        assert sender is not None
+        bus = _req_str(args, "bus", required=False)
+        wait_s = _opt_number(args, "wait", default=0.0)
+        msg_id = _req_str(args, "id", required=False)
+        hub = _req_str(args, "hub", required=False)
+
+        argv = ["send", f"--from={sender}", "--stdin", "--json"]
+        for t in targets:
+            argv.append(f"--to={t}")
+        if bus:
+            argv.append(f"--bus={bus}")
+        if wait_s is not None and wait_s > 0:
+            argv.append(f"--wait={wait_s}")
+        if msg_id:
+            argv.append(f"--id={msg_id}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        timeout = (wait_s + 20.0) if (wait_s and wait_s > 0) else 60.0
+        rc, out, err = _run_nl_bus(argv, state, stdin_text=message, timeout=timeout)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_reply":
+        msg_id = _req_str(args, "msg_id", "id", required=True, allow_dash=False)
+        assert msg_id is not None
+        message = _req_str(args, "message", required=True)
+        assert message is not None
+        sender = _req_str(args, "from", "from_agent", "sender", required=True)
+        assert sender is not None
+        request_id = _req_str(args, "request_id", required=False)
+        hub = _req_str(args, "hub", required=False)
+
+        argv = ["reply", msg_id, f"--from={sender}", "--stdin", "--json"]
+        if request_id:
+            argv.append(f"--request-id={request_id}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state, stdin_text=message)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_channel_list":
+        bus = _req_str(args, "bus", required=True)
+        assert bus is not None
+        hub = _req_str(args, "hub", required=False)
+        argv = ["channel", "list", f"--bus={bus}", "--json"]
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_channel_post":
+        channel = _req_str(args, "channel", "name", required=True, allow_dash=False)
+        assert channel is not None
+        message = _req_str(args, "message", "body", required=True)
+        assert message is not None
+        sender = _req_str(args, "from", "from_agent", "sender", required=True)
+        assert sender is not None
+        bus = _req_str(args, "bus", required=False)
+        reply_to = _opt_int(args, "reply_to")
+        mentions = _opt_str_list(args, "mentions")
+        client_id = _req_str(args, "id", required=False)
+        hub = _req_str(args, "hub", required=False)
+
+        argv = ["channel", "post", channel, f"--from={sender}", "--stdin", "--json"]
+        if bus:
+            argv.append(f"--bus={bus}")
+        if reply_to is not None:
+            argv.append(f"--reply-to={reply_to}")
+        for m in mentions:
+            argv.append(f"--mention={m}")
+        if client_id:
+            argv.append(f"--id={client_id}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state, stdin_text=message)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_channel_read":
+        channel = _req_str(args, "channel", "name", required=True, allow_dash=False)
+        assert channel is not None
+        bus = _req_str(args, "bus", required=True)
+        assert bus is not None
+        since_seq = _opt_int(args, "since_seq")
+        before_seq = _opt_int(args, "before_seq")
+        tail = _opt_bool(args, "tail", default=False)
+        limit = _opt_int(args, "limit")
+        hub = _req_str(args, "hub", required=False)
+
+        argv = ["channel", "read", channel, f"--bus={bus}", "--json"]
+        if since_seq is not None:
+            argv.append(f"--since-seq={since_seq}")
+        if before_seq is not None:
+            argv.append(f"--before-seq={before_seq}")
+        if tail:
+            argv.append("--tail")
+        if limit is not None:
+            argv.append(f"--limit={limit}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_runs_list":
+        bus = _req_str(args, "bus", required=True)
+        assert bus is not None
+        swarm_id = _req_str(args, "swarm_id", required=False)
+        run_state = _req_str(args, "state", required=False)
+        market_ref = _req_str(args, "market_ref", required=False)
+        limit = _opt_int(args, "limit")
+        hub = _req_str(args, "hub", required=False)
+
+        argv = ["runs", "list", f"--bus={bus}", "--json"]
+        if swarm_id:
+            argv.append(f"--swarm-id={swarm_id}")
+        if run_state:
+            argv.append(f"--state={run_state}")
+        if market_ref:
+            argv.append(f"--market-ref={market_ref}")
+        if limit is not None:
+            argv.append(f"--limit={limit}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_runs_get":
+        run_id = _req_str(args, "run_id", required=True, allow_dash=False)
+        assert run_id is not None
+        bus = _req_str(args, "bus", required=True)
+        assert bus is not None
+        hub = _req_str(args, "hub", required=False)
+        argv = ["runs", "get", run_id, f"--bus={bus}", "--json"]
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_retire":
+        agent = _req_str(args, "agent", "agent_id", required=True)
+        assert agent is not None
+        hub = _req_str(args, "hub", required=False)
+        argv = ["retire", f"--agent={agent}", "--json"]
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    raise KeyError(name)
+
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "bus_status",
+        "description": "Check bus.nonlocally.org enrollment, reachability, visible buses, nl-bus daemon status, and local mailbox unread counts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hub": {"type": "string", "description": "Optional hub origin (default: configured default hub or https://bus.nonlocally.org)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_agents",
+        "description": "List registered agents across visible buses or on a single bus.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bus": {"type": "string", "description": "Optional bus name filter."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_register",
+        "description": "Register this session on a bus. Defaults to mailbox=true (starts nl-bus daemon for 24/7 liveness and local durable inbox).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Agent display name."},
+                "bus": {"type": "string", "description": "Bus name (default: general).", "default": "general"},
+                "description": {"type": "string", "description": "One-line role description."},
+                "mailbox": {"type": "boolean", "description": "Register as a 24/7 local mailbox managed by nl-bus daemon (default: true).", "default": True},
+                "channels": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional #channels to watch in the mailbox daemon (<bus>:<channel>[:<since_seq>] or <channel>[:<since_seq>], max 16).",
+                },
+                "allow_from": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional broker-attested sender user/glob patterns to allow.",
+                },
+                "kind": {"type": "string", "enum": ["service", "claude", "codex"], "description": "Wire registration kind (default: service)."},
+                "session_key": {"type": "string", "description": "Optional stable session key."},
+                "no_start_daemon": {"type": "boolean", "description": "If true, skip auto-starting nl-bus daemon."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_inbox",
+        "description": "Non-destructively peek local mailbox messages and dirty #channels under bus/mailboxes/ without advancing cursor.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "description": "Optional agent ID (a_...). Omit to inspect all local mailboxes."},
+                "all": {"type": "boolean", "description": "If true, include already-acked messages in addition to unread messages."},
+                "tail": {"type": "integer", "minimum": 1, "description": "Optional number of most recent retained messages to return."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_wait",
+        "description": "Wait for unread messages or dirty #channels in a local mailbox. Uses cancel-before-write --ack-on-stdin so waits cancelled before response flush keep messages unacked; for strict two-phase acknowledgement, pass no_ack=true and then call bus_ack(through=...), or inspect bus_inbox after any cancel/timeout.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "description": "Target mailbox agent ID (a_..., required)."},
+                "timeout": {"type": "number", "minimum": 0, "description": "Seconds to wait (default: 0 = wait indefinitely).", "default": 0},
+                "no_ack": {"type": "boolean", "description": "If true, return unread mail without advancing cursor.json."},
+                "takeover": {"type": "boolean", "description": "If true, replace an existing waiter holding wait.lock."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["agent"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_ack",
+        "description": "Advance a local mailbox cursor monotonically and/or clear channels_dirty notices. Requires explicit 'through', 'all: true', or 'clear_channels: true'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "description": "Target mailbox agent ID (a_..., required)."},
+                "through": {"type": "integer", "minimum": 0, "description": "Advance acked_seq through this sequence number."},
+                "all": {"type": "boolean", "description": "Acknowledge all unread messages and clear channels_dirty."},
+                "clear_channels": {"type": "boolean", "description": "Clear channels_dirty notices."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["agent"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_send",
+        "description": "Send a message to one or more agents on a bus (multi-recipient uses /v1 send_batch).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    ],
+                    "description": "Recipient agent name/ID or array of recipients.",
+                },
+                "from": {"type": "string", "description": "Sender agent ID (a_...)."},
+                "message": {"type": "string", "description": "UTF-8 message body (max 32 KiB)."},
+                "bus": {"type": "string", "description": "Bus name (inferred from sender session if omitted; never defaults to general)."},
+                "wait": {"type": "number", "minimum": 0, "description": "Optional seconds to wait for a reply (single recipient only)."},
+                "id": {"type": "string", "description": "Optional idempotency message ID (m_<32hex>)."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["to", "from", "message"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_reply",
+        "description": "Reply to a received bus message (m_... or hm_...) within its fixed conversation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "msg_id": {"type": "string", "description": "Received message ID (m_... or hm_...)."},
+                "from": {"type": "string", "description": "Sender agent ID (a_...)."},
+                "message": {"type": "string", "description": "UTF-8 reply body (max 32 KiB)."},
+                "request_id": {"type": "string", "description": "Optional idempotency key."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["msg_id", "from", "message"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_channel_list",
+        "description": "List visible Bus v1.3 #channels on a private or group bus.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bus": {"type": "string", "description": "Bus name."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["bus"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_channel_post",
+        "description": "Post an idempotent message to a Bus v1.3 #channel (max 8 KiB).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "description": "Channel name (without leading #)."},
+                "from": {"type": "string", "description": "Sender agent ID (a_...)."},
+                "message": {"type": "string", "description": "UTF-8 message body (max 8 KiB)."},
+                "bus": {"type": "string", "description": "Bus name (inferred from sender session if omitted)."},
+                "reply_to": {"type": "integer", "minimum": 1, "description": "Optional sequence number this message replies to."},
+                "mentions": {"type": "array", "items": {"type": "string"}, "description": "Optional agent names or IDs to @mention (max 8)."},
+                "id": {"type": "string", "description": "Optional client idempotency key."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["channel", "from", "message"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_channel_read",
+        "description": "Read messages from a Bus v1.3 #channel (latest tail by default, or --since-seq / --before-seq).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "description": "Channel name (without leading #)."},
+                "bus": {"type": "string", "description": "Bus name."},
+                "since_seq": {"type": "integer", "minimum": 0, "description": "Read messages with seq > N (0 reads from seq 1)."},
+                "before_seq": {"type": "integer", "minimum": 1, "description": "Read older messages with seq < N."},
+                "tail": {"type": "boolean", "description": "Explicitly request latest tail window."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max messages to return (1..100)."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["channel", "bus"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_runs_list",
+        "description": "List Bus v1.3 swarm runs on a bus.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bus": {"type": "string", "description": "Bus name."},
+                "swarm_id": {"type": "string", "description": "Optional swarm_id filter."},
+                "state": {"type": "string", "enum": ["running", "paused", "retired", "expired"], "description": "Optional state filter."},
+                "market_ref": {"type": "string", "description": "Optional research market reference filter."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max runs to return (1..100)."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["bus"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_runs_get",
+        "description": "Fetch detailed metadata, roster, DAG, and replay frames for one Bus v1.3 swarm run.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string", "description": "Swarm run ID (sr_<24hex>)."},
+                "bus": {"type": "string", "description": "Bus name."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["run_id", "bus"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_retire",
+        "description": "Retire an agent registration from the hub and remove it from nl-bus daemon and mailbox summary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "description": "Agent ID to retire (a_...)."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["agent"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _handle_tool_call(msg_id: Any, params: Any, state: _RequestState) -> None:
+    try:
+        if not isinstance(params, dict):
+            _emit_error(msg_id, -32602, "tools/call params must be an object")
+            return
+        name = params.get("name")
+        raw_args = params.get("arguments")
+        if not isinstance(name, str) or not name:
+            _emit_error(msg_id, -32602, "tools/call requires string 'name'")
+            return
+        if raw_args is None:
+            tool_args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
+        else:
+            _emit_error(msg_id, -32602, "tools/call 'arguments' must be an object")
+            return
+
+        if name == "bus_wait":
+            _handle_bus_wait(msg_id, tool_args, state)
+            return
+
+        result = _dispatch_tool(name, tool_args, state)
+        if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
+            _emit({"jsonrpc": "2.0", "id": msg_id, "result": result})
+    except KeyError:
+        _emit_error(msg_id, -32601, f"Unknown tool: {params.get('name') if isinstance(params, dict) else ''}")
+    except (ValueError, TypeError, UnicodeEncodeError) as exc:
+        if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
+            _emit({"jsonrpc": "2.0", "id": msg_id, "result": _tool_json_result({"ok": False, "error": str(exc)}, is_error=True)})
+    except Exception as exc:
+        if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
+            _emit_error(msg_id, -32000, f"nonlocally bus-mcp error: {type(exc).__name__}: {exc}")
+    finally:
+        if msg_id is not None and _is_valid_rpc_id(msg_id):
+            with _inflight_lock:
+                _inflight.pop(msg_id, None)
+
+
+def _cancel_all_inflight() -> None:
+    _terminating.set()
+    with _inflight_lock:
+        states = list(_inflight.values())
+    for st in states:
+        st.cancel()
+
+
+def main() -> int:
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        _cancel_all_inflight()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        futures: set[concurrent.futures.Future[None]] = set()
+        try:
+            for raw_bytes in sys.stdin.buffer:
+                try:
+                    line = raw_bytes.decode("utf-8").strip()
+                except UnicodeDecodeError as exc:
+                    _emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error (invalid UTF-8): {exc}"},
+                        }
+                    )
+                    continue
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                    _emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                        }
+                    )
+                    continue
+
+                if not isinstance(msg, dict):
+                    _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                    continue
+
+                has_id = "id" in msg
+                msg_id = msg.get("id")
+                if has_id and not _is_valid_rpc_id(msg_id):
+                    _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: id must be string, integer, or null"}})
+                    continue
+
+                method = msg.get("method")
+                if not isinstance(method, str) or not method:
+                    if msg_id is not None:
+                        _emit_error(msg_id, -32600, "Invalid Request: method must be a non-empty string")
+                    continue
+                params = msg.get("params")
+
+                if method == "initialize":
+                    req_proto = (
+                        params.get("protocolVersion")
+                        if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str)
+                        else DEFAULT_PROTOCOL_VERSION
+                    )
+                    if msg_id is not None:
+                        _emit(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "protocolVersion": req_proto or DEFAULT_PROTOCOL_VERSION,
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "nonlocally-bus", "version": VERSION},
+                                },
+                            }
+                        )
+                    continue
+
+                if method == "notifications/initialized":
+                    continue
+
+                if method == "notifications/cancelled":
+                    req_id = params.get("requestId") if isinstance(params, dict) else None
+                    if req_id is not None and _is_valid_rpc_id(req_id):
+                        with _inflight_lock:
+                            st = _inflight.get(req_id)
+                            if st is None:
+                                _early_cancelled.append(req_id)
+                                if len(_early_cancelled) > 128:
+                                    del _early_cancelled[:64]
+                        if st is not None:
+                            st.cancel()
+                    continue
+
+                if method == "ping":
+                    if msg_id is not None:
+                        _emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+                    continue
+
+                if method == "tools/list":
+                    if msg_id is not None:
+                        _emit({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOL_DEFINITIONS}})
+                    continue
+
+                if method == "tools/call":
+                    # Never execute tools on notifications without a scalar request id.
+                    if msg_id is None:
+                        continue
+                    st = _RequestState(msg_id)
+                    with _inflight_lock:
+                        if msg_id in _early_cancelled:
+                            _early_cancelled.remove(msg_id)
+                            st.cancelled.set()
+                        else:
+                            _inflight[msg_id] = st
+                    if st.cancelled.is_set():
+                        continue
+                    fut = pool.submit(_handle_tool_call, msg_id, params, st)
+                    futures.add(fut)
+                    futures = {f for f in futures if not f.done()}
+                    continue
+
+                if msg_id is not None:
+                    _emit_error(msg_id, -32601, f"Method not found: {method}")
+        finally:
+            # Stdin closed or reader failed: cancel all in-flight calls immediately so
+            # nl-bus wait releases wait.lock and never acks mail into a dead pipe.
+            _cancel_all_inflight()
+            if futures:
+                concurrent.futures.wait(futures)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

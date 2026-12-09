@@ -50,6 +50,7 @@ class _BusState:
         self.dropped_send_ids: set[str] = set()
         self.dropped_poll_agents: set[str] = set()
         self.dropped_channel_post_ids: set[str] = set()
+        self.redelivered_ids: set[str] = set()
         self.acks: list[dict[str, Any]] = []
         self.device_auths: dict[str, dict[str, Any]] = {}
         self.heartbeats: list[dict[str, Any]] = []
@@ -452,8 +453,20 @@ class _BusState:
             self.acks.append(dict(body))
             aid = str(body.get("agent") or "")
             mid = str(body.get("id") or "")
+            popped = None
             if aid in self.in_flight:
-                self.in_flight[aid].pop(mid, None)
+                popped = self.in_flight[aid].pop(mid, None)
+            if (
+                popped is not None
+                and popped.get("message") == "__REDELIVER_ONCE__"
+                and mid
+                and mid not in self.redelivered_ids
+            ):
+                self.redelivered_ids.add(mid)
+                redeliv = dict(popped)
+                redeliv["lease"] = f"lease2_{mid}"
+                self.queues.setdefault(aid, []).append(redeliv)
+                self.cond.notify_all()
             return {"ok": True}
 
     def leave(self, body: dict[str, Any]) -> dict[str, Any]:
