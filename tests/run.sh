@@ -2803,6 +2803,168 @@ rm -rf "$HOOK_T"
 check "bus-unread-hook: fast-path {}, strict PreInvocationHookResult, debounce, allowlist/int head_seq, FIFO non-blocking, unwritable silent fail-open" \
   test "$HOOK_RES" = "OK"
 
+# ── nl-bus v0.9.1: macOS launchd user/<uid> fallback and dual-domain bootout ────────────────
+
+fresh_home
+mkdir -p "$T/stub-bin"
+LAUNCHCTL_LOG="$T/launchctl.log"
+: >"$LAUNCHCTL_LOG"
+cat >"$T/stub-bin/launchctl" <<'EOF'
+#!/usr/bin/env python3
+import os, re, sys
+
+log_path = os.environ["STUB_LAUNCHCTL_LOG"]
+mode = os.environ.get("STUB_LAUNCHCTL_MODE", "user_fallback")
+args = sys.argv[1:]
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\n")
+
+cmd = args[0] if args else ""
+target = args[1] if len(args) > 1 else ""
+
+if cmd == "bootout":
+    # Simulate gui/<uid> unavailable (rc 125) in headless mode and not-loaded (rc 113) otherwise
+    if mode in ("user_fallback", "both_fail") and target.startswith("gui/"):
+        sys.stderr.write("Boot-out failed: 125: Domain does not support specified action\n")
+        sys.exit(125)
+    sys.stderr.write("Boot-out failed: 113: Could not find specified service\n")
+    sys.exit(113)
+
+if cmd == "bootstrap":
+    plist_path = args[2] if len(args) > 2 else ""
+    plist_txt = open(plist_path, "r", encoding="utf-8").read() if plist_path else ""
+    has_bg = bool(re.search(r"<key>LimitLoadToSessionType</key>\s*<string>Background</string>", plist_txt))
+    if target.startswith("gui/"):
+        if mode in ("user_fallback", "both_fail"):
+            sys.stderr.write("Bootstrap failed: 125: Domain does not support specified action\n")
+            sys.exit(125)
+        if has_bg:
+            sys.stderr.write("Bootstrap failed: 5: Input/output error\n")
+            sys.exit(5)
+        sys.exit(0)
+    if target.startswith("user/"):
+        if mode == "both_fail":
+            sys.stderr.write("Bootstrap failed: 125: Domain does not support specified action\n")
+            sys.exit(125)
+        if not has_bg:
+            sys.stderr.write("Bootstrap failed: 5: Input/output error\n")
+            sys.exit(5)
+        sys.exit(0)
+
+sys.stderr.write(f"unexpected launchctl args: {args}\n")
+sys.exit(64)
+EOF
+chmod +x "$T/stub-bin/launchctl"
+
+run_nl_bus_launchd() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    "$NL_BUS" "$@"
+  else
+    python3 -c '
+import importlib.machinery, importlib.util, platform, sys
+nl_bus, argv = sys.argv[1], sys.argv[2:]
+platform.system = lambda: "Darwin"
+loader = importlib.machinery.SourceFileLoader("nl_bus_launchd_test", nl_bus)
+spec = importlib.util.spec_from_loader("nl_bus_launchd_test", loader)
+mod = importlib.util.module_from_spec(spec)
+mod.__file__ = nl_bus
+loader.exec_module(mod)
+sys.exit(mod.main(argv))
+' "$NL_BUS" "$@"
+  fi
+}
+
+UID_NOW=$(id -u)
+PLIST_PATH="$HOME/Library/LaunchAgents/org.nonlocally.nl-bus-daemon.plist"
+
+# 1) --dry-run is 100% side-effect-free (no launchctl calls, no plist written)
+LD_DRY=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="user_fallback" \
+  run_nl_bus_launchd daemon install --dry-run --json)
+check "nl-bus: daemon install --dry-run (launchd) is 100% side-effect-free" \
+  python3 -c '
+import json, os, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["dry_run"] is True and d["manager"] == "launchd", d
+assert not os.path.exists(sys.argv[2]), "plist should not exist after --dry-run"
+assert open(sys.argv[3]).read() == "", "launchctl should not be invoked during --dry-run"
+' "$LD_DRY" "$PLIST_PATH" "$LAUNCHCTL_LOG"
+
+# 2) Headless SSH/tmux fallback: gui/<uid> rc 125 -> rewrites with Background session -> user/<uid> rc 0
+LD_INST=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="user_fallback" \
+  run_nl_bus_launchd daemon install --json)
+LD_INST_RC=$?
+check "nl-bus: daemon install falls back from gui/<uid> (rc 125) to user/<uid> with Background session and dual bootout" \
+  python3 -c '
+import json, plistlib, shutil, subprocess, sys
+d = json.loads(sys.argv[1])
+rc, uid, plist_p, log_p = int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+calls = [l.strip() for l in open(log_p) if l.strip()]
+plist_bytes = open(plist_p, "rb").read()
+plist_txt = plist_bytes.decode("utf-8")
+parsed = plistlib.loads(plist_bytes)
+if shutil.which("plutil"):
+    subprocess.check_call(["plutil", "-lint", plist_p], stdout=subprocess.DEVNULL)
+assert rc == 0 and d["ok"] is True and d["loaded"] is True and d["domain"] == f"user/{uid}", (rc, d)
+assert "managed-by: nonlocally/agent-plugins nl-bus-daemon" in plist_txt, plist_txt
+assert parsed["Label"] == "org.nonlocally.nl-bus-daemon", parsed
+assert parsed.get("LimitLoadToSessionType") == "Background", parsed
+assert calls == [
+    f"bootout gui/{uid}/org.nonlocally.nl-bus-daemon",
+    f"bootout user/{uid}/org.nonlocally.nl-bus-daemon",
+    f"bootstrap gui/{uid} {plist_p}",
+    f"bootstrap user/{uid} {plist_p}",
+], calls
+' "$LD_INST" "$LD_INST_RC" "$UID_NOW" "$PLIST_PATH" "$LAUNCHCTL_LOG"
+
+# 3) uninstall --dry-run is side-effect-free; live uninstall boots out BOTH gui/<uid> and user/<uid> and removes plist
+: >"$LAUNCHCTL_LOG"
+LD_UDRY=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="user_fallback" \
+  run_nl_bus_launchd daemon uninstall --dry-run --json)
+LD_UNINST=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="user_fallback" \
+  run_nl_bus_launchd daemon uninstall --json)
+LD_UNINST_RC=$?
+check "nl-bus: daemon uninstall boots out both gui/<uid> and user/<uid> (keeping --dry-run side-effect-free) and removes plist" \
+  python3 -c '
+import json, os, sys
+udry, uninst = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+rc, uid, plist_p, log_p = int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
+calls = [l.strip() for l in open(log_p) if l.strip()]
+assert udry["ok"] is True and udry["dry_run"] is True and udry["existed"] is True and udry["removed"] is False, udry
+assert rc == 0 and uninst["ok"] is True and uninst["existed"] is True and uninst["removed"] is True, (rc, uninst)
+assert not os.path.exists(plist_p), "plist must be removed after uninstall"
+assert calls == [
+    f"bootout gui/{uid}/org.nonlocally.nl-bus-daemon",
+    f"bootout user/{uid}/org.nonlocally.nl-bus-daemon",
+], calls
+' "$LD_UDRY" "$LD_UNINST" "$LD_UNINST_RC" "$UID_NOW" "$PLIST_PATH" "$LAUNCHCTL_LOG"
+
+# 4) Console login happy path (gui/<uid> succeeds) + both-domains-fail reporting
+: >"$LAUNCHCTL_LOG"
+LD_GUI=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="gui_ok" \
+  run_nl_bus_launchd daemon install --json)
+GUI_PLIST_TXT=$(cat "$PLIST_PATH")
+GUI_CALLS=$(cat "$LAUNCHCTL_LOG")
+: >"$LAUNCHCTL_LOG"
+LD_BOTH_FAIL=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="both_fail" \
+  run_nl_bus_launchd daemon install --json)
+check "nl-bus: daemon install uses gui/<uid> when available (no Background limit) and reports both errors if gui and user fail" \
+  python3 -c '
+import json, sys
+gui_d, gui_plist, gui_calls_raw, fail_d, uid, plist_p = (
+    json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5], sys.argv[6]
+)
+gui_calls = [l.strip() for l in gui_calls_raw.splitlines() if l.strip()]
+assert gui_d["ok"] is True and gui_d["loaded"] is True and gui_d["domain"] == f"gui/{uid}", gui_d
+assert "LimitLoadToSessionType" not in gui_plist, gui_plist
+assert gui_calls == [
+    f"bootout gui/{uid}/org.nonlocally.nl-bus-daemon",
+    f"bootout user/{uid}/org.nonlocally.nl-bus-daemon",
+    f"bootstrap gui/{uid} {plist_p}",
+], gui_calls
+assert fail_d["ok"] is True and fail_d["loaded"] is False and "domain" not in fail_d, fail_d
+assert f"gui/{uid}:" in fail_d.get("note", "") and f"user/{uid}:" in fail_d.get("note", ""), fail_d
+' "$LD_GUI" "$GUI_PLIST_TXT" "$GUI_CALLS" "$LD_BOTH_FAIL" "$UID_NOW" "$PLIST_PATH"
+
 # ── install.sh: new --api-key-stdin and ~/.local/bin shims ───────────────────────────────────
 
 fresh_home

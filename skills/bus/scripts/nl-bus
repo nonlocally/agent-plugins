@@ -37,7 +37,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_HOSTED_HUB = "https://bus.nonlocally.org"
 MAX_INVITE_BYTES = 8192
@@ -5652,7 +5652,7 @@ def _cmd_daemon_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _daemon_service_spec() -> tuple[str, Path, str]:
+def _daemon_service_spec(*, launchd_session_type: str | None = None) -> tuple[str, Path, str]:
     sys_name = platform.system()
     bin_dir = Path(os.environ.get("XDG_BIN_HOME", "").strip() or (Path.home() / ".local" / "bin"))
     shim_path = bin_dir / "nl-bus"
@@ -5678,6 +5678,12 @@ def _daemon_service_spec() -> tuple[str, Path, str]:
                 f"    <key>{esc(k)}</key>\n    <string>{esc(v)}</string>" for k, v in env_vars.items()
             )
             env_block = f"  <key>EnvironmentVariables</key>\n  <dict>\n{env_entries}\n  </dict>\n"
+        session_block = ""
+        if launchd_session_type:
+            session_block = (
+                "  <key>LimitLoadToSessionType</key>\n"
+                f"  <string>{esc(launchd_session_type)}</string>\n"
+            )
         content = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             f"<!-- {DAEMON_MANAGED_MARKER} -->\n"
@@ -5687,6 +5693,7 @@ def _daemon_service_spec() -> tuple[str, Path, str]:
             "<dict>\n"
             "  <key>Label</key>\n"
             f"  <string>{esc(LAUNCHD_LABEL)}</string>\n"
+            f"{session_block}"
             "  <key>ProgramArguments</key>\n"
             "  <array>\n"
             f"{prog_lines}\n"
@@ -5730,6 +5737,31 @@ def _daemon_service_spec() -> tuple[str, Path, str]:
     return "systemd", svc_path, content
 
 
+def _write_service_file(svc_path: Path, content: str) -> None:
+    if svc_path.parent.is_symlink():
+        raise BusCliError(f"refusing symlinked service directory {svc_path.parent}", code="unsafe_state")
+    svc_path.parent.mkdir(parents=True, exist_ok=True)
+    if svc_path.parent.is_symlink():
+        raise BusCliError(f"refusing symlinked service directory {svc_path.parent}", code="unsafe_state")
+    if svc_path.is_symlink():
+        raise BusCliError(f"refusing symlinked service file {svc_path}", code="unsafe_state")
+    tmp = svc_path.with_name(f".{svc_path.name}.new.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    fd = _safe_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, svc_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _cmd_daemon_install(args: argparse.Namespace) -> int:
     manager, svc_path, content = _daemon_service_spec()
     dry_run = bool(args.dry_run)
@@ -5759,38 +5791,45 @@ def _cmd_daemon_install(args: argparse.Namespace) -> int:
                 code="unmanaged_service",
             )
 
-    svc_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = svc_path.with_name(f".{svc_path.name}.new.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    fd = _safe_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, svc_path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    _write_service_file(svc_path, content)
 
     loaded = False
+    domain: str | None = None
     note = ""
     if manager == "launchd" and shutil.which("launchctl"):
         uid = os.getuid() if hasattr(os, "getuid") else 0
-        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(svc_path)], capture_output=True)
+        gui_domain = f"gui/{uid}"
+        user_domain = f"user/{uid}"
+        for dom in (gui_domain, user_domain):
+            subprocess.run(["launchctl", "bootout", f"{dom}/{LAUNCHD_LABEL}"], capture_output=True)
         if _daemon_is_running()[0]:
             _stop_daemon(timeout_s=10.0)
-        proc = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(svc_path)], capture_output=True, text=True)
+        proc = subprocess.run(
+            ["launchctl", "bootstrap", gui_domain, str(svc_path)],
+            capture_output=True,
+            text=True,
+        )
         if proc.returncode == 0:
             loaded = True
+            domain = gui_domain
         else:
-            proc2 = subprocess.run(["launchctl", "load", "-w", str(svc_path)], capture_output=True, text=True)
-            loaded = proc2.returncode == 0
-            if not loaded:
-                note = (proc.stderr or proc2.stderr or "").strip()
+            # Headless SSH/tmux sessions lack the Aqua gui/<uid> domain (often rc 125).
+            # user/<uid> runs in the Background session and requires LimitLoadToSessionType=Background
+            # on macOS (otherwise launchctl bootstrap rejects an Aqua-default plist with rc 5).
+            _, _, user_content = _daemon_service_spec(launchd_session_type="Background")
+            _write_service_file(svc_path, user_content)
+            proc_user = subprocess.run(
+                ["launchctl", "bootstrap", user_domain, str(svc_path)],
+                capture_output=True,
+                text=True,
+            )
+            if proc_user.returncode == 0:
+                loaded = True
+                domain = user_domain
+            else:
+                gui_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                user_err = (proc_user.stderr or proc_user.stdout or f"exit {proc_user.returncode}").strip()
+                note = f"{gui_domain}: {gui_err}; {user_domain}: {user_err}"
     elif manager == "systemd" and shutil.which("systemctl"):
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
         subprocess.run(["systemctl", "--user", "stop", SYSTEMD_UNIT_NAME], capture_output=True)
@@ -5814,12 +5853,14 @@ def _cmd_daemon_install(args: argparse.Namespace) -> int:
         "manager": manager,
         "path": str(svc_path),
         "loaded": loaded,
+        **({"domain": domain} if domain else {}),
         **({"note": note} if note else {}),
     }
     if args.json:
         _print_json(out)
     else:
-        print(f"Installed {manager} service at {svc_path} (loaded={str(loaded).lower()}).")
+        dom_str = f", domain={domain}" if domain else ""
+        print(f"Installed {manager} service at {svc_path} (loaded={str(loaded).lower()}{dom_str}).")
         if note:
             print(f"  note: {note}", file=sys.stderr)
     return 0
@@ -5872,7 +5913,8 @@ def _cmd_daemon_uninstall(args: argparse.Namespace) -> int:
 
     if manager == "launchd" and shutil.which("launchctl"):
         uid = os.getuid() if hasattr(os, "getuid") else 0
-        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(svc_path)], capture_output=True)
+        for dom in (f"gui/{uid}", f"user/{uid}"):
+            subprocess.run(["launchctl", "bootout", f"{dom}/{LAUNCHD_LABEL}"], capture_output=True)
     elif manager == "systemd" and shutil.which("systemctl"):
         subprocess.run(["systemctl", "--user", "disable", "--now", SYSTEMD_UNIT_NAME], capture_output=True)
 
