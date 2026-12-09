@@ -882,7 +882,7 @@ TO_STATUS=$?
 check "nl-bus: send --wait exits 2 with timed_out=true when no reply arrives" \
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert int(sys.argv[2])==2 and d["ok"] is False and d["timed_out"] is True' "$T/timeout.json" "$TO_STATUS"
 # Drain beta's queued messages before allow-from tests
-"$NL_BUS" listen --agent "$BETA_ID" --timeout 1 --json >/dev/null
+"$NL_BUS" listen --agent "$BETA_ID" --timeout 1 --drain --json >/dev/null
 
 # --allow-from blocks disallowed sender AND missing sender.user (G10b)
 ANON_JSON=$("$NL_BUS" register --bus general --name anon-sender --direct --json)
@@ -938,9 +938,9 @@ check "nl-bus: --stdin enforces 32 KiB MAX_MESSAGE cap before reading unbounded 
 check "nl-bus: warns on trailing --json after -- without stripping it from the message" \
   bash -c 'grep -q "warning: trailing" "$1"' _ "$T/trail.err"
 
-# 3. --drain coalesces all queued messages in one wake + verifies trailing --json stayed intact + wait_ms <= 11000
+# 3. --drain passes max_per_target=16 to coalesce all queued messages in ONE poll + preserves trailing --json + wait_ms <= 11000
 DRAIN_OUT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 3 --drain --json)
-check "nl-bus: listen --drain returns all queued messages in one wake and preserves trailing --json" \
+check "nl-bus: listen --drain passes max_per_target=16, returns all queued messages in one wake, preserves trailing --json" \
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
@@ -950,9 +950,10 @@ assert "keep trailing --json" in bodies, bodies
 lines = [json.loads(l) for l in open(sys.argv[2])]
 polls = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "poll_device"]
 assert all((p.get("wait_ms") or 0) <= 11000 for p in polls), polls
+assert any((p.get("max_per_target") or 1) == 16 for p in polls), polls
 ' "$DRAIN_OUT" "$MOCK_BUS_LOG"
 
-# 4. Single-consumer per-(hub, agent) lock + --takeover + --timeout 0 indefinite wait
+# 4. Single-consumer per-(hub, agent) lock + B1 send --wait fails BEFORE sending + --takeover + --timeout 0
 "$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 0 --json >"$T/lock1.out" 2>"$T/lock1.err" &
 LOCK1_PID=$!
 sleep 0.4
@@ -960,6 +961,13 @@ LOCK2_OUT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 2 --json 2>"$T/loc
 LOCK2_RC=$?
 check "nl-bus: second concurrent consumer on same (hub,agent) fails with already_listening and holder pid" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==1 and d["code"]=="already_listening" and isinstance(d.get("pid"), int)' "$LOCK2_OUT" "$LOCK2_RC"
+
+BEFORE_SENDS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="send"))' "$MOCK_BUS_LOG")
+SW_LOCK_OUT=$("$NL_BUS" send "$RES_ID" --from "$RES_BETA_ID" --wait 3 --json -m "must not deliver while locked" 2>"$T/sw_lock.err")
+SW_LOCK_RC=$?
+AFTER_SENDS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="send"))' "$MOCK_BUS_LOG")
+check "nl-bus: send --wait checks consumer lock BEFORE sending (never delivers then fails already_listening)" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==1 and d["code"]=="already_listening" and int(sys.argv[3])==int(sys.argv[4])' "$SW_LOCK_OUT" "$SW_LOCK_RC" "$BEFORE_SENDS" "$AFTER_SENDS"
 
 "$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 3 --takeover --json >"$T/lock3.out" 2>"$T/lock3.err" &
 LOCK3_PID=$!
@@ -970,6 +978,33 @@ LOCK3_RC=$?
 wait "$LOCK1_PID" 2>/dev/null || true
 check "nl-bus: listen --takeover replaces prior holder and receives subsequent message" \
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert int(sys.argv[2])==0 and d["messages"][0]["message"]=="after takeover"' "$T/lock3.out" "$LOCK3_RC"
+
+# 4b. B3: orphaned listen --timeout 0 exits when parent exits (and refuses ppid=1 without --no-parent-check)
+ORPHAN_RC=$(python3 -c '
+import os, subprocess, sys, time
+# Fork a short-lived child that starts nl-bus listen --timeout 0 in background and immediately exits (reparenting to ppid=1)
+pid = os.fork()
+if pid == 0:
+    p = subprocess.Popen([sys.argv[1], "listen", "--agent", sys.argv[2], "--timeout", "0", "--json"], stdout=open(sys.argv[3], "w"), stderr=open(sys.argv[4], "w"))
+    open(sys.argv[5], "w").write(str(p.pid))
+    os._exit(0)
+os.waitpid(pid, 0)
+time.sleep(0.4)
+child_pid = int(open(sys.argv[5]).read().strip())
+# Poll up to 2s for orphan to notice ppid==1 / reparenting and exit
+deadline = time.monotonic() + 2.0
+alive = True
+while time.monotonic() < deadline:
+    try:
+        os.kill(child_pid, 0)
+        time.sleep(0.1)
+    except ProcessLookupError:
+        alive = False
+        break
+print("0" if not alive else "1")
+' "$NL_BUS" "$RES_BETA_ID" "$T/orphan.out" "$T/orphan.err" "$T/orphan.pid")
+check "nl-bus: listen --timeout 0 refuses/exits when parent dies (reparented to ppid=1) unless --no-parent-check" \
+  test "$ORPHAN_RC" -eq 0
 
 # 5. watch --jsonl: print-then-ack (closed stdout pipe MUST NOT ack!) + normal delivery acks
 "$NL_BUS" send "$RES_BETA_ID" --from "$RES_ID" --json -m "watch-broken-pipe-msg" >/dev/null
@@ -1044,8 +1079,9 @@ check "nl-bus: queue create/put/list/claim/extend/ack round-trip works" \
 "$NL_BUS" queue cancel --bus research --queue jobs --tag ct-2 --json >/dev/null 2>&1
 check "nl-bus: queue cancel refuses broad --tag selector without --yes" test $? -ne 0
 Q_CAN=$("$NL_BUS" queue cancel --bus research --queue jobs --tag ct-2 --yes --json)
-check "nl-bus: queue cancel executes broad selector with --yes and reports cancelled count" \
-  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["cancelled"]==1' "$Q_CAN"
+Q_CAN_TXT=$("$NL_BUS" queue cancel --bus research --queue jobs --tag ct-2 --yes)
+check "nl-bus: queue cancel executes broad selector with --yes and prints clean integer count in text mode" \
+  bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] is True and d[\"cancelled_count\"]==1 and len(d[\"cancelled\"])==1" "$1" && grep -q "^Cancelled 0 item(s)" <<<"$2"' _ "$Q_CAN" "$Q_CAN_TXT"
 
 # leave + retire
 out=$("$NL_BUS" leave --agent "$ALPHA_ID" --bus general --json)

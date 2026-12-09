@@ -231,6 +231,7 @@ class _BusState:
     def poll_device(self, body: dict[str, Any], *, is_disconnected: Any = None) -> dict[str, Any]:
         agents = [a for a in (body.get("agents") or []) if isinstance(a, str)]
         wait_ms = body.get("wait_ms")
+        max_per_target = int(body.get("max_per_target") or 1)
         deadline = time.monotonic() + (min(float(wait_ms) / 1000.0, 25.0) if isinstance(wait_ms, (int, float)) else 0.0)
         with self.cond:
             while True:
@@ -240,8 +241,9 @@ class _BusState:
                 for aid in agents:
                     q = self.queues.get(aid)
                     if q:
-                        out.extend(q)
-                        q.clear()
+                        take = q[:max_per_target]
+                        del q[:max_per_target]
+                        out.extend(take)
                 if out:
                     return {"ok": True, "messages": out}
                 remaining = deadline - time.monotonic()
@@ -456,8 +458,7 @@ class _BusState:
         gkeys = set(body.get("group_keys") or [])
         akeys = set(body.get("affinity_keys") or [])
         cids = set(body.get("client_item_ids") or [])
-        c_ready = 0
-        c_claimed = 0
+        cancelled_items = []
         for it in q["items"]:
             if it["state"] not in ("ready", "claimed"):
                 continue
@@ -468,19 +469,17 @@ class _BusState:
                 or (it.get("group_key") in gkeys)
                 or (it.get("affinity_key") in akeys)
             ):
-                if it["state"] == "ready":
-                    c_ready += 1
-                else:
-                    c_claimed += 1
                 it["state"] = "cancelled"
                 it["body"] = None
+                cancelled_items.append({"id": it["id"], "client_item_id": it.get("client_item_id")})
         return 200, {
             "ok": True,
+            "bus": q["bus"],
             "queue_id": q["id"],
             "queue": q["name"],
-            "cancelled": c_ready + c_claimed,
-            "cancelled_ready": c_ready,
-            "cancelled_claimed": c_claimed,
+            "cancelled_count": len(cancelled_items),
+            "has_more": False,
+            "cancelled": cancelled_items,
         }
 
     def queue_set_metadata(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:

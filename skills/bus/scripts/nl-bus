@@ -13,6 +13,7 @@ import json
 import math
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -44,6 +45,8 @@ HTTP_TIMEOUT = 15.0
 LONG_POLL_HTTP_TIMEOUT = 20.0
 MAX_TRANSIENT_RETRIES = 3
 AGENT_ID_RE = re.compile(r"a_[0-9a-f]{32}")
+CLIENT_MSG_ID_RE = re.compile(r"m_[0-9a-f]{32}")
+MAX_POLL_PER_TARGET = 16
 TRANSIENT_STATUSES = frozenset((502, 503, 504))
 TRANSIENT_CODES = frozenset(("unreachable", "timeout", "unavailable"))
 
@@ -997,8 +1000,67 @@ def _read_lock_holder_pid(fd: int) -> int | None:
         return None
 
 
+def _is_nl_bus_process(pid: int) -> bool:
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode != 0:
+            return False
+        cmd = (proc.stdout or "").strip()
+        return "nl-bus" in cmd
+    except Exception:
+        return False
+
+
+def _ensure_parent_alive_at_start(start_ppid: int, *, no_parent_check: bool) -> None:
+    if not no_parent_check and start_ppid <= 1:
+        raise BusCliError(
+            "parent process is already init/launchd (ppid=1); refusing to run an orphaned listener "
+            "(pass --no-parent-check explicitly for intentionally detached listeners)",
+            code="orphaned_parent",
+        )
+
+
+def _backoff_sleep(attempt: int, deadline: float | None) -> None:
+    base = min(30.0, 0.5 * (2 ** max(0, min(attempt - 1, 8))))
+    delay = base * random.uniform(0.75, 1.25)
+    if deadline is not None:
+        delay = min(delay, max(0.05, deadline - time.monotonic()))
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _v1_call_idempotent(
+    url: str,
+    token: str | None,
+    op: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = HTTP_TIMEOUT,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    for attempt in range(MAX_TRANSIENT_RETRIES + 1):
+        try:
+            return _v1_call(url, token, op, payload, timeout=timeout)
+        except BusCliError as exc:
+            if attempt < MAX_TRANSIENT_RETRIES and _is_transient_error(exc):
+                _backoff_sleep(attempt + 1, None)
+                continue
+            raise
+    raise AssertionError("unreachable")
+
+
 @contextlib.contextmanager
-def _consumer_lock(hub_url: str, agent_id: str, *, takeover: bool = False) -> Iterator[None]:
+def _consumer_lock(
+    hub_url: str,
+    agent_id: str,
+    *,
+    takeover: bool = False,
+    waiting_for_reply: bool = False,
+) -> Iterator[None]:
     _bus_dir(create=True)
     sdir = _sessions_dir()
     sdir.mkdir(parents=True, exist_ok=True)
@@ -1018,33 +1080,54 @@ def _consumer_lock(hub_url: str, agent_id: str, *, takeover: bool = False) -> It
             acquired = True
         except BlockingIOError:
             holder_pid = _read_lock_holder_pid(fd)
+            if holder_pid is None:
+                time.sleep(0.05)
+                holder_pid = _read_lock_holder_pid(fd)
             if not takeover:
                 pid_part = f" (pid {holder_pid})" if holder_pid else ""
-                raise BusCliError(
-                    f"another nl-bus consumer{pid_part} is already polling {agent_id} on {hub_url}; "
-                    "pass --takeover to replace it",
-                    code="already_listening",
-                    extra={"pid": holder_pid},
-                ) from None
+                if waiting_for_reply:
+                    msg = (
+                        f"another nl-bus consumer{pid_part} is already polling {agent_id} on {hub_url}; "
+                        "refusing to send --wait (send without --wait and receive the reply on the running consumer)"
+                    )
+                else:
+                    msg = (
+                        f"another nl-bus consumer{pid_part} is already polling {agent_id} on {hub_url}; "
+                        "pass --takeover to replace it"
+                    )
+                raise BusCliError(msg, code="already_listening", extra={"pid": holder_pid}) from None
             if holder_pid and holder_pid != os.getpid():
-                try:
-                    os.kill(holder_pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    raise BusCliError(
-                        f"cannot take over consumer pid {holder_pid} for {agent_id} (permission denied)",
-                        code="already_listening",
-                        extra={"pid": holder_pid},
-                    ) from None
-            wait_until = time.monotonic() + 2.5
-            while time.monotonic() < wait_until:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                    break
-                except BlockingIOError:
-                    time.sleep(0.05)
+                if not _is_nl_bus_process(holder_pid):
+                    # Re-try lock once in case the old holder just exited and PID was recycled
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                    except BlockingIOError:
+                        raise BusCliError(
+                            f"refusing to signal pid {holder_pid} for {agent_id} (command line is not nl-bus)",
+                            code="already_listening",
+                            extra={"pid": holder_pid},
+                        ) from None
+                else:
+                    try:
+                        os.kill(holder_pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        raise BusCliError(
+                            f"cannot take over consumer pid {holder_pid} for {agent_id} (permission denied)",
+                            code="already_listening",
+                            extra={"pid": holder_pid},
+                        ) from None
+            if not acquired:
+                wait_until = time.monotonic() + 2.5
+                while time.monotonic() < wait_until:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except BlockingIOError:
+                        time.sleep(0.05)
             if not acquired:
                 holder_pid = _read_lock_holder_pid(fd)
                 raise BusCliError(
@@ -1199,8 +1282,11 @@ def _poll_once(
     *,
     use_v11: bool,
     wait_ms: int | None,
+    max_per_target: int = 1,
 ) -> tuple[list[dict[str, Any]], bool]:
     payload: dict[str, Any] = {"agents": [agent_id]}
+    if max_per_target > 1:
+        payload["max_per_target"] = min(MAX_POLL_PER_TARGET, int(max_per_target))
     timeout = HTTP_TIMEOUT
     if use_v11 and wait_ms is not None and wait_ms >= 1000:
         payload["wait_ms"] = min(LONG_POLL_MAX_MS, wait_ms)
@@ -1294,6 +1380,10 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     if not 0 <= batch_ms <= MAX_BATCH_MS:
         raise BusCliError(f"--batch-ms must be an integer from 0 to {MAX_BATCH_MS}", code="invalid_argument")
 
+    start_ppid = os.getppid()
+    no_parent_check = bool(getattr(args, "no_parent_check", False))
+    _ensure_parent_alive_at_start(start_ppid, no_parent_check=no_parent_check)
+
     conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
     allow_patterns = _parse_allow_from(args.allow_from)
     if not allow_patterns and sess and isinstance(sess.get("allow_from"), list):
@@ -1301,11 +1391,16 @@ def _cmd_listen(args: argparse.Namespace) -> int:
 
     use_v11 = bool(sess.get("protocol_1_1")) if sess else False
     deadline: float | None = None if raw_timeout == 0 else (time.monotonic() + max(0.5, raw_timeout))
+    want_multi = bool(args.drain or batch_ms > 0)
+    poll_max = MAX_POLL_PER_TARGET if want_multi else 1
     last_hb = 0.0
     transient_failures = 0
 
     with _consumer_lock(conn["url"], args.agent, takeover=bool(args.takeover)), _stop_on_sigterm():
         while True:
+            if not no_parent_check and os.getppid() != start_ppid:
+                return 0
+
             now_m = time.monotonic()
             if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
                 try:
@@ -1320,14 +1415,16 @@ def _cmd_listen(args: argparse.Namespace) -> int:
                         use_v11 = True
                     last_hb = time.monotonic()
                 except BusCliError as exc:
-                    if (
-                        _is_transient_error(exc)
-                        and transient_failures < MAX_TRANSIENT_RETRIES
-                        and (deadline is None or time.monotonic() < deadline)
+                    if _is_transient_error(exc) and (
+                        deadline is None or (transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline)
                     ):
                         transient_failures += 1
-                        sleep_cap = 2.0 if deadline is None else min(2.0, max(0.1, deadline - time.monotonic()))
-                        time.sleep(sleep_cap)
+                        if deadline is None:
+                            print(
+                                f"nl-bus: transient heartbeat error ({exc}); retrying with backoff",
+                                file=sys.stderr,
+                            )
+                        _backoff_sleep(transient_failures, deadline)
                         continue
                     raise
 
@@ -1339,40 +1436,67 @@ def _cmd_listen(args: argparse.Namespace) -> int:
             wait_ms = int(wait_window * 1000) if use_v11 else None
             did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
             try:
-                msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=wait_ms)
+                msgs, use_v11 = _poll_once(
+                    conn,
+                    args.agent,
+                    use_v11=use_v11,
+                    wait_ms=wait_ms,
+                    max_per_target=poll_max,
+                )
                 transient_failures = 0
             except BusCliError as exc:
-                if (
-                    _is_transient_error(exc)
-                    and transient_failures < MAX_TRANSIENT_RETRIES
-                    and (deadline is None or time.monotonic() < deadline)
+                if _is_transient_error(exc) and (
+                    deadline is None or (transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline)
                 ):
                     transient_failures += 1
-                    sleep_cap = 2.0 if deadline is None else min(2.0, max(0.1, deadline - time.monotonic()))
-                    time.sleep(sleep_cap)
+                    if deadline is None:
+                        print(
+                            f"nl-bus: transient poll error ({exc}); retrying with backoff",
+                            file=sys.stderr,
+                        )
+                    _backoff_sleep(transient_failures, deadline)
                     continue
                 raise
+
+            if not no_parent_check and os.getppid() != start_ppid:
+                return 0
 
             accepted = _filter_polled_envelopes(conn, args.agent, msgs, allow_patterns)
 
             if accepted:
-                if (args.drain or batch_ms > 0) and len(accepted) < MAX_DRAIN_MESSAGES:
-                    drain_until = time.monotonic() + (batch_ms / 1000.0) if batch_ms > 0 else None
-                    while len(accepted) < MAX_DRAIN_MESSAGES:
-                        try:
-                            more_msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=None)
-                        except BusCliError:
-                            break
-                        if more_msgs:
-                            more_acc = _filter_polled_envelopes(conn, args.agent, more_msgs, allow_patterns)
-                            accepted.extend(more_acc[: MAX_DRAIN_MESSAGES - len(accepted)])
-                            continue
-                        if drain_until is None:
-                            break
+                if batch_ms > 0 and len(accepted) < MAX_POLL_PER_TARGET:
+                    drain_until = time.monotonic() + (batch_ms / 1000.0)
+                    while True:
+                        if not no_parent_check and os.getppid() != start_ppid:
+                            return 0
                         left = drain_until - time.monotonic()
                         if left <= 0:
                             break
-                        time.sleep(min(0.08, left))
+                        time.sleep(min(0.1, left))
+                    if not no_parent_check and os.getppid() != start_ppid:
+                        return 0
+                    seen_ids = {str(e.get("id")) for e in accepted if e.get("id")}
+                    try:
+                        more_msgs, use_v11 = _poll_once(
+                            conn,
+                            args.agent,
+                            use_v11=use_v11,
+                            wait_ms=None,
+                            max_per_target=MAX_POLL_PER_TARGET,
+                        )
+                    except BusCliError:
+                        more_msgs = []
+                    if more_msgs:
+                        more_acc = _filter_polled_envelopes(conn, args.agent, more_msgs, allow_patterns)
+                        for item in more_acc:
+                            mid = str(item.get("id") or "")
+                            if mid and mid in seen_ids:
+                                continue
+                            if mid:
+                                seen_ids.add(mid)
+                            accepted.append(item)
+                            if len(accepted) >= MAX_POLL_PER_TARGET:
+                                break
 
                 # Print and flush BEFORE acking so a broken pipe never marks undelivered messages acked.
                 render_msgs: list[dict[str, Any]] = []
@@ -1394,7 +1518,13 @@ def _cmd_listen(args: argparse.Namespace) -> int:
                     return 141
 
                 if not args.no_ack:
-                    _ack_delivered(conn, args.agent, accepted)
+                    try:
+                        _ack_delivered(conn, args.agent, accepted)
+                    except BusCliError as exc:
+                        print(
+                            f"nl-bus: warning: ack failed after delivery ({exc}); lease will redeliver",
+                            file=sys.stderr,
+                        )
                 return 0
 
             if not did_long_poll:
@@ -1412,6 +1542,10 @@ def _cmd_listen(args: argparse.Namespace) -> int:
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
+    start_ppid = os.getppid()
+    no_parent_check = bool(args.no_parent_check)
+    _ensure_parent_alive_at_start(start_ppid, no_parent_check=no_parent_check)
+
     conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
     allow_patterns = _parse_allow_from(args.allow_from)
     if not allow_patterns and sess and isinstance(sess.get("allow_from"), list):
@@ -1419,13 +1553,12 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
     use_v11 = bool(sess.get("protocol_1_1")) if sess else False
     emit_jsonl = bool(args.jsonl or args.json)
-    start_ppid = os.getppid()
     last_hb = 0.0
     transient_failures = 0
 
     with _consumer_lock(conn["url"], args.agent, takeover=bool(args.takeover)), _stop_on_sigterm():
         while True:
-            if not args.no_parent_check and start_ppid > 1 and os.getppid() != start_ppid:
+            if not no_parent_check and os.getppid() != start_ppid:
                 return 0
 
             now_m = time.monotonic()
@@ -1442,23 +1575,40 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         use_v11 = True
                     last_hb = time.monotonic()
                 except BusCliError as exc:
-                    if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES:
+                    if _is_transient_error(exc):
                         transient_failures += 1
-                        time.sleep(min(2.0, 0.5 * transient_failures))
+                        print(
+                            f"nl-bus: transient heartbeat error ({exc}); retrying with backoff",
+                            file=sys.stderr,
+                        )
+                        _backoff_sleep(transient_failures, None)
                         continue
                     raise
 
             wait_ms = int(HEARTBEAT_INTERVAL * 1000) if use_v11 else None
             did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
             try:
-                msgs, use_v11 = _poll_once(conn, args.agent, use_v11=use_v11, wait_ms=wait_ms)
+                msgs, use_v11 = _poll_once(
+                    conn,
+                    args.agent,
+                    use_v11=use_v11,
+                    wait_ms=wait_ms,
+                    max_per_target=MAX_POLL_PER_TARGET,
+                )
                 transient_failures = 0
             except BusCliError as exc:
-                if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES:
+                if _is_transient_error(exc):
                     transient_failures += 1
-                    time.sleep(min(2.0, 0.5 * transient_failures))
+                    print(
+                        f"nl-bus: transient poll error ({exc}); retrying with backoff",
+                        file=sys.stderr,
+                    )
+                    _backoff_sleep(transient_failures, None)
                     continue
                 raise
+
+            if not no_parent_check and os.getppid() != start_ppid:
+                return 0
 
             accepted = _filter_polled_envelopes(conn, args.agent, msgs, allow_patterns)
             for env in accepted:
@@ -1480,7 +1630,13 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     return 0
 
                 if not args.no_ack:
-                    _ack_delivered(conn, args.agent, [env])
+                    try:
+                        _ack_delivered(conn, args.agent, [env])
+                    except BusCliError as exc:
+                        print(
+                            f"nl-bus: warning: ack failed for {_shown(env.get('id'))}: {exc} (lease will redeliver)",
+                            file=sys.stderr,
+                        )
 
             if not accepted and not did_long_poll:
                 time.sleep(0.25 if use_v11 else POLL_V10_INTERVAL)
@@ -1584,6 +1740,8 @@ def _cmd_send(args: argparse.Namespace) -> int:
     if len(targets) > 1:
         if float(args.wait or 0) > 0:
             raise BusCliError("--wait is only supported when sending to a single target", code="invalid_argument")
+        if getattr(args, "id", None):
+            raise BusCliError("--id is only supported when sending to a single target", code="invalid_argument")
         items = [
             {
                 "id": f"m_{uuid.uuid4().hex}",
@@ -1595,7 +1753,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
             for t in targets
         ]
         try:
-            res, _ = _v1_call(conn["url"], conn["token"], "send_batch", {"items": items})
+            res, _ = _v1_call_idempotent(conn["url"], conn["token"], "send_batch", {"items": items})
         except BusCliError as exc:
             if exc.code == "bad_op" or (exc.status == 400 and "unknown op" in str(exc).lower()):
                 raise BusCliError(
@@ -1634,16 +1792,22 @@ def _cmd_send(args: argparse.Namespace) -> int:
         return 0 if all_ok else 1
 
     target = targets[0]
-    client_msg_id = f"m_{uuid.uuid4().hex}"
-    sent, hdrs = _v1_call(
-        conn["url"],
-        conn["token"],
-        "send",
-        {"id": client_msg_id, "sender": args.sender, "target": target, "bus": bus_name, "message": message},
-    )
+    raw_id = getattr(args, "id", None)
+    if raw_id is not None:
+        if not isinstance(raw_id, str) or not CLIENT_MSG_ID_RE.fullmatch(raw_id):
+            raise BusCliError("--id must be m_ followed by 32 lowercase hex characters", code="invalid_argument")
+        client_msg_id = raw_id
+    else:
+        client_msg_id = f"m_{uuid.uuid4().hex}"
 
     wait_sec = float(args.wait or 0)
     if wait_sec <= 0:
+        sent, _ = _v1_call_idempotent(
+            conn["url"],
+            conn["token"],
+            "send",
+            {"id": client_msg_id, "sender": args.sender, "target": target, "bus": bus_name, "message": message},
+        )
         out = {"ok": True, "hub": conn["url"], **sent}
         if args.json:
             _print_json(out)
@@ -1654,16 +1818,23 @@ def _cmd_send(args: argparse.Namespace) -> int:
             )
         return 0
 
-    conv_id = sent.get("conversation_id")
-    sent_id = sent.get("id")
     allow_patterns = [str(p) for p in (sess.get("allow_from") or []) if isinstance(p, str)] if sess else []
-    use_v11 = _supports_v11(hdrs) or bool(sess.get("protocol_1_1") if sess else False)
-    deadline = time.monotonic() + wait_sec
     last_hb = 0.0
     transient_failures = 0
     other_messages: list[dict[str, Any]] = []
 
-    with _consumer_lock(conn["url"], args.sender, takeover=False), _stop_on_sigterm():
+    # Acquire the consumer lock BEFORE sending so send --wait never delivers then fails already_listening.
+    with _consumer_lock(conn["url"], args.sender, takeover=False, waiting_for_reply=True), _stop_on_sigterm():
+        sent, hdrs = _v1_call_idempotent(
+            conn["url"],
+            conn["token"],
+            "send",
+            {"id": client_msg_id, "sender": args.sender, "target": target, "bus": bus_name, "message": message},
+        )
+        conv_id = sent.get("conversation_id")
+        sent_id = sent.get("id")
+        use_v11 = _supports_v11(hdrs) or bool(sess.get("protocol_1_1") if sess else False)
+        deadline = time.monotonic() + wait_sec
         while True:
             now_m = time.monotonic()
             if now_m - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0.0:
@@ -1693,7 +1864,13 @@ def _cmd_send(args: argparse.Namespace) -> int:
             wait_ms = int(wait_window * 1000) if use_v11 else None
             did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
             try:
-                msgs, use_v11 = _poll_once(conn, args.sender, use_v11=use_v11, wait_ms=wait_ms)
+                msgs, use_v11 = _poll_once(
+                    conn,
+                    args.sender,
+                    use_v11=use_v11,
+                    wait_ms=wait_ms,
+                    max_per_target=MAX_POLL_PER_TARGET,
+                )
                 transient_failures = 0
             except BusCliError as exc:
                 if _is_transient_error(exc) and transient_failures < MAX_TRANSIENT_RETRIES and time.monotonic() < deadline:
@@ -2108,10 +2285,15 @@ def _cmd_queue(args: argparse.Namespace) -> int:
         if args.json:
             _print_json(out)
         else:
-            print(
-                f"Cancelled {res.get('cancelled', 0)} item(s) on [{args.bus}/{args.queue}] "
-                f"(ready={res.get('cancelled_ready', 0)}, claimed={res.get('cancelled_claimed', 0)})."
-            )
+            raw_cnt = res.get("cancelled_count")
+            if isinstance(raw_cnt, int):
+                cnt = raw_cnt
+            elif isinstance(res.get("cancelled"), list):
+                cnt = len(res["cancelled"])
+            else:
+                cnt = int(res.get("cancelled") or 0)
+            more_part = " (more remain)" if res.get("has_more") else ""
+            print(f"Cancelled {cnt} item(s) on [{args.bus}/{args.queue}]{more_part}.")
         return 0
 
     if action == "set-metadata":
@@ -2249,9 +2431,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lis = sub.add_parser("listen", help="Keep a direct/Antigravity agent Live and wait for incoming messages via v1.1 long-poll")
     p_lis.add_argument("--agent", required=True, help="Registered agent ID (a_...)")
     p_lis.add_argument("--timeout", type=float, default=300.0, help="Seconds to wait (default: 300; 0 = wait indefinitely)")
-    p_lis.add_argument("--drain", action="store_true", help="Drain all immediately queued messages in one wake")
+    p_lis.add_argument("--drain", action="store_true", help=f"Fetch up to {MAX_POLL_PER_TARGET} queued messages in one wake")
     p_lis.add_argument("--batch-ms", type=int, default=0, help=f"Coalesce simultaneous arrivals for up to N ms (0..{MAX_BATCH_MS})")
     p_lis.add_argument("--takeover", action="store_true", help="Terminate and replace an existing listener holding the same agent lock")
+    p_lis.add_argument("--no-parent-check", action="store_true", help="Allow detached execution and do not exit if the parent process dies")
     p_lis.add_argument("--allow-from", action="append", help="Only accept messages from broker-attested user/glob pattern")
     p_lis.add_argument("--no-ack", action="store_true", help="Leave leased messages unacknowledged for manual nl-bus ack")
     p_lis.add_argument("--hub", help="Target hub origin or 'local'")
@@ -2284,6 +2467,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_snd.add_argument("--to", action="append", help="Additional recipient(s) (repeatable or comma-separated; uses /v1 send_batch)")
     p_snd.add_argument("--bus", help="Bus name (inferred from --from session if omitted; never defaults to general)")
     p_snd.add_argument("--from", dest="sender", help="Sender agent ID (required for direct/Antigravity agents)")
+    p_snd.add_argument("--id", help="Optional idempotency message ID (m_<32hex>, single target only)")
     p_snd.add_argument("--wait", type=float, default=0.0, help="Wait up to N seconds for a reply in the same conversation")
     p_snd.add_argument("--hub", help="Target hub origin or 'local'")
     p_snd.add_argument("--json", action="store_true", help="Print JSON output (place before --)")
