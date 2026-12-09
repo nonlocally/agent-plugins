@@ -9,6 +9,7 @@ import contextlib
 import fcntl
 import fnmatch
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -287,6 +288,10 @@ def _v1_call(
         raise BusCliError(f"cannot reach {url}: {exc.reason}", code="unreachable") from None
     except TimeoutError:
         raise BusCliError(f"request to {url} timed out", code="timeout") from None
+    except (http.client.HTTPException, ConnectionError, OSError) as exc:
+        raise BusCliError(f"connection to {url} dropped: {exc}", code="unreachable") from None
+    except ValueError as exc:
+        raise BusCliError(f"hub returned invalid JSON: {exc}", code="bad_response") from None
 
 
 def _is_transient_error(exc: BusCliError) -> bool:

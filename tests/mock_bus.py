@@ -40,7 +40,10 @@ class _BusState:
         self.agents: dict[str, dict[str, Any]] = {}
         self.by_session_key: dict[str, str] = {}
         self.queues: dict[str, list[dict[str, Any]]] = {}
+        self.in_flight: dict[str, dict[str, dict[str, Any]]] = {}
         self.messages: dict[str, dict[str, Any]] = {}
+        self.dropped_send_ids: set[str] = set()
+        self.dropped_poll_agents: set[str] = set()
         self.acks: list[dict[str, Any]] = []
         self.device_auths: dict[str, dict[str, Any]] = {}
         self.heartbeats: list[dict[str, Any]] = []
@@ -174,6 +177,14 @@ class _BusState:
             if not target:
                 return 404, {"error": "unknown target", "code": "unknown_target"}
             mid = str(body.get("id") or f"m_{self.next_msg:032x}")
+            existing = self.messages.get(mid)
+            if existing is not None:
+                return 200, {
+                    "ok": True,
+                    "id": mid,
+                    "target": existing["target"],
+                    "conversation_id": existing["conversation_id"],
+                }
             self.next_msg += 1
             cid = f"c_{self.next_conv:032x}"
             self.next_conv += 1
@@ -240,9 +251,13 @@ class _BusState:
                 out: list[dict[str, Any]] = []
                 for aid in agents:
                     q = self.queues.get(aid)
-                    if q:
-                        take = q[:max_per_target]
-                        del q[:max_per_target]
+                    leased_map = self.in_flight.setdefault(aid, {})
+                    slots = max(0, max_per_target - len(leased_map))
+                    if q and slots > 0:
+                        take = q[:slots]
+                        del q[:slots]
+                        for item in take:
+                            leased_map[str(item["id"])] = item
                         out.extend(take)
                 if out:
                     return {"ok": True, "messages": out}
@@ -254,6 +269,10 @@ class _BusState:
     def ack(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.cond:
             self.acks.append(dict(body))
+            aid = str(body.get("agent") or "")
+            mid = str(body.get("id") or "")
+            if aid in self.in_flight:
+                self.in_flight[aid].pop(mid, None)
             return {"ok": True}
 
     def leave(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -645,6 +664,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, STATE.heartbeat(body))
         elif op == "send":
             status, payload = STATE.send(body)
+            mid = str(body.get("id") or "")
+            if status == 200 and body.get("message") == "__DROP_SEND_ONCE__" and mid not in STATE.dropped_send_ids:
+                STATE.dropped_send_ids.add(mid)
+                self.close_connection = True
+                return
             self._send_json(status, payload)
         elif op == "send_batch":
             status, payload = STATE.send_batch(body)
@@ -689,6 +713,13 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = STATE.reply(body)
             self._send_json(status, payload)
         elif op == "poll_device":
+            poll_agents = [a for a in (body.get("agents") or []) if isinstance(a, str)]
+            for aid in poll_agents:
+                agent_rec = STATE.agents.get(aid)
+                if agent_rec and agent_rec.get("name") == "drop-watch" and aid not in STATE.dropped_poll_agents:
+                    STATE.dropped_poll_agents.add(aid)
+                    self.close_connection = True
+                    return
             sock = self.connection
 
             def _disconnected() -> bool:

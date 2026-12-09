@@ -1031,6 +1031,40 @@ print(line)
 check "nl-bus: watch --jsonl emits NDJSON envelope and flushes cleanly" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["event"]=="message" and d["message"]["message"]=="watch-live-msg"' "$WATCH_LINE"
 
+# 5b. B5: dropped connections (RemoteDisconnected) retry cleanly with same client id on send and back off in watch
+DROP_W_JSON=$("$NL_BUS" register --bus research --name drop-watch --direct --json)
+DROP_W_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$DROP_W_JSON")
+DROP_SEND_OUT=$("$NL_BUS" send "$DROP_W_ID" --from "$RES_ID" --json -m "__DROP_SEND_ONCE__" 2>"$T/drop_send.err")
+DROP_SEND_RC=$?
+check "nl-bus: send retries dropped-after-commit connection with identical client id and no traceback" \
+  python3 -c '
+import json, re, sys
+assert int(sys.argv[2]) == 0, (sys.argv[2], sys.argv[1], open(sys.argv[3]).read())
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and re.fullmatch(r"m_[0-9a-f]{32}", d["id"]), d
+assert "Traceback" not in open(sys.argv[3]).read()
+lines = [json.loads(l) for l in open(sys.argv[4])]
+attempts = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "send" and json.loads(r["body"]).get("message") == "__DROP_SEND_ONCE__"]
+assert len(attempts) == 2 and attempts[0]["id"] == attempts[1]["id"] == d["id"], attempts
+' "$DROP_SEND_OUT" "$DROP_SEND_RC" "$T/drop_send.err" "$MOCK_BUS_LOG"
+
+DROP_WATCH_OUT=$(python3 -c '
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "watch", "--agent", sys.argv[2], "--jsonl"], stdout=subprocess.PIPE, stderr=open(sys.argv[3], "w"), text=True)
+line = p.stdout.readline().strip()
+p.terminate()
+p.wait(timeout=5)
+print(line)
+' "$NL_BUS" "$DROP_W_ID" "$T/drop_watch.err")
+check "nl-bus: watch recovers from mid-poll RemoteDisconnected without traceback and delivers message once" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+err = open(sys.argv[2]).read()
+assert d["event"] == "message" and d["message"]["message"] == "__DROP_SEND_ONCE__", d
+assert "Traceback" not in err and "retrying with backoff" in err, err
+' "$DROP_WATCH_OUT" "$T/drop_watch.err"
+
 # 6. One-shot heartbeat
 HB_OUT=$("$NL_BUS" heartbeat --agent "$RES_BETA_ID" --json)
 check "nl-bus: one-shot heartbeat succeeds" \
