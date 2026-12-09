@@ -2036,6 +2036,18 @@ assert arc == 1 and a["code"] == "ambiguous_mailbox", (arc, a)
 assert cur == 0, cur
 ' "$B2_WAIT_OUT" "$B2_WAIT_RC" "$B2_ACK_OUT" "$B2_ACK_RC" "$COM8_CUR_B2"
 
+COM8_LIS_OUT=$("$NL_BUS" listen --agent "$COM8_ID" --timeout 1 --json 2>"$T/com8_lis.err")
+COM8_LIS_RC=$?
+COM8_WAT_OUT=$("$NL_BUS" watch --agent "$COM8_ID" --jsonl 2>"$T/com8_wat.err")
+COM8_WAT_RC=$?
+check "nl-bus: listen/watch refuse com8-owned mailbox with mailbox_managed" \
+  python3 -c '
+import json, sys
+l_out, l_rc, w_out, w_rc = json.loads(sys.argv[1]), int(sys.argv[2]), json.loads(sys.argv[3]), int(sys.argv[4])
+assert l_rc == 1 and l_out["code"] == "mailbox_managed" and "com8 bus worker" in l_out["error"], (l_rc, l_out)
+assert w_rc == 1 and w_out["code"] == "mailbox_managed" and len(sys.argv[3].strip().splitlines()) == 1, (w_rc, w_out)
+' "$COM8_LIS_OUT" "$COM8_LIS_RC" "$COM8_WAT_OUT" "$COM8_WAT_RC"
+
 COM8_INB=$("$NL_BUS" inbox --agent "$COM8_ID" --json)
 COM8_ACK=$("$NL_BUS" ack --agent "$COM8_ID" --all --json)
 kill "$COM8_LOCK_PID" 2>/dev/null || true
@@ -2082,8 +2094,52 @@ assert rc1 == 1 and d1["code"] == "unsafe_state", (rc1, d1)
 assert rc2 == 1 and d2["code"] == "unsafe_state", (rc2, d2)
 ' "$SYM_OUT1" "$SYM_RC1" "$SYM_OUT2" "$SYM_RC2"
 
+# 4a. FIFO non-blocking refusal (meta.json FIFO fails fast with unsafe_state) & best-effort summary.json refresh (ack succeeds even if summary.json is a FIFO)
+FIFO_MB_RES=$(python3 -c '
+import json, os, subprocess, sys, tempfile, time
+nl_bus, hub, hhash, aid = sys.argv[1:5]
+with tempfile.TemporaryDirectory() as td:
+    env = dict(os.environ, COMM_STATE=td)
+    mroot = os.path.join(td, "bus", "mailboxes")
+    mdir = os.path.join(mroot, hhash, aid)
+    os.makedirs(mdir, mode=0o700, exist_ok=True)
+    # 1) FIFO at meta.json -> inbox fails fast (<1.5s) with unsafe_state, never hangs
+    meta_p = os.path.join(mdir, "meta.json")
+    os.mkfifo(meta_p)
+    t0 = time.monotonic()
+    p1 = subprocess.run([nl_bus, "inbox", "--agent", aid, "--json"], capture_output=True, text=True, env=env, timeout=2.5)
+    elapsed1 = time.monotonic() - t0
+    d1 = json.loads(p1.stdout)
+    assert p1.returncode == 1 and d1["code"] == "unsafe_state" and elapsed1 < 1.5, (p1.returncode, d1, elapsed1)
+    # 2) Valid mailbox + FIFO at summary.json -> ack still succeeds (rc=0) and advances cursor.json!
+    os.unlink(meta_p)
+    now = time.time()
+    row = {
+        "seq": 1, "received_at": now, "kind": "dm", "msg_id": "m_fifo0000000000000000000000000001",
+        "bus": "research", "hub": hub, "agent_id": aid, "conversation_id": "c_fifo_1",
+        "sender": {"id": "a_s", "name": "s", "user": "ada", "device": "d"},
+        "message": "fifo summary test", "verified_user": "ada", "verified_device_id": "d", "is_event_guest": False,
+    }
+    open(os.path.join(mdir, "inbox.jsonl"), "w").write(json.dumps(row, separators=(",", ":")) + "\n")
+    open(os.path.join(mdir, "cursor.json"), "w").write(json.dumps({"version": 1, "acked_seq": 0, "updated_at": now}) + "\n")
+    open(meta_p, "w").write(json.dumps({
+        "version": 1, "agent_id": aid, "hub": hub, "hub_hash": hhash, "bus": "research", "buses": ["research"],
+        "name": "fifo-bot", "owner": "nl-bus", "head_seq": 1, "acked_seq": 0, "unread_count": 1,
+        "unread_senders": ["s (ada)"], "channels_dirty": [], "updated_at": now,
+    }) + "\n")
+    os.mkfifo(os.path.join(mroot, "summary.json"))
+    p2 = subprocess.run([nl_bus, "ack", "--agent", aid, "--all", "--json"], capture_output=True, text=True, env=env, timeout=2.5)
+    d2 = json.loads(p2.stdout)
+    cur2 = json.load(open(os.path.join(mdir, "cursor.json")))
+    assert p2.returncode == 0 and d2["ok"] is True and d2["acked_seq"] == 1 and cur2["acked_seq"] == 1, (p2.returncode, d2, cur2, p2.stderr)
+    assert "warning: could not refresh mailboxes/summary.json" in p2.stderr, p2.stderr
+    print("OK")
+' "$NL_BUS" "$MOCK_BUS_URL" "$MB_HUB_HASH" "$COM8_ID")
+check "nl-bus: refuses FIFO at meta.json fast (unsafe_state) and keeps ack durable even when summary.json is a FIFO" \
+  test "$FIFO_MB_RES" = "OK"
+
 # 4b. O(1) dedup (recent_msg_ids in meta.json, omitted from summary.json) + atomic inbox compaction when >2000 lines and acked_seq > 0
-COMPACT_RES=$(python3 -c '
+COMPACT_RES=$(python3 -B -c '
 import importlib.machinery, importlib.util, json, os, sys, tempfile, time
 nl_bus_path, hub = sys.argv[1], sys.argv[2]
 loader = importlib.machinery.SourceFileLoader("nl_bus_mod", nl_bus_path)
@@ -2150,6 +2206,35 @@ assert key not in dregs, dregs
 assert key not in summ["agents"], summ
 assert stop_out["ok"] is True and stop_out["stopped"] is True and st_after["running"] is False, (stop_out, st_after)
 ' "$DREG_JSON" "$SUMMARY_JSON" "$DMN_STOP" "$DMN_ST_AFTER" "$MB_HUB_HASH" "$MB_ID"
+
+# 5b. wait on retired mailbox fails immediately with code="retired" (both already-retired and retired-while-waiting!)
+WAIT_RETIRED_RES=$(python3 -c '
+import json, subprocess, sys, time
+nl_bus, retired_id, retired_meta_p = sys.argv[1:4]
+# 1) Already-retired mailbox fails immediately with code="retired"
+meta = json.load(open(retired_meta_p))
+assert meta.get("retired") is True, meta
+t0 = time.monotonic()
+p1 = subprocess.run([nl_bus, "wait", "--agent", retired_id, "--timeout", "5", "--json"], capture_output=True, text=True, timeout=2.5)
+elapsed1 = time.monotonic() - t0
+d1 = json.loads(p1.stdout)
+assert p1.returncode == 1 and d1["code"] == "retired" and elapsed1 < 1.5, (p1.returncode, d1, elapsed1)
+
+# 2) Live waiter wakes immediately when another process retires its mailbox
+reg = json.loads(subprocess.check_output([nl_bus, "register", "--mailbox", "--no-start-daemon", "--bus", "research", "--name", "retire-live-bot", "--json"], text=True))
+live_id = reg["id"]
+p2 = subprocess.Popen([nl_bus, "wait", "--agent", live_id, "--timeout", "10", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+time.sleep(0.3)
+t1 = time.monotonic()
+subprocess.check_call([nl_bus, "retire", "--agent", live_id, "--json"], stdout=subprocess.DEVNULL)
+out2, err2 = p2.communicate(timeout=3.0)
+elapsed2 = time.monotonic() - t1
+d2 = json.loads(out2)
+assert p2.returncode == 1 and d2["code"] == "retired" and elapsed2 < 2.0, (p2.returncode, d2, elapsed2, err2)
+print("OK")
+' "$NL_BUS" "$MB_ID" "$MB_DIR/meta.json")
+check "nl-bus: wait fails immediately with code=retired on already-retired and live-retired mailboxes" \
+  test "$WAIT_RETIRED_RES" = "OK"
 
 # 6. scripts/bus-mcp JSON-RPC 2.0 protocol, all 14 tools, normal bus_wait ack, and cancel-before-ack safety!
 BUS_MCP_OUT=$(python3 -c '
@@ -2317,6 +2402,16 @@ try:
     send_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bus_ack", "arguments": {"all": True}}})
     r_noag_a = read_rpc()
     assert r_noag_a["result"].get("isError") is True, r_noag_a
+    # bus_ack requires explicit through / all: true / clear_channels: true (rejects omitted and all: False)
+    send_rpc({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "bus_ack", "arguments": {"agent": bot_id}}})
+    r_ack_empty = read_rpc()
+    assert r_ack_empty["result"].get("isError") is True and "through" in r_ack_empty["result"]["content"][0]["text"], r_ack_empty
+    send_rpc({"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {"name": "bus_ack", "arguments": {"agent": bot_id, "all": False}}})
+    r_ack_false = read_rpc()
+    assert r_ack_false["result"].get("isError") is True, r_ack_false
+    send_rpc({"jsonrpc": "2.0", "id": 33, "method": "tools/call", "params": {"name": "bus_ack", "arguments": {"agent": bot_id, "through": 1, "all": True}}})
+    r_ack_both = read_rpc()
+    assert r_ack_both["result"].get("isError") is True, r_ack_both
 
     # Hostile inputs: invalid UTF-8 bytes, unhashable object id, notification tools/call without id, lone surrogate, dash-prefixed --description
     send_raw(b"\xff\xfe\n")

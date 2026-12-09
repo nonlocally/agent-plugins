@@ -22,6 +22,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -73,6 +74,7 @@ DAEMON_MANAGED_MARKER = "managed-by: nonlocally/agent-plugins nl-bus-daemon"
 LAUNCHD_LABEL = "org.nonlocally.nl-bus-daemon"
 SYSTEMD_UNIT_NAME = "nl-bus-daemon.service"
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 TRANSIENT_STATUSES = frozenset((502, 503, 504))
 TRANSIENT_CODES = frozenset(("unreachable", "timeout", "unavailable"))
 
@@ -154,11 +156,21 @@ def _sessions_dir() -> Path:
 def _safe_open(path: Path, flags: int, mode: int = 0o600) -> int:
     _ensure_no_symlink(path, "state file")
     try:
-        return os.open(path, flags | _O_NOFOLLOW, mode)
+        fd = os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK, mode)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise BusCliError(f"refusing symlinked state file: {path.name}", code="unsafe_state") from None
+        if exc.errno == errno.ENXIO:
+            raise BusCliError(f"refusing non-regular state file (FIFO/device): {path.name}", code="unsafe_state") from None
         raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BusCliError(f"refusing non-regular state file: {path.name}", code="unsafe_state")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _safe_read_text(path: Path) -> str | None:
@@ -211,10 +223,7 @@ def _locked(name: str) -> Iterator[None]:
 
 
 def _read_json(path: Path, default: Any) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
+    return _safe_read_json(path, default)
 
 
 def _write_private_json(path: Path, value: Any, *, compact: bool = False) -> None:
@@ -224,6 +233,10 @@ def _write_private_json(path: Path, value: Any, *, compact: bool = False) -> Non
     if path.parent.is_symlink():
         raise BusCliError("refusing to write inside a symlinked state directory", code="unsafe_state")
     _ensure_no_symlink(path, "state file")
+    if os.path.lexists(path):
+        lst = os.lstat(path)
+        if not stat.S_ISREG(lst.st_mode):
+            raise BusCliError(f"refusing non-regular state file: {path.name}", code="unsafe_state")
     os.chmod(path.parent, 0o700)
     tmp = path.with_name(f".{path.name}.new.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     fd = _safe_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -457,8 +470,7 @@ def _native_com8_session() -> bool:
 
 
 def _session_path(agent_id: str) -> Path:
-    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
-        raise BusCliError("agent ids must be a_ followed by 32 lowercase hex characters", code="invalid_argument")
+    _validate_mailbox_agent_id(agent_id)
     return _sessions_dir() / f"{agent_id}.json"
 
 
@@ -1244,6 +1256,13 @@ def _cmd_register(args: argparse.Namespace) -> int:
 def _resolve_hub_for_agent(agent_id: str, explicit_hub: str | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     sess = _load_session_record(agent_id)
     hub_hint = explicit_hub or (sess.get("hub") if sess else None)
+    if not hub_hint and isinstance(agent_id, str) and MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
+        try:
+            mbs = _discover_mailboxes(agent_filter=agent_id)
+            if len(mbs) == 1 and isinstance(mbs[0]["meta"].get("hub"), str) and mbs[0]["meta"]["hub"]:
+                hub_hint = mbs[0]["meta"]["hub"]
+        except BusCliError:
+            pass
     return _get_connection(hub_hint), sess
 
 
@@ -1289,9 +1308,20 @@ def _is_nl_bus_process(pid: int) -> bool:
     return bool(cmd and "nl-bus" in cmd)
 
 
-def _is_bus_consumer_process(pid: int) -> bool:
+def _is_nl_bus_listener_process(pid: int) -> bool:
     cmd = _process_cmdline(pid)
-    return bool(cmd and ("nl-bus" in cmd or "com8" in cmd))
+    if not cmd or "nl-bus" not in cmd:
+        return False
+    tokens = cmd.split()
+    return ("daemon" not in tokens) and any(t in tokens for t in ("listen", "watch", "send"))
+
+
+def _is_bus_waiter_process(pid: int) -> bool:
+    cmd = _process_cmdline(pid)
+    if not cmd or not ("nl-bus" in cmd or "com8" in cmd):
+        return False
+    tokens = cmd.split()
+    return ("wait" in tokens) and ("daemon" not in tokens) and ("__worker" not in tokens)
 
 
 def _ensure_parent_alive_at_start(start_ppid: int, *, no_parent_check: bool) -> None:
@@ -1373,7 +1403,7 @@ def _consumer_lock(
     if lock_path.is_symlink():
         raise BusCliError(f"refusing symlinked consumer lock {lock_path.name}", code="unsafe_state")
 
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _safe_open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     acquired = False
     try:
         os.chmod(lock_path, 0o600)
@@ -1399,14 +1429,14 @@ def _consumer_lock(
                     )
                 raise BusCliError(msg, code="already_listening", extra={"pid": holder_pid}) from None
             if holder_pid and holder_pid != os.getpid():
-                if not _is_nl_bus_process(holder_pid):
+                if not _is_nl_bus_listener_process(holder_pid):
                     # Re-try lock once in case the old holder just exited and PID was recycled
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         acquired = True
                     except BlockingIOError:
                         raise BusCliError(
-                            f"refusing to signal pid {holder_pid} for {agent_id} (command line is not nl-bus)",
+                            f"refusing to signal pid {holder_pid} for {agent_id} (command line is not an nl-bus listener)",
                             code="already_listening",
                             extra={"pid": holder_pid},
                         ) from None
@@ -1655,8 +1685,7 @@ def _infer_single_session_bus(sess: dict[str, Any] | None) -> str | None:
 
 
 def _channel_cursors_path(hub_url: str, agent_id: str) -> Path:
-    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
-        raise BusCliError("agent ids must be a_ followed by 32 lowercase hex characters", code="invalid_argument")
+    _validate_mailbox_agent_id(agent_id)
     hub_hash = hashlib.sha256(hub_url.encode("utf-8")).hexdigest()[:16]
     return _sessions_dir() / f"channel-cursors-{hub_hash}-{agent_id}.json"
 
@@ -2094,9 +2123,11 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     _ensure_parent_alive_at_start(start_ppid, no_parent_check=no_parent_check)
 
     conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
-    if _is_daemon_managed_mailbox(conn["url"], args.agent):
+    mb_owner = _is_any_managed_mailbox(conn["url"], args.agent)
+    if mb_owner:
+        mgr = "com8 bus worker" if mb_owner == "com8" else "nl-bus daemon"
         raise BusCliError(
-            f"agent {args.agent} is managed by nl-bus daemon (mailbox mode); "
+            f"agent {args.agent} is managed by {mgr} (mailbox mode); "
             "use 'nl-bus wait' or 'nl-bus inbox' instead",
             code="mailbox_managed",
         )
@@ -2287,9 +2318,11 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     _ensure_parent_alive_at_start(start_ppid, no_parent_check=no_parent_check)
 
     conn, sess = _resolve_hub_for_agent(args.agent, args.hub)
-    if _is_daemon_managed_mailbox(conn["url"], args.agent):
+    mb_owner = _is_any_managed_mailbox(conn["url"], args.agent)
+    if mb_owner:
+        mgr = "com8 bus worker" if mb_owner == "com8" else "nl-bus daemon"
         raise BusCliError(
-            f"agent {args.agent} is managed by nl-bus daemon (mailbox mode); "
+            f"agent {args.agent} is managed by {mgr} (mailbox mode); "
             "use 'nl-bus wait' or 'nl-bus inbox' instead",
             code="mailbox_managed",
         )
@@ -2740,16 +2773,24 @@ def _cmd_send(args: argparse.Namespace) -> int:
             )
         return 0
 
-    if _is_daemon_managed_mailbox(conn["url"], args.sender):
-        return _send_wait_via_mailbox(
-            conn,
-            args.sender,
-            target=target,
-            bus_name=bus_name,
-            message=message,
-            client_msg_id=client_msg_id,
-            wait_sec=wait_sec,
-            as_json=bool(args.json),
+    mb_owner = _is_any_managed_mailbox(conn["url"], args.sender)
+    if mb_owner:
+        norm_sender_hub = _normalize_hub_origin(conn["url"])
+        sender_mdir = _mailboxes_root(create=False) / _hub_hash(norm_sender_hub) / args.sender
+        if mb_owner == "nl-bus" or (sender_mdir.is_dir() and not sender_mdir.is_symlink() and (sender_mdir / "meta.json").is_file()):
+            return _send_wait_via_mailbox(
+                conn,
+                args.sender,
+                target=target,
+                bus_name=bus_name,
+                message=message,
+                client_msg_id=client_msg_id,
+                wait_sec=wait_sec,
+                as_json=bool(args.json),
+            )
+        raise BusCliError(
+            f"agent {args.sender} is managed by com8 bus worker; send without --wait so com8 delivers the reply",
+            code="mailbox_managed",
         )
 
     allow_patterns = [str(p) for p in (sess.get("allow_from") or []) if isinstance(p, str)] if sess else []
@@ -3677,13 +3718,13 @@ def _wait_lock(
                     extra={"pid": holder_pid},
                 ) from None
             if holder_pid and holder_pid != os.getpid():
-                if not _is_bus_consumer_process(holder_pid):
+                if not _is_bus_waiter_process(holder_pid):
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         acquired = True
                     except BlockingIOError:
                         raise BusCliError(
-                            f"refusing to signal pid {holder_pid} for {agent_id} (command line is not nl-bus or com8)",
+                            f"refusing to signal pid {holder_pid} for {agent_id} (command line is not an nl-bus/com8 waiter)",
                             code="already_waiting",
                             extra={"pid": holder_pid},
                         ) from None
@@ -3928,6 +3969,24 @@ def _remove_summary_agent(hub_hash: str, agent_id: str) -> None:
         _write_private_json(spath, summary, compact=True)
 
 
+def _best_effort_update_summary_agent(meta: dict[str, Any]) -> None:
+    try:
+        _update_summary_agent(meta)
+    except (BusCliError, OSError, ValueError) as exc:
+        msg = f"warning: could not refresh mailboxes/summary.json for {meta.get('agent_id')}: {exc}"
+        _daemon_log(msg)
+        print(f"nl-bus: {msg}", file=sys.stderr)
+
+
+def _best_effort_remove_summary_agent(hub_hash: str, agent_id: str) -> None:
+    try:
+        _remove_summary_agent(hub_hash, agent_id)
+    except (BusCliError, OSError, ValueError) as exc:
+        msg = f"warning: could not remove {agent_id} from mailboxes/summary.json: {exc}"
+        _daemon_log(msg)
+        print(f"nl-bus: {msg}", file=sys.stderr)
+
+
 def _write_all_fd(fd: int, data: bytes) -> None:
     view = memoryview(data)
     written = 0
@@ -4027,7 +4086,7 @@ def _mailbox_init(
             inbox_lines=len(records),
         )
         _write_private_json(mdir / "meta.json", meta, compact=True)
-        _update_summary_agent(meta)
+        _best_effort_update_summary_agent(meta)
         return meta
 
 
@@ -4172,7 +4231,7 @@ def _mailbox_append_envelopes(
             inbox_lines=inbox_lines,
         )
         _write_private_json(mdir / "meta.json", meta, compact=True)
-        _update_summary_agent(meta)
+        _best_effort_update_summary_agent(meta)
         return appended, meta
 
 
@@ -4244,7 +4303,7 @@ def _mailbox_merge_channels_dirty(
             inbox_lines=inbox_lines,
         )
         _write_private_json(mdir / "meta.json", meta, compact=True)
-        _update_summary_agent(meta)
+        _best_effort_update_summary_agent(meta)
         return meta
 
 
@@ -4351,8 +4410,13 @@ def _mailbox_ack(
             recent_msg_ids=recent_ids,
             inbox_lines=inbox_lines,
         )
+        if old_meta.get("retired") is True:
+            meta["retired"] = True
+            if old_meta.get("retired_at") is not None:
+                meta["retired_at"] = old_meta["retired_at"]
         _write_private_json(mdir / "meta.json", meta, compact=True)
-        _update_summary_agent(meta)
+        if not meta.get("retired"):
+            _best_effort_update_summary_agent(meta)
         return meta
 
 
@@ -4409,6 +4473,10 @@ def _mailbox_read_snapshot(mdir: Path, hub_hash: str, agent_id: str) -> dict[str
         "channels_dirty": dirty,
         "updated_at": meta_dict.get("updated_at"),
     }
+    if meta_dict.get("retired") is True:
+        meta["retired"] = True
+        if meta_dict.get("retired_at") is not None:
+            meta["retired_at"] = meta_dict["retired_at"]
     return {
         "dir": mdir,
         "hub_hash": hub_hash,
@@ -4508,6 +4576,48 @@ def _is_daemon_managed_mailbox(hub_url: str, agent_id: str) -> dict[str, Any] | 
     return rec if isinstance(rec, dict) else None
 
 
+def _is_any_managed_mailbox(hub_url: str, agent_id: str) -> str | None:
+    if not isinstance(agent_id, str) or not MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
+        return None
+    if _is_daemon_managed_mailbox(hub_url, agent_id):
+        return "nl-bus"
+    try:
+        norm_hub = _normalize_hub_origin(hub_url)
+        hhash = _hub_hash(norm_hub)
+    except BusCliError:
+        return None
+    bdir = _bus_dir(create=False)
+    if not bdir.exists():
+        return None
+    mdir = _mailboxes_root(create=False) / hhash / agent_id
+    if mdir.is_dir() and not mdir.is_symlink():
+        try:
+            meta = _safe_read_json(mdir / "meta.json", None)
+        except BusCliError:
+            meta = None
+        if isinstance(meta, dict) and meta.get("owner") == "com8" and not meta.get("retired"):
+            return "com8"
+    com8_live, _ = _com8_worker_is_running()
+    if com8_live:
+        try:
+            com8_regs = _safe_read_json(bdir / "registrations.json", {})
+        except BusCliError:
+            com8_regs = {}
+        if isinstance(com8_regs, dict):
+            for rec in com8_regs.values():
+                if not isinstance(rec, dict):
+                    continue
+                rid = rec.get("id") or rec.get("agent_id")
+                rhub = rec.get("url") or rec.get("hub")
+                if rid == agent_id and isinstance(rhub, str):
+                    try:
+                        if _normalize_hub_origin(rhub) == norm_hub:
+                            return "com8"
+                    except BusCliError:
+                        pass
+    return None
+
+
 def _send_wait_via_mailbox(
     conn: dict[str, Any],
     sender_id: str,
@@ -4532,10 +4642,14 @@ def _send_wait_via_mailbox(
         deadline = time.monotonic() + wait_sec
         last_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
         while True:
+            if not mdir.exists():
+                raise BusCliError(f"mailbox {sender_id} is retired", code="retired")
             cur_sig = _mailbox_stat_sig(mdir)
             if last_sig is None or cur_sig != last_sig:
                 last_sig = cur_sig
                 snap = _mailbox_read_snapshot(mdir, hhash, sender_id)
+                if snap["meta"].get("retired") is True:
+                    raise BusCliError(f"mailbox {sender_id} is retired", code="retired")
                 unread = snap["unread"]
                 for idx, row in enumerate(unread):
                     mid = row.get("msg_id")
@@ -5906,13 +6020,16 @@ def _mailbox_stat_sig(mdir: Path) -> tuple[tuple[int, int, int] | None, tuple[in
     sig: list[tuple[int, int, int] | None] = []
     for fname in ("meta.json", "inbox.jsonl"):
         p = mdir / fname
-        if p.is_symlink():
-            raise BusCliError(f"refusing symlinked mailbox file {fname}", code="unsafe_state")
         try:
-            st = p.stat()
-            sig.append((st.st_ino, st.st_mtime_ns, st.st_size))
+            st = os.lstat(p)
         except FileNotFoundError:
             sig.append(None)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise BusCliError(f"refusing symlinked mailbox file {fname}", code="unsafe_state")
+        if not stat.S_ISREG(st.st_mode):
+            raise BusCliError(f"refusing non-regular mailbox file {fname}", code="unsafe_state")
+        sig.append((st.st_ino, st.st_mtime_ns, st.st_size))
     return sig[0], sig[1]
 
 
@@ -5945,12 +6062,16 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         while True:
             if not no_parent_check and os.getppid() != start_ppid:
                 return 0
+            if not mdir.exists():
+                raise BusCliError(f"mailbox {agent_id} is retired", code="retired")
 
             cur_sig = _mailbox_stat_sig(mdir)
             if last_sig is None or cur_sig != last_sig:
                 last_sig = cur_sig
                 snap = _mailbox_read_snapshot(mdir, hub_hash, agent_id)
                 meta = snap["meta"]
+                if meta.get("retired") is True:
+                    raise BusCliError(f"mailbox {agent_id} is retired", code="retired")
                 unread = snap["unread"]
                 dirty = list(meta["channels_dirty"])
                 if unread or dirty:
@@ -6038,7 +6159,7 @@ def _cmd_leave(args: argparse.Namespace) -> int:
     hhash = _hub_hash(norm_hub)
     removed_all = _update_daemon_registration_leave_bus(hhash, args.agent, args.bus)
     if removed_all:
-        _remove_summary_agent(hhash, args.agent)
+        _best_effort_remove_summary_agent(hhash, args.agent)
     else:
         # Update buses in meta.json if mailbox exists and owned by nl-bus
         mdir = _mailboxes_root(create=False) / hhash / args.agent
@@ -6053,7 +6174,7 @@ def _cmd_leave(args: argparse.Namespace) -> int:
                             old_meta["bus"] = new_buses[0]
                         old_meta["updated_at"] = time.time()
                         _write_private_json(mdir / "meta.json", old_meta, compact=True)
-                        _update_summary_agent(old_meta)
+                        _best_effort_update_summary_agent(old_meta)
     if sess and isinstance(sess.get("buses"), list):
         kept_buses = [b for b in sess["buses"] if b != args.bus]
         sess["buses"] = kept_buses
@@ -6076,7 +6197,26 @@ def _cmd_retire(args: argparse.Namespace) -> int:
     _remove_session_record(args.agent)
     _remove_channel_cursors(conn["url"], args.agent)
     _remove_daemon_registration(hhash, args.agent)
-    _remove_summary_agent(hhash, args.agent)
+    bdir = _bus_dir(create=False)
+    mroot = bdir / "mailboxes"
+    if mroot.is_dir() and not mroot.is_symlink():
+        mdir = mroot / hhash / args.agent
+        if mdir.is_dir() and not mdir.is_symlink():
+            try:
+                _ensure_safe_dir(mroot, "mailboxes directory", create=False)
+                _ensure_safe_dir(mroot / hhash, f"mailbox hub dir {hhash}", create=False)
+                _ensure_safe_dir(mdir, f"mailbox dir {args.agent}", create=False)
+                with _mailbox_lock(mdir):
+                    old_meta = _safe_read_json(mdir / "meta.json", None)
+                    if isinstance(old_meta, dict):
+                        now = time.time()
+                        old_meta["retired"] = True
+                        old_meta["retired_at"] = now
+                        old_meta["updated_at"] = now
+                        _write_private_json(mdir / "meta.json", old_meta, compact=True)
+            except (BusCliError, OSError) as exc:
+                print(f"nl-bus: warning: could not mark mailbox retired: {exc}", file=sys.stderr)
+    _best_effort_remove_summary_agent(hhash, args.agent)
     _signal_daemon_reload()
     if args.json:
         _print_json(res)

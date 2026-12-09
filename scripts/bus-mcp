@@ -425,6 +425,12 @@ def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dic
         through = _opt_int(args, "through")
         ack_all = _opt_bool(args, "all", default=False)
         clear_ch = _opt_bool(args, "clear_channels", default=False)
+        if through is None and not ack_all and not clear_ch:
+            raise ValueError("bus_ack requires explicit 'through', 'all: true', or 'clear_channels: true'")
+        if through is not None and ack_all:
+            raise ValueError("bus_ack arguments 'through' and 'all' are mutually exclusive")
+        if through is not None and through < 0:
+            raise ValueError("argument 'through' must be non-negative")
         hub = _req_str(args, "hub", required=False)
         argv = ["ack", f"--agent={agent}", "--json"]
         if through is not None:
@@ -663,7 +669,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "bus_wait",
-        "description": "Wait for unread messages or dirty #channels in a local mailbox. Uses cancel-before-write --ack-on-stdin so waits cancelled before response flush never advance cursor.json.",
+        "description": "Wait for unread messages or dirty #channels in a local mailbox. Uses cancel-before-write --ack-on-stdin so waits cancelled before response flush keep messages unacked; for strict two-phase acknowledgement, pass no_ack=true and then call bus_ack(through=...), or inspect bus_inbox after any cancel/timeout.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -679,7 +685,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "bus_ack",
-        "description": "Advance a local mailbox cursor monotonically (--through or --all) and/or clear channels_dirty notices.",
+        "description": "Advance a local mailbox cursor monotonically and/or clear channels_dirty notices. Requires explicit 'through', 'all: true', or 'clear_channels: true'.",
         "inputSchema": {
             "type": "object",
             "properties": {
