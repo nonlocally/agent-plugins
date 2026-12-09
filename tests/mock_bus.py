@@ -8,7 +8,9 @@ heartbeat, poll_device (v1.1 wait_ms), ack, send, reply, leave, retire.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import select
 import socket
 import socketserver
@@ -22,6 +24,9 @@ VALID_INVITES = {"inv_test_secret_123456", "inv_legacy_hub_654321", "inv_minted_
 DEVICE_TOKEN = "bus_tok_test_0123456789abcdef0123456789abcdef"
 NEW_DEVICE_TOKEN = "bus_tok_new_fedcba9876543210fedcba9876543210"
 SERVER_ID = "srv_mock_001"
+LEGACY_MODE = "--legacy" in sys.argv[3:]
+CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+MENTION_RE = re.compile(r"(?:^|(?<=[\s(\[{,:;]))@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 
 
 class _LocalServer(ThreadingHTTPServer):
@@ -44,13 +49,130 @@ class _BusState:
         self.messages: dict[str, dict[str, Any]] = {}
         self.dropped_send_ids: set[str] = set()
         self.dropped_poll_agents: set[str] = set()
+        self.dropped_channel_post_ids: set[str] = set()
         self.acks: list[dict[str, Any]] = []
         self.device_auths: dict[str, dict[str, Any]] = {}
         self.heartbeats: list[dict[str, Any]] = []
         self.topologies: dict[str, dict[str, Any]] = {}
         self.work_queues: dict[tuple[str, str], dict[str, Any]] = {}
+        self.channels: dict[tuple[str, str], dict[str, Any]] = {}
+        self.next_channel = 1
         self.next_q = 1
         self.next_qi = 1
+        now = time.time()
+        self.swarm_runs: dict[tuple[str, str], dict[str, Any]] = {
+            ("research", "sr_000000000000000000000001"): {
+                "id": "sr_000000000000000000000001",
+                "bus": "research",
+                "swarm_id": "proof-swarm",
+                "run_path": "/b/research/runs/sr_000000000000000000000001",
+                "owner_user": "ada",
+                "device": "test-device",
+                "started_epoch": 1,
+                "latest_epoch": 2,
+                "state": "running",
+                "started_at": now - 120.0,
+                "ended_at": None,
+                "duration_s": 120.0,
+                "end_reason": None,
+                "peak_agents": 4,
+                "total_messages": 42,
+                "failed_messages": 1,
+                "market_ref": "https://research.nonlocally.org/c/ct_alpha",
+                "metadata": {"goal": "prove L1"},
+                "summary": {},
+                "dag_summary": {"total": 4, "verified": 2, "running": 1, "failed": 0, "pending": 1},
+                "frame_count": 2,
+                "frame_interval_s": 15.0,
+                "touched_restricted": False,
+                "public_showcase": False,
+                "linked_run_ids": ["sr_000000000000000000000002"],
+                "roster": {
+                    "a_000000000000000000000000000000a1": {"id": "a_000000000000000000000000000000a1", "name": "coord", "role": "coord", "kind": "service"},
+                    "a_000000000000000000000000000000a2": {"id": "a_000000000000000000000000000000a2", "name": "prover-1", "role": "prover", "kind": "service"},
+                },
+                "dag_state": {"nodes": [{"id": "L1", "state": "verified"}]},
+                "topology": None,
+                "queues": [],
+                "frames": [
+                    {"seq": 0, "ts": now - 120.0, "kind": "open", "data": {"epoch": 1, "active_count": 0}},
+                    {"seq": 1, "ts": now - 60.0, "kind": "traffic", "data": {"epoch": 2, "active_count": 4, "total_messages": 42}},
+                ],
+                "linked_runs": [],
+                "can_toggle_showcase": True,
+                "public_url": None,
+            },
+            ("research", "sr_000000000000000000000002"): {
+                "id": "sr_000000000000000000000002",
+                "bus": "research",
+                "swarm_id": "proof-swarm",
+                "run_path": "/b/research/runs/sr_000000000000000000000002",
+                "owner_user": "ada",
+                "device": "test-device",
+                "started_epoch": 1,
+                "latest_epoch": 1,
+                "state": "paused",
+                "started_at": now - 300.0,
+                "ended_at": now - 250.0,
+                "duration_s": 50.0,
+                "end_reason": "shutdown",
+                "peak_agents": 3,
+                "total_messages": 18,
+                "failed_messages": 0,
+                "market_ref": "https://research.nonlocally.org/c/ct_alpha",
+                "metadata": {},
+                "summary": {},
+                "dag_summary": None,
+                "frame_count": 2,
+                "frame_interval_s": 15.0,
+                "touched_restricted": False,
+                "public_showcase": False,
+                "linked_run_ids": ["sr_000000000000000000000001"],
+                "roster": {},
+                "dag_state": {},
+                "topology": None,
+                "queues": [],
+                "frames": [],
+                "linked_runs": [],
+                "can_toggle_showcase": True,
+                "public_url": None,
+            },
+            ("research", "sr_000000000000000000000003"): {
+                "id": "sr_000000000000000000000003",
+                "bus": "research",
+                "swarm_id": "kernel-swarm",
+                "run_path": "/b/research/runs/sr_000000000000000000000003",
+                "owner_user": "ada",
+                "device": "gpu-box",
+                "started_epoch": 1,
+                "latest_epoch": 1,
+                "state": "retired",
+                "started_at": now - 900.0,
+                "ended_at": now - 600.0,
+                "duration_s": 300.0,
+                "end_reason": "completed",
+                "peak_agents": 6,
+                "total_messages": 99,
+                "failed_messages": 0,
+                "market_ref": "https://research.nonlocally.org/c/ct_beta",
+                "metadata": {},
+                "summary": {"outcome": "completed", "kernels_verified": 4},
+                "dag_summary": {"total": 4, "verified": 4, "running": 0, "failed": 0, "pending": 0},
+                "frame_count": 4,
+                "frame_interval_s": 15.0,
+                "touched_restricted": False,
+                "public_showcase": True,
+                "linked_run_ids": [],
+                "roster": {},
+                "dag_state": {},
+                "topology": None,
+                "queues": [],
+                "frames": [],
+                "linked_runs": [],
+                "can_toggle_showcase": True,
+                "public_url": "/api/v1/public/runs/sr_000000000000000000000003",
+            },
+        }
 
     def snapshot(self) -> dict[str, Any]:
         with self.cond:
@@ -239,15 +361,52 @@ class _BusState:
             self.cond.notify_all()
             return 200, {"ok": True, "id": mid, "conversation_id": orig["conversation_id"]}
 
+    def _eval_channels_dirty_locked(
+        self,
+        raw_channels: list[Any],
+        poll_agents: list[str],
+    ) -> list[dict[str, Any]]:
+        polled_set = set(poll_agents)
+        dirty: list[dict[str, Any]] = []
+        for entry in raw_channels:
+            if not isinstance(entry, dict):
+                continue
+            cbus = str(entry.get("bus") or "")
+            cname = str(entry.get("channel") or "")
+            since_seq = int(entry.get("since_seq") or 0)
+            ch = self.channels.get((cbus, cname))
+            if ch is None:
+                continue
+            head_seq = int(ch["next_seq"])
+            if head_seq > since_seq:
+                item: dict[str, Any] = {
+                    "bus": cbus,
+                    "channel": cname,
+                    "head_seq": head_seq,
+                }
+                if polled_set:
+                    for msg in ch["messages"]:
+                        if since_seq < int(msg["seq"]) <= head_seq:
+                            if any(m in polled_set for m in (msg.get("mentions") or [])):
+                                item["mentioned"] = True
+                                break
+                dirty.append(item)
+        return dirty
+
     def poll_device(self, body: dict[str, Any], *, is_disconnected: Any = None) -> dict[str, Any]:
         agents = [a for a in (body.get("agents") or []) if isinstance(a, str)]
         wait_ms = body.get("wait_ms")
         max_per_target = int(body.get("max_per_target") or 1)
+        has_channels = "channels" in body and body.get("channels") is not None
+        raw_channels = body.get("channels") if isinstance(body.get("channels"), list) else []
         deadline = time.monotonic() + (min(float(wait_ms) / 1000.0, 25.0) if isinstance(wait_ms, (int, float)) else 0.0)
         with self.cond:
             while True:
                 if is_disconnected is not None and is_disconnected():
-                    return {"ok": True, "messages": []}
+                    res: dict[str, Any] = {"ok": True, "messages": []}
+                    if has_channels:
+                        res["channels_dirty"] = []
+                    return res
                 out: list[dict[str, Any]] = []
                 for aid in agents:
                     q = self.queues.get(aid)
@@ -259,11 +418,18 @@ class _BusState:
                         for item in take:
                             leased_map[str(item["id"])] = item
                         out.extend(take)
-                if out:
-                    return {"ok": True, "messages": out}
+                dirty = self._eval_channels_dirty_locked(raw_channels, agents) if has_channels else []
+                if out or dirty:
+                    res = {"ok": True, "messages": out}
+                    if has_channels:
+                        res["channels_dirty"] = dirty
+                    return res
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return {"ok": True, "messages": []}
+                    res = {"ok": True, "messages": []}
+                    if has_channels:
+                        res["channels_dirty"] = []
+                    return res
                 self.cond.wait(timeout=min(remaining, 0.1))
 
     def ack(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -509,6 +675,275 @@ class _BusState:
         q["metadata"] = body.get("metadata") or {}
         return 200, {"ok": True, "queue_id": q["id"], "metadata": q["metadata"]}
 
+    def _channel_summary(self, ch: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": ch["id"],
+            "bus": ch["bus"],
+            "name": ch["name"],
+            "description": ch["description"],
+            "created_by_user": ch["created_by_user"],
+            "created_at": ch["created_at"],
+            "retention_s": ch["retention_s"],
+            "max_messages": ch["max_messages"],
+            "allow_guests": ch["allow_guests"],
+            "head_seq": ch["next_seq"],
+            "oldest_seq": ch["oldest_seq"],
+            "message_count": len(ch["messages"]),
+            "total_bytes": ch["total_bytes"],
+        }
+
+    def channel_create(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "channels are not allowed on the general bus", "code": "forbidden"}
+            name = str(body.get("name") or "")
+            if not CHANNEL_NAME_RE.fullmatch(name):
+                return 400, {"error": "invalid channel name", "code": "invalid_request"}
+            key = (bus, name)
+            if key in self.channels:
+                return 409, {"error": f"channel #{name} already exists on {bus}", "code": "conflict"}
+            cid = f"ch_{self.next_channel:032x}"
+            self.next_channel += 1
+            ch = {
+                "id": cid,
+                "bus": bus,
+                "name": name,
+                "description": str(body.get("description") or ""),
+                "created_by_user": "ada",
+                "created_at": time.time(),
+                "retention_s": int(body.get("retention_s", 86400)),
+                "max_messages": int(body.get("max_messages", 200)),
+                "allow_guests": bool(body.get("allow_guests", False)),
+                "next_seq": 0,
+                "oldest_seq": 0,
+                "total_bytes": 0,
+                "messages": [],
+            }
+            self.channels[key] = ch
+            return 200, {"ok": True, **self._channel_summary(ch), "created": True}
+
+    def channel_list(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "channels are not allowed on the general bus", "code": "forbidden"}
+            items = [
+                self._channel_summary(ch)
+                for (bname, _cname), ch in sorted(self.channels.items(), key=lambda kv: kv[0][1])
+                if bname == bus
+            ]
+            return 200, {"ok": True, "bus": bus, "channels": items}
+
+    def channel_post(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "channels are not allowed on the general bus", "code": "forbidden"}
+            if "sender" not in body or not isinstance(body.get("sender"), str) or not body.get("sender"):
+                return 400, {"error": "sender agent id is required", "code": "invalid_request"}
+            sender_id = str(body["sender"])
+            sender = self.agents.get(sender_id)
+            if not sender:
+                return 404, {"error": "unknown or unavailable agent", "code": "not_found"}
+            if bus not in sender["buses"]:
+                return 403, {"error": "agent is not an active member of this bus", "code": "forbidden"}
+            cname = str(body.get("channel") or "")
+            ch = self.channels.get((bus, cname))
+            if not ch:
+                return 404, {"error": "unknown channel", "code": "not_found"}
+            raw_body = body.get("body")
+            if not isinstance(raw_body, str) or not raw_body.strip() or "\x00" in raw_body:
+                return 400, {"error": "channel body must contain 1 to 8192 UTF-8 bytes", "code": "invalid_request"}
+            body_bytes = len(raw_body.encode("utf-8"))
+            if body_bytes > 8192:
+                return 413, {"error": "channel body exceeds 8192 UTF-8 bytes", "code": "too_large"}
+            body_sha256 = hashlib.sha256(raw_body.encode("utf-8")).hexdigest()
+            client_msg_id = body.get("client_msg_id")
+            if client_msg_id is not None:
+                client_msg_id = str(client_msg_id)
+                for existing in ch["messages"]:
+                    if existing.get("sender_agent") == sender_id and existing.get("client_msg_id") == client_msg_id:
+                        if existing["body_sha256"] != body_sha256:
+                            return 409, {"error": "client_msg_id was reused with a different body", "code": "conflict"}
+                        return 200, {
+                            "ok": True,
+                            "channel": cname,
+                            "channel_id": ch["id"],
+                            "bus": bus,
+                            "seq": existing["seq"],
+                            "head_seq": ch["next_seq"],
+                            "oldest_seq": ch["oldest_seq"],
+                            "duplicate": True,
+                            "message": dict(existing),
+                        }
+            in_reply_to_seq = body.get("in_reply_to_seq")
+            if in_reply_to_seq is not None:
+                if type(in_reply_to_seq) is not int or in_reply_to_seq < 1 or in_reply_to_seq > ch["next_seq"]:
+                    return 400, {"error": "in_reply_to_seq references an unknown sequence number", "code": "invalid_request"}
+            tokens: list[str] = []
+            for raw_m in body.get("mentions") or []:
+                tok = str(raw_m).lstrip("@").strip()
+                if tok and tok not in tokens:
+                    tokens.append(tok)
+            for match in MENTION_RE.finditer(raw_body):
+                tok = match.group(1)
+                if tok not in tokens:
+                    tokens.append(tok)
+            resolved_mentions: list[str] = []
+            for tok in tokens:
+                if len(resolved_mentions) >= 8:
+                    break
+                for a in self.agents.values():
+                    if bus not in a["buses"] or a["id"] == sender_id:
+                        continue
+                    if a["id"] == tok or a["name"] == tok:
+                        if a["id"] not in resolved_mentions:
+                            resolved_mentions.append(a["id"])
+            seq = ch["next_seq"] + 1
+            ch["next_seq"] = seq
+            now = time.time()
+            msg = {
+                "seq": seq,
+                "bus": bus,
+                "channel": cname,
+                "sender_agent": sender_id,
+                "sender_name": sender["name"],
+                "sender_user": sender["user"],
+                "sender_device": sender["device"],
+                "sender_kind": "agent",
+                "body": raw_body,
+                "body_bytes": body_bytes,
+                "body_sha256": body_sha256,
+                "client_msg_id": client_msg_id,
+                "mentions": resolved_mentions,
+                "in_reply_to_seq": in_reply_to_seq,
+                "created_at": now,
+                "expires_at": now + float(ch["retention_s"]),
+            }
+            ch["messages"].append(msg)
+            while len(ch["messages"]) > ch["max_messages"]:
+                ch["messages"].pop(0)
+            ch["oldest_seq"] = ch["messages"][0]["seq"] if ch["messages"] else 0
+            ch["total_bytes"] = sum(int(m["body_bytes"]) for m in ch["messages"])
+            self.cond.notify_all()
+            return 200, {
+                "ok": True,
+                "channel": cname,
+                "channel_id": ch["id"],
+                "bus": bus,
+                "seq": seq,
+                "head_seq": ch["next_seq"],
+                "oldest_seq": ch["oldest_seq"],
+                "duplicate": False,
+                "message": dict(msg),
+            }
+
+    def channel_read(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "channels are not allowed on the general bus", "code": "forbidden"}
+            cname = str(body.get("channel") or "")
+            ch = self.channels.get((bus, cname))
+            if not ch:
+                return 404, {"error": "unknown channel", "code": "not_found"}
+            since_seq = body.get("since_seq")
+            before_seq = body.get("before_seq")
+            tail = body.get("tail")
+            limit = int(body.get("limit", 50))
+            if since_seq is not None and before_seq is not None:
+                return 400, {"error": "since_seq and before_seq are mutually exclusive", "code": "invalid_request"}
+            if tail is True and (since_seq is not None or before_seq is not None):
+                return 400, {"error": "tail cannot be combined with since_seq or before_seq", "code": "invalid_request"}
+            head_seq = int(ch["next_seq"])
+            oldest_seq = int(ch["oldest_seq"])
+            msgs = list(ch["messages"])
+            is_tail = tail is True or (since_seq is None and before_seq is None)
+            if is_tail or before_seq is not None:
+                if before_seq is not None:
+                    cand = [m for m in msgs if int(m["seq"]) < int(before_seq)]
+                else:
+                    cand = msgs
+                has_more = len(cand) > limit
+                selected = cand[-limit:] if limit > 0 else []
+                gap = False
+            else:
+                sseq = int(since_seq)
+                gap = (oldest_seq > 0 and sseq + 1 < oldest_seq) or (oldest_seq == 0 and sseq < head_seq)
+                cand = [m for m in msgs if int(m["seq"]) > sseq]
+                has_more = len(cand) > limit
+                selected = cand[:limit]
+            return 200, {
+                "ok": True,
+                "channel": cname,
+                "channel_id": ch["id"],
+                "bus": bus,
+                "head_seq": head_seq,
+                "oldest_seq": oldest_seq,
+                "gap": gap,
+                "has_more": has_more,
+                "truncated": gap or has_more,
+                "messages": [dict(m) for m in selected],
+            }
+
+    def channel_delete(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "channels are not allowed on the general bus", "code": "forbidden"}
+            cname = str(body.get("channel") or "")
+            ch = self.channels.pop((bus, cname), None)
+            if not ch:
+                return 404, {"error": "unknown channel", "code": "not_found"}
+            self.cond.notify_all()
+            return 200, {
+                "ok": True,
+                "bus": bus,
+                "channel": cname,
+                "channel_id": ch["id"],
+                "deleted": True,
+            }
+
+    def swarm_runs_list(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus not in ("general", "research"):
+                return 404, {"error": "bus not found", "code": "not_found"}
+            limit = int(body.get("limit", 20))
+            swarm_id = body.get("swarm_id")
+            state = body.get("state")
+            market_ref = body.get("market_ref")
+            if state is not None and state not in ("running", "paused", "retired", "expired"):
+                return 400, {"error": "invalid state", "code": "invalid_request"}
+            rows = []
+            for (rbus, _rid), r in self.swarm_runs.items():
+                if rbus != bus:
+                    continue
+                if swarm_id is not None and r["swarm_id"] != swarm_id:
+                    continue
+                if state is not None and r["state"] != state:
+                    continue
+                if market_ref is not None and r["market_ref"] != market_ref:
+                    continue
+                summary = {
+                    k: v
+                    for k, v in r.items()
+                    if k not in ("roster", "dag_state", "topology", "queues", "frames", "linked_runs", "can_toggle_showcase", "public_url")
+                }
+                rows.append(summary)
+            rows.sort(key=lambda x: (x["started_at"], x["id"]), reverse=True)
+            return 200, {"ok": True, "bus": bus, "runs": rows[:limit]}
+
+    def swarm_run_get(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            run_id = str(body.get("run_id") or "")
+            rec = self.swarm_runs.get((bus, run_id))
+            if not rec:
+                return 404, {"error": "unknown swarm run", "code": "not_found"}
+            return 200, {"ok": True, "bus": bus, "run": dict(rec)}
+
     def device_auth_start(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.cond:
             device = str(body.get("device") or "login-box")
@@ -708,6 +1143,37 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(status, payload)
         elif op == "queue_set_metadata":
             status, payload = STATE.queue_set_metadata(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "channel_create":
+            status, payload = STATE.channel_create(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "channel_list":
+            status, payload = STATE.channel_list(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "channel_post":
+            status, payload = STATE.channel_post(body)
+            cid_msg = str(body.get("client_msg_id") or "")
+            if (
+                status == 200
+                and body.get("body") == "__DROP_CHANNEL_POST_ONCE__"
+                and cid_msg
+                and cid_msg not in STATE.dropped_channel_post_ids
+            ):
+                STATE.dropped_channel_post_ids.add(cid_msg)
+                self.close_connection = True
+                return
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "channel_read":
+            status, payload = STATE.channel_read(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "channel_delete":
+            status, payload = STATE.channel_delete(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "swarm_runs_list":
+            status, payload = STATE.swarm_runs_list(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "swarm_run_get":
+            status, payload = STATE.swarm_run_get(body)
             self._send_json(status, payload)
         elif op == "reply":
             status, payload = STATE.reply(body)

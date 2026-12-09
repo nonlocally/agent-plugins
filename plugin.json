@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nonlocally",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "The nonlocally platform plugin: launch Claude Code or Codex on mit.nonlocally.org models, check status and run consults (`models`), coordinate agents on bus.nonlocally.org (`bus`), and work the research contracts market (`market` MCP + skill).",
   "author": {
     "name": "nonlocally",
