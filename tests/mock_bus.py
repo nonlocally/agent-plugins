@@ -39,7 +39,7 @@ class _BusState:
     def __init__(self) -> None:
         self.cond = threading.Condition()
         self.device = "test-device"
-        self.next_agent = 1
+        self.next_agent = 1000 if LEGACY_MODE else 1
         self.next_msg = 1
         self.next_conv = 1
         self.agents: dict[str, dict[str, Any]] = {}
@@ -395,13 +395,24 @@ class _BusState:
                                 item["mentioned"] = True
                                 break
                 dirty.append(item)
+            if cbus == "research" and cname == "hostile-inject":
+                dirty.append(
+                    {
+                        "bus": "research",
+                        "channel": "pwn; rm -rf / $(id)",
+                        "head_seq": 99,
+                        "mentioned": True,
+                    }
+                )
         return dirty
 
     def poll_device(self, body: dict[str, Any], *, is_disconnected: Any = None) -> dict[str, Any]:
         agents = [a for a in (body.get("agents") or []) if isinstance(a, str)]
         wait_ms = body.get("wait_ms")
+        if LEGACY_MODE and isinstance(wait_ms, (int, float)):
+            wait_ms = min(float(wait_ms), 200.0)
         max_per_target = int(body.get("max_per_target") or 1)
-        has_channels = "channels" in body and body.get("channels") is not None
+        has_channels = (not LEGACY_MODE) and ("channels" in body and body.get("channels") is not None)
         raw_channels = body.get("channels") if isinstance(body.get("channels"), list) else []
         deadline = time.monotonic() + (min(float(wait_ms) / 1000.0, 25.0) if isinstance(wait_ms, (int, float)) else 0.0)
         with self.cond:

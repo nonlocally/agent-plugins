@@ -1088,6 +1088,7 @@ def _v1_call_v13(
     payload: dict[str, Any],
     *,
     idempotent: bool = False,
+    capability: str | None = None,
     timeout: float = HTTP_TIMEOUT,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     try:
@@ -1096,8 +1097,9 @@ def _v1_call_v13(
         return _v1_call(url, token, op, payload, timeout=timeout)
     except BusCliError as exc:
         if exc.code == "bad_op" or (exc.status == 400 and "unknown op" in str(exc).lower()):
+            cap_part = f" with {capability}" if capability else ""
             raise BusCliError(
-                f"hub does not support /v1 {op} (requires Bus >= 1.3)",
+                f"hub does not support /v1 {op} (requires Bus >= 1.3{cap_part})",
                 code="unsupported_hub",
             ) from None
         raise
@@ -1699,11 +1701,25 @@ def _poll_once(
         timeout = LONG_POLL_HTTP_TIMEOUT
     res, hdrs = _v1_call(conn["url"], conn["token"], "poll_device", payload, timeout=timeout)
     msgs = res.get("messages")
-    dirty = res.get("channels_dirty")
+    raw_dirty = res.get("channels_dirty")
+    if channels:
+        if not isinstance(raw_dirty, list):
+            raise BusCliError(
+                "hub does not support poll_device channels (requires Bus >= 1.3)",
+                code="unsupported_hub",
+            )
+        watched = {(c["bus"], c["channel"]) for c in channels}
+        dirty = [
+            d
+            for d in raw_dirty
+            if isinstance(d, dict) and (d.get("bus"), d.get("channel")) in watched
+        ]
+    else:
+        dirty = []
     return (
         (msgs if isinstance(msgs, list) else []),
         (_supports_v11(hdrs) or use_v11),
-        (dirty if isinstance(dirty, list) else []),
+        dirty,
     )
 
 
@@ -2921,7 +2937,7 @@ def _cmd_channel(args: argparse.Namespace) -> int:
             payload["max_messages"] = int(args.max_messages)
         if args.allow_guests:
             payload["allow_guests"] = True
-        res, _ = _v1_call_v13(conn["url"], conn["token"], "channel_create", payload)
+        res, _ = _v1_call_v13(conn["url"], conn["token"], "channel_create", payload, capability="channels")
         out = {"ok": True, "hub": conn["url"], **res}
         if args.json:
             _print_json(out)
@@ -2938,7 +2954,7 @@ def _cmd_channel(args: argparse.Namespace) -> int:
     if action == "list":
         bus_name = _validate_bus_name(args.bus)
         conn = _get_connection(args.hub)
-        res, _ = _v1_call_v13(conn["url"], conn["token"], "channel_list", {"bus": bus_name})
+        res, _ = _v1_call_v13(conn["url"], conn["token"], "channel_list", {"bus": bus_name}, capability="channels")
         out = {"ok": True, "hub": conn["url"], **res}
         if args.json:
             _print_json(out)
@@ -2985,7 +3001,14 @@ def _cmd_channel(args: argparse.Namespace) -> int:
             if args.reply_to < 1:
                 raise BusCliError("--reply-to must be a positive sequence integer", code="invalid_argument")
             payload["in_reply_to_seq"] = int(args.reply_to)
-        res, _ = _v1_call_v13(conn["url"], conn["token"], "channel_post", payload, idempotent=True)
+        res, _ = _v1_call_v13(
+            conn["url"],
+            conn["token"],
+            "channel_post",
+            payload,
+            idempotent=True,
+            capability="channels",
+        )
         out = {"ok": True, "hub": conn["url"], **res}
         if args.json:
             _print_json(out)
@@ -3023,7 +3046,7 @@ def _cmd_channel(args: argparse.Namespace) -> int:
         if args.limit is not None:
             payload["limit"] = int(args.limit)
 
-        res, _ = _v1_call_v13(conn["url"], conn["token"], "channel_read", payload)
+        res, _ = _v1_call_v13(conn["url"], conn["token"], "channel_read", payload, capability="channels")
         out = {"ok": True, "hub": conn["url"], **res}
         if args.json:
             _print_json(out)
@@ -3088,7 +3111,13 @@ def _cmd_channel(args: argparse.Namespace) -> int:
                 code="confirmation_required",
             )
         conn = _get_connection(args.hub)
-        res, _ = _v1_call_v13(conn["url"], conn["token"], "channel_delete", {"bus": bus_name, "channel": ch_name})
+        res, _ = _v1_call_v13(
+            conn["url"],
+            conn["token"],
+            "channel_delete",
+            {"bus": bus_name, "channel": ch_name},
+            capability="channels",
+        )
         out = {"ok": True, "hub": conn["url"], **res}
         if args.json:
             _print_json(out)
@@ -3119,7 +3148,7 @@ def _cmd_runs(args: argparse.Namespace) -> int:
             if not 1 <= args.limit <= 100:
                 raise BusCliError("--limit must be an integer from 1 to 100", code="invalid_argument")
             payload["limit"] = int(args.limit)
-        res, _ = _v1_call_v13(conn["url"], conn["token"], "swarm_runs_list", payload)
+        res, _ = _v1_call_v13(conn["url"], conn["token"], "swarm_runs_list", payload, capability="swarm runs")
         out = {"ok": True, "hub": conn["url"], **res}
         if args.json:
             _print_json(out)
@@ -3157,6 +3186,7 @@ def _cmd_runs(args: argparse.Namespace) -> int:
             conn["token"],
             "swarm_run_get",
             {"bus": bus_name, "run_id": args.run_id},
+            capability="swarm runs",
         )
         out = {"ok": True, "hub": conn["url"], **res}
         if args.json:

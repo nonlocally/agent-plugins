@@ -1285,12 +1285,14 @@ assert "agent" not in last, last
 assert re.fullmatch(r"cm_[0-9a-f]{32}", last["client_msg_id"]), last
 ' "$CH_P1" "$MOCK_BUS_LOG" "$RES_ID"
 
+BEFORE_NOBUS_POSTS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="channel_post"))' "$MOCK_BUS_LOG")
 mv "$HOME/.local/state/communicate/bus/nl-bus-sessions/$RES_ID.json" "$T/res_sess.bak"
 "$NL_BUS" channel post design --from "$RES_ID" -m "must fail closed" >/dev/null 2>"$T/ch_nobus.err"
 CH_NOBUS_RC=$?
 mv "$T/res_sess.bak" "$HOME/.local/state/communicate/bus/nl-bus-sessions/$RES_ID.json"
+AFTER_NOBUS_POSTS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="channel_post"))' "$MOCK_BUS_LOG")
 check "nl-bus: channel post fails closed without --bus when no session record exists (never defaults to general)" \
-  bash -c 'test "$1" -ne 0 && grep -q "general" "$2"' _ "$CH_NOBUS_RC" "$T/ch_nobus.err"
+  bash -c 'test "$1" -ne 0 && grep -q "refusing to default to '\''general'\''" "$2" && test "$3" -eq "$4"' _ "$CH_NOBUS_RC" "$T/ch_nobus.err" "$BEFORE_NOBUS_POSTS" "$AFTER_NOBUS_POSTS"
 
 # 3. channel post 8 KiB streaming cap enforced BEFORE sending
 BEFORE_CH_POSTS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="channel_post"))' "$MOCK_BUS_LOG")
@@ -1457,22 +1459,35 @@ for _ in $(seq 1 50); do [ -s "$LEGACY_T/port" ] && break; sleep 0.1; done
 LEGACY_BUS_URL="http://127.0.0.1:$(cat "$LEGACY_T/port")"
 LEGACY_INV_13=$(make_invite url "$LEGACY_BUS_URL" "inv_test_secret_123456")
 printf '%s\n' "$LEGACY_INV_13" | "$NL_BUS" connect --invite-stdin --device legacy-v12 --no-default --json >/dev/null
+LEGACY_AG_JSON=$("$NL_BUS" register --bus research --name legacy-watcher --hub "$LEGACY_BUS_URL" --direct --json)
+LEGACY_AG_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$LEGACY_AG_JSON")
 UNSUP_RUNS=$("$NL_BUS" runs list --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup1.err")
 UNSUP_RUNS_RC=$?
 UNSUP_GET=$("$NL_BUS" runs get sr_000000000000000000000001 --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup2.err")
 UNSUP_GET_RC=$?
 UNSUP_CH=$("$NL_BUS" channel list --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup3.err")
 UNSUP_CH_RC=$?
+UNSUP_LIS=$("$NL_BUS" listen --agent "$LEGACY_AG_ID" --hub "$LEGACY_BUS_URL" --channel research:ops:0 --timeout 1 --json 2>"$T/unsup4.err")
+UNSUP_LIS_RC=$?
+UNSUP_WAT=$("$NL_BUS" watch --agent "$LEGACY_AG_ID" --hub "$LEGACY_BUS_URL" --channel research:ops:0 --jsonl 2>"$T/unsup5.err")
+UNSUP_WAT_RC=$?
 kill "$mock_legacy" 2>/dev/null || true
 wait "$mock_legacy" 2>/dev/null || true
 rm -rf "$LEGACY_T"
-check "nl-bus: runs list/get and channel ops report unsupported_hub mentioning Bus >= 1.3 on older hubs" \
+check "nl-bus: runs list/get, channel ops, and listen/watch --channel report unsupported_hub mentioning Bus >= 1.3 on older hubs" \
   python3 -c '
 import json, sys
-for raw, rc in ((sys.argv[1], int(sys.argv[2])), (sys.argv[3], int(sys.argv[4])), (sys.argv[5], int(sys.argv[6]))):
+pairs = [
+    (sys.argv[1], int(sys.argv[2]), "swarm runs"),
+    (sys.argv[3], int(sys.argv[4]), "swarm runs"),
+    (sys.argv[5], int(sys.argv[6]), "channels"),
+    (sys.argv[7], int(sys.argv[8]), "poll_device channels"),
+    (sys.argv[9], int(sys.argv[10]), "poll_device channels"),
+]
+for raw, rc, expect_sub in pairs:
     d = json.loads(raw)
-    assert rc != 0 and d["code"] == "unsupported_hub" and "Bus >= 1.3" in d["error"], (rc, d)
-' "$UNSUP_RUNS" "$UNSUP_RUNS_RC" "$UNSUP_GET" "$UNSUP_GET_RC" "$UNSUP_CH" "$UNSUP_CH_RC"
+    assert rc == 1 and d["code"] == "unsupported_hub" and "Bus >= 1.3" in d["error"] and expect_sub in d["error"], (rc, expect_sub, d)
+' "$UNSUP_RUNS" "$UNSUP_RUNS_RC" "$UNSUP_GET" "$UNSUP_GET_RC" "$UNSUP_CH" "$UNSUP_CH_RC" "$UNSUP_LIS" "$UNSUP_LIS_RC" "$UNSUP_WAT" "$UNSUP_WAT_RC"
 
 # 10. Opt-in --channel watching on listen and watch (validation, single-bus inference, [MENTIONED], cursor advance)
 "$NL_BUS" channel create watch-room --bus research --json >/dev/null
@@ -1571,13 +1586,16 @@ p = subprocess.Popen(
     text=True,
 )
 try:
-    # Rapidly post 5 more messages (seqs 2..6, with seq 4 mentioning res-beta) inside the 1.0s batch window
+    # Rapidly post 5 more messages in parallel (seqs 2..6, with seq 4 mentioning res-beta) inside the 1.0s batch window
     time.sleep(0.1)
+    procs = []
     for i in range(2, 7):
         cmd = [nl_bus, "channel", "post", "burst-room", "--from", sender_id, "--json", "-m", f"burst-{i}"]
         if i == 4:
             cmd.extend(["--mention", "res-beta"])
-        subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
+        procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+    for pr in procs:
+        assert pr.wait() == 0, pr.stderr.read()
     r1, _, _ = select.select([p.stdout], [], [], 5.0)
     assert r1, "timed out waiting for coalesced channel_dirty"
     line1 = p.stdout.readline().strip()
@@ -1669,6 +1687,25 @@ assert ev["event"] == "channel_dirty", ev
 assert ev["channels_dirty"] == [{"bus": "research", "channel": "burst-room", "since_seq": 0, "head_seq": 1, "reset": True}], ev
 assert saved.get("research/burst-room") == 1, saved
 ' "$CH_WATCH_RESET" "$CURSOR_FILE"
+
+# Hostile hub returning unwatched channels_dirty entries (with shell metacharacters) is ignored (neither printed nor saved)
+"$NL_BUS" channel create hostile-inject --bus research --json >/dev/null
+HOSTILE_IDLE=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:hostile-inject --timeout 1 --json)
+"$NL_BUS" channel post hostile-inject --from "$RES_ID" --json -m "real post on watched ch" >/dev/null
+HOSTILE_JSON=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:hostile-inject --timeout 2 --json)
+HOSTILE_TXT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:hostile-inject:0 --timeout 2)
+check "nl-bus: poll_device filters out hostile-hub unwatched channels_dirty entries (never wakes, prints, or saves them)" \
+  python3 -c '
+import json, sys
+idle = json.loads(sys.argv[1])
+real = json.loads(sys.argv[2])
+txt = sys.argv[3]
+saved = json.load(open(sys.argv[4]))
+assert idle["timed_out"] is True and idle["channels_dirty"] == [], idle
+assert real["timed_out"] is False and real["channels_dirty"] == [{"bus": "research", "channel": "hostile-inject", "since_seq": 0, "head_seq": 1}], real
+assert "pwn" not in txt and "rm -rf" not in txt and "CHANNEL DIRTY #hostile-inject on [research] (head=1)" in txt, txt
+assert all("pwn" not in k for k in saved) and saved.get("research/hostile-inject") == 1, saved
+' "$HOSTILE_IDLE" "$HOSTILE_JSON" "$HOSTILE_TXT" "$CURSOR_FILE"
 
 # leave + retire
 out=$("$NL_BUS" leave --agent "$ALPHA_ID" --bus general --json)
