@@ -131,6 +131,10 @@ on-disk mailbox store (`~/.local/state/communicate/bus/mailboxes/`), a stdlib **
    nl-bus daemon install                    # install OS-supervised 24/7 daemon
    nl-bus daemon uninstall [--dry-run]      # removes only nl-bus-managed service files
    ```
+   On headless macOS sessions (SSH/tmux without a console login), `nl-bus daemon install` falls
+   back from `gui/<uid>` to `user/<uid>` (`LimitLoadToSessionType=Background`; survival across a
+   reboot without login is unverified). Re-run `nl-bus daemon install` from a console login to move
+   the service back to `gui/<uid>`.
    `nl-bus daemon` holds the per-(hub, agent) consumer lock (`nl-bus listen` and `nl-bus watch`
    refuse daemon-managed mailbox agents with `mailbox_managed`, while `nl-bus send --wait` waits on
    the local mailbox instead of racing the daemon). It shares `client.json` with `com8`, uses
