@@ -22,6 +22,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,6 +43,7 @@ MAX_DRAIN_MESSAGES = 64
 MAX_BATCH_MS = 5000
 MAX_POLL_WATCHED_CHANNELS = 16
 CHANNEL_MAX_MENTIONS = 8
+CHANNEL_DIRTY_BATCH_S = 1.0
 HEARTBEAT_INTERVAL = 11.0
 LONG_POLL_MAX_MS = 11000
 POLL_V10_INTERVAL = 2.0
@@ -473,18 +475,26 @@ def _sender_allowed(patterns: list[str], envelope: dict[str, Any]) -> bool:
     return any(fnmatch.fnmatchcase(user, pat) for pat in patterns)
 
 
+_UNTRUSTED_UNICODE_CATEGORIES = frozenset(("Cf", "Zl", "Zp", "Cs", "Co"))
+
+
+def _escape_untrusted_char(ch: str) -> str:
+    code = ord(ch)
+    if code < 32 or 127 <= code < 160:
+        return f"\\x{code:02x}"
+    if code >= 160 and unicodedata.category(ch) in _UNTRUSTED_UNICODE_CATEGORIES:
+        return f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
+    return ch
+
+
 def _shown(value: Any) -> str:
     text = value if isinstance(value, str) else ("" if value is None else str(value))
-    return "".join(
-        ch if ch == "\n" or not (ord(ch) < 32 or 127 <= ord(ch) < 160) else f"\\x{ord(ch):02x}" for ch in text
-    )
+    return "".join(ch if ch == "\n" else _escape_untrusted_char(ch) for ch in text)
 
 
 def _escape_untrusted_line(value: Any) -> str:
     text = value if isinstance(value, str) else ("" if value is None else str(value))
-    return "".join(
-        ch if not (ord(ch) < 32 or 127 <= ord(ch) < 160) else f"\\x{ord(ch):02x}" for ch in text
-    )
+    return "".join(_escape_untrusted_char(ch) for ch in text)
 
 
 def _print_envelope(label: str, env: dict[str, Any]) -> None:
@@ -1392,6 +1402,88 @@ def _infer_single_session_bus(sess: dict[str, Any] | None) -> str | None:
     return None
 
 
+def _channel_cursors_path(hub_url: str, agent_id: str) -> Path:
+    if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id):
+        raise BusCliError("agent ids must be a_ followed by 32 lowercase hex characters", code="invalid_argument")
+    hub_hash = hashlib.sha256(hub_url.encode("utf-8")).hexdigest()[:16]
+    return _sessions_dir() / f"channel-cursors-{hub_hash}-{agent_id}.json"
+
+
+def _load_channel_cursors(hub_url: str, agent_id: str) -> dict[str, int]:
+    _bus_dir()
+    sdir = _sessions_dir()
+    if sdir.is_symlink():
+        raise BusCliError("refusing symlinked nl-bus-sessions directory", code="unsafe_state")
+    path = _channel_cursors_path(hub_url, agent_id)
+    if path.is_symlink():
+        raise BusCliError(f"refusing symlinked channel cursor file {path.name}", code="unsafe_state")
+    raw = _read_json(path, {})
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**63 - 1:
+            out[k] = v
+    return out
+
+
+def _save_channel_cursors(hub_url: str, agent_id: str, cursors: dict[str, int]) -> None:
+    _bus_dir(create=True)
+    sdir = _sessions_dir()
+    if sdir.is_symlink():
+        raise BusCliError("refusing symlinked nl-bus-sessions directory", code="unsafe_state")
+    path = _channel_cursors_path(hub_url, agent_id)
+    if path.is_symlink():
+        raise BusCliError(f"refusing symlinked channel cursor file {path.name}", code="unsafe_state")
+    _write_private_json(path, cursors)
+
+
+def _remove_channel_cursors(hub_url: str, agent_id: str) -> None:
+    try:
+        path = _channel_cursors_path(hub_url, agent_id)
+        if not path.is_symlink():
+            path.unlink(missing_ok=True)
+    except (OSError, BusCliError):
+        pass
+
+
+def _apply_saved_channel_cursors(
+    watches: list[dict[str, Any]],
+    saved_cursors: dict[str, int],
+) -> None:
+    for w in watches:
+        if not w.get("explicit_since"):
+            w["since_seq"] = int(saved_cursors.get(f"{w['bus']}/{w['channel']}", 0))
+
+
+def _persist_channel_cursors(
+    hub_url: str,
+    agent_id: str,
+    saved_cursors: dict[str, int],
+    dirty_entries: list[dict[str, Any]],
+) -> None:
+    changed = False
+    for item in dirty_entries:
+        if not isinstance(item, dict):
+            continue
+        cbus = item.get("bus")
+        cname = item.get("channel")
+        head = item.get("head_seq")
+        if (
+            isinstance(cbus, str)
+            and isinstance(cname, str)
+            and isinstance(head, int)
+            and not isinstance(head, bool)
+            and 0 <= head < 2**63 - 1
+        ):
+            key = f"{cbus}/{cname}"
+            if saved_cursors.get(key) != head:
+                saved_cursors[key] = head
+                changed = True
+    if changed:
+        _save_channel_cursors(hub_url, agent_id, saved_cursors)
+
+
 def _parse_channel_watches(
     raw_specs: list[str] | None,
     sess: dict[str, Any] | None,
@@ -1406,6 +1498,7 @@ def _parse_channel_watches(
         if not spec:
             raise BusCliError("--channel spec cannot be empty", code="invalid_argument")
         parts = spec.split(":")
+        explicit_since = False
         if len(parts) == 1:
             if not inferred_bus:
                 raise BusCliError(
@@ -1423,6 +1516,7 @@ def _parse_channel_watches(
                         code="invalid_argument",
                     )
                 bus_name, ch_name, since_seq = inferred_bus, parts[0], int(parts[1])
+                explicit_since = True
             else:
                 bus_name, ch_name, since_seq = parts[0], parts[1], 0
         elif len(parts) == 3:
@@ -1432,6 +1526,7 @@ def _parse_channel_watches(
                     code="invalid_argument",
                 )
             bus_name, ch_name, since_seq = parts[0], parts[1], int(parts[2])
+            explicit_since = True
         else:
             raise BusCliError(
                 f"invalid --channel spec '{spec}' (expected <bus>:<channel>[:<since_seq>] or <channel>[:<since_seq>])",
@@ -1445,13 +1540,45 @@ def _parse_channel_watches(
         if key in seen:
             raise BusCliError(f"duplicate --channel {bus_name}:{ch_name}", code="invalid_argument")
         seen.add(key)
-        watches.append({"bus": bus_name, "channel": ch_name, "since_seq": since_seq})
+        watches.append(
+            {
+                "bus": bus_name,
+                "channel": ch_name,
+                "since_seq": since_seq,
+                "explicit_since": explicit_since,
+            }
+        )
     if len(watches) > MAX_POLL_WATCHED_CHANNELS:
         raise BusCliError(
             f"at most {MAX_POLL_WATCHED_CHANNELS} --channel watches are allowed",
             code="invalid_argument",
         )
     return watches
+
+
+def _annotate_channels_dirty(
+    watches: list[dict[str, Any]],
+    dirty: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    pre_by_key = {(w["bus"], w["channel"]): int(w["since_seq"]) for w in watches}
+    annotated: list[dict[str, Any]] = []
+    for item in dirty:
+        if not isinstance(item, dict):
+            continue
+        cbus = item.get("bus")
+        cname = item.get("channel")
+        if not (isinstance(cbus, str) and isinstance(cname, str)):
+            continue
+        entry: dict[str, Any] = {
+            "bus": cbus,
+            "channel": cname,
+            "since_seq": pre_by_key.get((cbus, cname), 0),
+            "head_seq": item.get("head_seq", 0),
+        }
+        if item.get("mentioned"):
+            entry["mentioned"] = True
+        annotated.append(entry)
+    return annotated
 
 
 def _merge_channels_dirty(
@@ -1509,9 +1636,10 @@ def _print_channel_dirty(entries: list[dict[str, Any]]) -> None:
         cbus = _escape_untrusted_line(item.get("bus"))
         cname = _escape_untrusted_line(item.get("channel"))
         head = item.get("head_seq", 0)
+        since = item.get("since_seq", 0)
         mention_tag = " [MENTIONED]" if item.get("mentioned") else ""
         print(f"CHANNEL DIRTY #{cname} on [{cbus}] (head={head}){mention_tag}")
-        print(f"  | read: nl-bus channel read {cname} --bus {cbus}")
+        print(f"  | read: nl-bus channel read {cname} --bus {cbus} --since-seq {since}")
 
 
 def _poll_once(
@@ -1658,6 +1786,10 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     transient_failures = 0
 
     with _consumer_lock(conn["url"], args.agent, takeover=bool(args.takeover)), _stop_on_sigterm():
+        saved_cursors: dict[str, int] = {}
+        if watched_channels:
+            saved_cursors = _load_channel_cursors(conn["url"], args.agent)
+            _apply_saved_channel_cursors(watched_channels, saved_cursors)
         while True:
             if not no_parent_check and os.getppid() != start_ppid:
                 return 0
@@ -1763,13 +1895,14 @@ def _cmd_listen(args: argparse.Namespace) -> int:
                             if len(accepted) >= MAX_POLL_PER_TARGET:
                                 break
 
-                # Print and flush BEFORE acking so a broken pipe never marks undelivered messages acked.
+                # Print and flush BEFORE acking / advancing saved cursors so a broken pipe never loses updates.
                 render_msgs: list[dict[str, Any]] = []
                 for env in accepted:
                     item = dict(env)
                     if not args.no_ack and isinstance(item.get("id"), str) and isinstance(item.get("lease"), str):
                         item["acked"] = True
                     render_msgs.append(item)
+                render_dirty = _annotate_channels_dirty(watched_channels, channels_dirty)
                 out: dict[str, Any] = {
                     "ok": True,
                     "agent": args.agent,
@@ -1777,8 +1910,8 @@ def _cmd_listen(args: argparse.Namespace) -> int:
                     "messages": render_msgs,
                     "timed_out": False,
                 }
-                if watched_channels or channels_dirty:
-                    out["channels_dirty"] = channels_dirty
+                if watched_channels or render_dirty:
+                    out["channels_dirty"] = render_dirty
                 try:
                     if args.json:
                         _print_json(out)
@@ -1786,12 +1919,15 @@ def _cmd_listen(args: argparse.Namespace) -> int:
                         for env in render_msgs:
                             _print_envelope("MESSAGE", env)
                             print(f"  reply: nl-bus reply {_shown(env.get('id'))} --from {args.agent} -- \"<answer>\"")
-                        if channels_dirty:
-                            _print_channel_dirty(channels_dirty)
+                        if render_dirty:
+                            _print_channel_dirty(render_dirty)
                     sys.stdout.flush()
                 except BrokenPipeError:
                     return 141
 
+                if render_dirty:
+                    _advance_channel_cursors(watched_channels, render_dirty)
+                    _persist_channel_cursors(conn["url"], args.agent, saved_cursors, render_dirty)
                 if accepted and not args.no_ack:
                     try:
                         _ack_delivered(conn, args.agent, accepted)
@@ -1835,6 +1971,63 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     transient_failures = 0
 
     with _consumer_lock(conn["url"], args.agent, takeover=bool(args.takeover)), _stop_on_sigterm():
+        saved_cursors: dict[str, int] = {}
+        if watched_channels:
+            saved_cursors = _load_channel_cursors(conn["url"], args.agent)
+            _apply_saved_channel_cursors(watched_channels, saved_cursors)
+        pending_dirty: dict[tuple[str, str], dict[str, Any]] = {}
+        watch_order = [(w["bus"], w["channel"]) for w in watched_channels]
+
+        def _flush_pending_dirty(*, force_all: bool) -> bool:
+            if not pending_dirty:
+                return True
+            now_flush = time.monotonic()
+            due_keys: list[tuple[str, str]] = []
+            for key in watch_order:
+                p = pending_dirty.get(key)
+                if p is not None and (force_all or (now_flush - p["first_seen"]) >= CHANNEL_DIRTY_BATCH_S):
+                    due_keys.append(key)
+            for key, p in list(pending_dirty.items()):
+                if key not in due_keys and (force_all or (now_flush - p["first_seen"]) >= CHANNEL_DIRTY_BATCH_S):
+                    due_keys.append(key)
+            if not due_keys:
+                return True
+            batch_out: list[dict[str, Any]] = []
+            for key in due_keys:
+                p = pending_dirty[key]
+                entry_out: dict[str, Any] = {
+                    "bus": p["bus"],
+                    "channel": p["channel"],
+                    "since_seq": p["since_seq"],
+                    "head_seq": p["head_seq"],
+                }
+                if p.get("mentioned"):
+                    entry_out["mentioned"] = True
+                batch_out.append(entry_out)
+            try:
+                if emit_jsonl:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "channel_dirty",
+                                "agent": args.agent,
+                                "hub": conn["url"],
+                                "channels_dirty": batch_out,
+                            },
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                    )
+                else:
+                    _print_channel_dirty(batch_out)
+                sys.stdout.flush()
+            except BrokenPipeError:
+                return False
+            _persist_channel_cursors(conn["url"], args.agent, saved_cursors, batch_out)
+            for key in due_keys:
+                pending_dirty.pop(key, None)
+            return True
+
         while True:
             if not no_parent_check and os.getppid() != start_ppid:
                 return 0
@@ -1854,6 +2047,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     last_hb = time.monotonic()
                 except BusCliError as exc:
                     if _is_transient_error(exc):
+                        if not _flush_pending_dirty(force_all=False):
+                            return 0
                         transient_failures += 1
                         print(
                             f"nl-bus: transient heartbeat error ({exc}); retrying with backoff",
@@ -1863,8 +2058,19 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         continue
                     raise
 
-            wait_ms = int(HEARTBEAT_INTERVAL * 1000) if use_v11 else None
-            did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
+            if pending_dirty:
+                earliest_due = min(p["first_seen"] + CHANNEL_DIRTY_BATCH_S for p in pending_dirty.values())
+                until_due = earliest_due - time.monotonic()
+                if until_due > 0:
+                    time.sleep(min(0.15, until_due))
+                    if not no_parent_check and os.getppid() != start_ppid:
+                        return 0
+                wait_ms = None
+                did_long_poll = False
+            else:
+                wait_ms = int(HEARTBEAT_INTERVAL * 1000) if use_v11 else None
+                did_long_poll = bool(use_v11 and wait_ms is not None and wait_ms >= 1000)
+
             try:
                 msgs, use_v11, channels_dirty = _poll_once(
                     conn,
@@ -1877,6 +2083,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 transient_failures = 0
             except BusCliError as exc:
                 if _is_transient_error(exc):
+                    if not _flush_pending_dirty(force_all=False):
+                        return 0
                     transient_failures += 1
                     print(
                         f"nl-bus: transient poll error ({exc}); retrying with backoff",
@@ -1888,6 +2096,42 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
             if not no_parent_check and os.getppid() != start_ppid:
                 return 0
+
+            if channels_dirty:
+                obs_t = time.monotonic()
+                pre_cursor_map = {(w["bus"], w["channel"]): int(w["since_seq"]) for w in watched_channels}
+                for item in channels_dirty:
+                    if not isinstance(item, dict):
+                        continue
+                    cbus = item.get("bus")
+                    cname = item.get("channel")
+                    head = item.get("head_seq")
+                    if not (
+                        isinstance(cbus, str)
+                        and isinstance(cname, str)
+                        and isinstance(head, int)
+                        and not isinstance(head, bool)
+                    ):
+                        continue
+                    key = (cbus, cname)
+                    existing = pending_dirty.get(key)
+                    if existing is None:
+                        pending_dirty[key] = {
+                            "bus": cbus,
+                            "channel": cname,
+                            "since_seq": pre_cursor_map.get(key, 0),
+                            "head_seq": head,
+                            "mentioned": bool(item.get("mentioned")),
+                            "first_seen": obs_t,
+                        }
+                    else:
+                        if head > int(existing["head_seq"]):
+                            existing["head_seq"] = head
+                        if item.get("mentioned"):
+                            existing["mentioned"] = True
+                # Advance in-memory poll cursors so we don't hot-spin during the batch window;
+                # persisted cursors on disk advance ONLY after stdout is printed and flushed.
+                _advance_channel_cursors(watched_channels, channels_dirty)
 
             accepted = _filter_polled_envelopes(conn, args.agent, msgs, allow_patterns)
             for env in accepted:
@@ -1916,29 +2160,11 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                             file=sys.stderr,
                         )
 
-            if channels_dirty:
-                try:
-                    if emit_jsonl:
-                        print(
-                            json.dumps(
-                                {
-                                    "event": "channel_dirty",
-                                    "agent": args.agent,
-                                    "hub": conn["url"],
-                                    "channels_dirty": channels_dirty,
-                                },
-                                separators=(",", ":"),
-                                ensure_ascii=False,
-                            )
-                        )
-                    else:
-                        _print_channel_dirty(channels_dirty)
-                    sys.stdout.flush()
-                except BrokenPipeError:
+            if pending_dirty:
+                if not _flush_pending_dirty(force_all=bool(accepted)):
                     return 0
-                _advance_channel_cursors(watched_channels, channels_dirty)
 
-            if not accepted and not channels_dirty and not did_long_poll:
+            if not accepted and not channels_dirty and not pending_dirty and not did_long_poll:
                 time.sleep(0.25 if use_v11 else POLL_V10_INTERVAL)
 
 
@@ -2947,6 +3173,7 @@ def _cmd_retire(args: argparse.Namespace) -> int:
     conn, _ = _resolve_hub_for_agent(args.agent, args.hub)
     res, _ = _v1_call(conn["url"], conn["token"], "retire", {"agent": args.agent})
     _remove_session_record(args.agent)
+    _remove_channel_cursors(conn["url"], args.agent)
     if args.json:
         _print_json(res)
     else:
