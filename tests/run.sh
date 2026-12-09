@@ -1612,6 +1612,64 @@ seqs_sent = [p["channels"][0]["since_seq"] for p in ch_polls if p["channels"][0]
 assert 0 in seqs_sent and 6 in seqs_sent, seqs_sent
 ' "$CH_WATCH_BURST" "$RES_BETA_ID" "$MOCK_BUS_LOG" "$CURSOR_FILE"
 
+# Channel delete + recreate cursor reset (since_seq > head_seq -> reset: true, since_seq: 0, resets saved cursor)
+"$NL_BUS" channel post cursor-room --from "$RES_ID" --json -m "cursor msg 2" >/dev/null
+"$NL_BUS" channel post cursor-room --from "$RES_ID" --json -m "cursor msg 3" >/dev/null
+"$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room --timeout 2 --json >/dev/null
+"$NL_BUS" channel delete cursor-room --bus research --yes --json >/dev/null
+"$NL_BUS" channel create cursor-room --bus research --json >/dev/null
+"$NL_BUS" channel post cursor-room --from "$RES_ID" --mention res-beta --json -m "recreated msg 1" >/dev/null
+RESET_LIS_JSON=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room --timeout 2 --json)
+RESET_LIS_AFTER=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room --timeout 1 --json)
+RESET_LIS_TXT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --channel research:cursor-room:5 --timeout 2)
+check "nl-bus: listen --channel handles channel delete+recreate reset with reset=true, since_seq=0, --since-seq 0 hint, and cursor reset" \
+  python3 -c '
+import json, sys
+r1 = json.loads(sys.argv[1])
+r2 = json.loads(sys.argv[2])
+txt = sys.argv[3]
+saved = json.load(open(sys.argv[4]))
+assert r1["timed_out"] is False and r1["channels_dirty"] == [{"bus": "research", "channel": "cursor-room", "since_seq": 0, "head_seq": 1, "reset": True, "mentioned": True}], r1
+assert r2["timed_out"] is True and r2["channels_dirty"] == [], r2
+assert saved.get("research/cursor-room") == 1, saved
+assert "CHANNEL DIRTY #cursor-room on [research] (head=1) [RESET] [MENTIONED]" in txt, txt
+assert "  | read: nl-bus channel read cursor-room --bus research --since-seq 0" in txt, txt
+' "$RESET_LIS_JSON" "$RESET_LIS_AFTER" "$RESET_LIS_TXT" "$CURSOR_FILE"
+
+# watch --channel also handles channel delete+recreate (saved cursor 7 -> recreated head_seq 1 -> reset: true, since_seq: 0, cursor reset to 1 without hot-spin)
+"$NL_BUS" channel delete burst-room --bus research --yes --json >/dev/null
+"$NL_BUS" channel create burst-room --bus research --json >/dev/null
+"$NL_BUS" channel post burst-room --from "$RES_ID" --json -m "recreated burst 1" >/dev/null
+CH_WATCH_RESET=$(python3 -c '
+import json, select, subprocess, sys, time
+nl_bus, agent_id = sys.argv[1], sys.argv[2]
+p = subprocess.Popen(
+    [nl_bus, "watch", "--agent", agent_id, "--channel", "research:burst-room", "--jsonl"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    r1, _, _ = select.select([p.stdout], [], [], 5.0)
+    assert r1, "timed out waiting for reset channel_dirty"
+    line1 = p.stdout.readline().strip()
+    r_spin, _, _ = select.select([p.stdout], [], [], 0.5)
+    assert not r_spin, f"watch hot-spun after reset: {p.stdout.readline()!r}"
+    print(line1)
+finally:
+    p.terminate()
+    p.wait(timeout=5)
+' "$NL_BUS" "$RES_BETA_ID")
+check "nl-bus: watch --channel handles channel delete+recreate reset with reset=true, since_seq=0, cursor reset, and no hot-spin" \
+  python3 -c '
+import json, sys
+ev = json.loads(sys.argv[1])
+saved = json.load(open(sys.argv[2]))
+assert ev["event"] == "channel_dirty", ev
+assert ev["channels_dirty"] == [{"bus": "research", "channel": "burst-room", "since_seq": 0, "head_seq": 1, "reset": True}], ev
+assert saved.get("research/burst-room") == 1, saved
+' "$CH_WATCH_RESET" "$CURSOR_FILE"
+
 # leave + retire
 out=$("$NL_BUS" leave --agent "$ALPHA_ID" --bus general --json)
 check "nl-bus: leave removes bus membership" python3 -c 'import json,sys; assert json.loads(sys.argv[1])["ok"] is True' "$out"

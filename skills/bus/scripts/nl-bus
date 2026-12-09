@@ -1569,12 +1569,19 @@ def _annotate_channels_dirty(
         cname = item.get("channel")
         if not (isinstance(cbus, str) and isinstance(cname, str)):
             continue
+        head = item.get("head_seq", 0)
+        prev = pre_by_key.get((cbus, cname), 0)
+        is_reset = bool(item.get("reset")) or (
+            isinstance(head, int) and not isinstance(head, bool) and head < prev
+        )
         entry: dict[str, Any] = {
             "bus": cbus,
             "channel": cname,
-            "since_seq": pre_by_key.get((cbus, cname), 0),
-            "head_seq": item.get("head_seq", 0),
+            "since_seq": 0 if is_reset else prev,
+            "head_seq": head,
         }
+        if is_reset:
+            entry["reset"] = True
         if item.get("mentioned"):
             entry["mentioned"] = True
         annotated.append(entry)
@@ -1602,10 +1609,19 @@ def _merge_channels_dirty(
             cur = by_key[key]
             head = item.get("head_seq")
             cur_head = cur.get("head_seq")
-            if isinstance(head, int) and (not isinstance(cur_head, int) or head > cur_head):
-                cur["head_seq"] = head
-            if item.get("mentioned"):
-                cur["mentioned"] = True
+            if item.get("reset") and not cur.get("reset"):
+                cur["reset"] = True
+                if isinstance(head, int) and not isinstance(head, bool):
+                    cur["head_seq"] = head
+                cur["mentioned"] = bool(item.get("mentioned"))
+            else:
+                if isinstance(head, int) and not isinstance(head, bool):
+                    if not isinstance(cur_head, int) or head > cur_head:
+                        cur["head_seq"] = head
+                if item.get("reset"):
+                    cur["reset"] = True
+                if item.get("mentioned"):
+                    cur["mentioned"] = True
     return [by_key[k] for k in order]
 
 
@@ -1613,20 +1629,37 @@ def _advance_channel_cursors(
     watches: list[dict[str, Any]],
     dirty: list[dict[str, Any]],
 ) -> None:
-    heads: dict[tuple[str, str], int] = {}
+    updates: dict[tuple[str, str], tuple[int, bool]] = {}
     for item in dirty:
         if not isinstance(item, dict):
             continue
         cbus = item.get("bus")
         cname = item.get("channel")
         head = item.get("head_seq")
-        if isinstance(cbus, str) and isinstance(cname, str) and isinstance(head, int) and not isinstance(head, bool):
+        if (
+            isinstance(cbus, str)
+            and isinstance(cname, str)
+            and isinstance(head, int)
+            and not isinstance(head, bool)
+            and 0 <= head < 2**63 - 1
+        ):
             key = (cbus, cname)
-            heads[key] = max(heads.get(key, 0), head)
+            is_reset = bool(item.get("reset"))
+            prev_entry = updates.get(key)
+            if prev_entry is None:
+                updates[key] = (head, is_reset)
+            else:
+                prev_head, prev_reset = prev_entry
+                if is_reset and not prev_reset:
+                    updates[key] = (head, True)
+                else:
+                    updates[key] = (max(prev_head, head), prev_reset or is_reset)
     for w in watches:
         key = (w["bus"], w["channel"])
-        if key in heads and heads[key] > int(w["since_seq"]):
-            w["since_seq"] = heads[key]
+        if key in updates:
+            head, is_reset = updates[key]
+            if is_reset or head != int(w["since_seq"]):
+                w["since_seq"] = head
 
 
 def _print_channel_dirty(entries: list[dict[str, Any]]) -> None:
@@ -1637,8 +1670,9 @@ def _print_channel_dirty(entries: list[dict[str, Any]]) -> None:
         cname = _escape_untrusted_line(item.get("channel"))
         head = item.get("head_seq", 0)
         since = item.get("since_seq", 0)
+        reset_tag = " [RESET]" if item.get("reset") else ""
         mention_tag = " [MENTIONED]" if item.get("mentioned") else ""
-        print(f"CHANNEL DIRTY #{cname} on [{cbus}] (head={head}){mention_tag}")
+        print(f"CHANNEL DIRTY #{cname} on [{cbus}] (head={head}){reset_tag}{mention_tag}")
         print(f"  | read: nl-bus channel read {cname} --bus {cbus} --since-seq {since}")
 
 
@@ -2001,6 +2035,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     "since_seq": p["since_seq"],
                     "head_seq": p["head_seq"],
                 }
+                if p.get("reset"):
+                    entry_out["reset"] = True
                 if p.get("mentioned"):
                     entry_out["mentioned"] = True
                 batch_out.append(entry_out)
@@ -2114,16 +2150,24 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     ):
                         continue
                     key = (cbus, cname)
+                    prev_cursor = pre_cursor_map.get(key, 0)
+                    is_reset = bool(item.get("reset")) or head < prev_cursor
                     existing = pending_dirty.get(key)
                     if existing is None:
                         pending_dirty[key] = {
                             "bus": cbus,
                             "channel": cname,
-                            "since_seq": pre_cursor_map.get(key, 0),
+                            "since_seq": 0 if is_reset else prev_cursor,
                             "head_seq": head,
                             "mentioned": bool(item.get("mentioned")),
+                            "reset": is_reset,
                             "first_seen": obs_t,
                         }
+                    elif is_reset:
+                        existing["since_seq"] = 0
+                        existing["head_seq"] = head
+                        existing["reset"] = True
+                        existing["mentioned"] = bool(item.get("mentioned"))
                     else:
                         if head > int(existing["head_seq"]):
                             existing["head_seq"] = head

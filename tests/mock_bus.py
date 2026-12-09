@@ -378,15 +378,19 @@ class _BusState:
             if ch is None:
                 continue
             head_seq = int(ch["next_seq"])
-            if head_seq > since_seq:
+            if head_seq > since_seq or since_seq > head_seq:
+                is_reset = since_seq > head_seq
                 item: dict[str, Any] = {
                     "bus": cbus,
                     "channel": cname,
                     "head_seq": head_seq,
                 }
-                if polled_set:
+                if is_reset:
+                    item["reset"] = True
+                if polled_set and head_seq > 0:
+                    scan_since = 0 if is_reset else since_seq
                     for msg in ch["messages"]:
-                        if since_seq < int(msg["seq"]) <= head_seq:
+                        if scan_since < int(msg["seq"]) <= head_seq:
                             if any(m in polled_set for m in (msg.get("mentions") or [])):
                                 item["mentioned"] = True
                                 break
@@ -721,6 +725,7 @@ class _BusState:
                 "messages": [],
             }
             self.channels[key] = ch
+            self.cond.notify_all()
             return 200, {"ok": True, **self._channel_summary(ch), "created": True}
 
     def channel_list(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
