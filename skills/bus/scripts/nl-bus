@@ -72,6 +72,10 @@ ACK_ON_STDIN_TIMEOUT_S = 8.0
 WAIT_POLL_INTERVAL_S = 0.075
 DAEMON_MANAGED_MARKER = "managed-by: nonlocally/agent-plugins nl-bus-daemon"
 LAUNCHD_LABEL = "org.nonlocally.nl-bus-daemon"
+_LAUNCHD_DOMAIN_MISSING_RE = re.compile(
+    r"could not find (?:specified )?domain|domain does not support specified action",
+    re.IGNORECASE,
+)
 SYSTEMD_UNIT_NAME = "nl-bus-daemon.service"
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -5804,6 +5808,7 @@ def _cmd_daemon_install(args: argparse.Namespace) -> int:
             subprocess.run(["launchctl", "bootout", f"{dom}/{LAUNCHD_LABEL}"], capture_output=True)
         if _daemon_is_running()[0]:
             _stop_daemon(timeout_s=10.0)
+        subprocess.run(["launchctl", "enable", f"{gui_domain}/{LAUNCHD_LABEL}"], capture_output=True)
         proc = subprocess.run(
             ["launchctl", "bootstrap", gui_domain, str(svc_path)],
             capture_output=True,
@@ -5813,23 +5818,35 @@ def _cmd_daemon_install(args: argparse.Namespace) -> int:
             loaded = True
             domain = gui_domain
         else:
-            # Headless SSH/tmux sessions lack the Aqua gui/<uid> domain (often rc 125).
-            # user/<uid> runs in the Background session and requires LimitLoadToSessionType=Background
-            # on macOS (otherwise launchctl bootstrap rejects an Aqua-default plist with rc 5).
-            _, _, user_content = _daemon_service_spec(launchd_session_type="Background")
-            _write_service_file(svc_path, user_content)
-            proc_user = subprocess.run(
-                ["launchctl", "bootstrap", user_domain, str(svc_path)],
-                capture_output=True,
-                text=True,
-            )
-            if proc_user.returncode == 0:
-                loaded = True
-                domain = user_domain
+            gui_text = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+            gui_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            gui_domain_missing = proc.returncode in (112, 125) or bool(_LAUNCHD_DOMAIN_MISSING_RE.search(gui_text))
+            if gui_domain_missing:
+                # Headless SSH/tmux sessions lack the Aqua gui/<uid> domain (rc 112/125).
+                # user/<uid> runs in the Background session and requires LimitLoadToSessionType=Background
+                # on macOS (otherwise launchctl bootstrap rejects an Aqua-default plist with rc 5).
+                _, _, user_content = _daemon_service_spec(launchd_session_type="Background")
+                _write_service_file(svc_path, user_content)
+                subprocess.run(["launchctl", "enable", f"{user_domain}/{LAUNCHD_LABEL}"], capture_output=True)
+                proc_user = subprocess.run(
+                    ["launchctl", "bootstrap", user_domain, str(svc_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc_user.returncode == 0:
+                    loaded = True
+                    domain = user_domain
+                    note = (
+                        f"no Aqua {gui_domain} session available; loaded into {user_domain} "
+                        f"(reinstall from a console login to move to {gui_domain})."
+                    )
+                else:
+                    # Restore the Aqua plist if user/<uid> also fails so a later console login can still load it.
+                    _write_service_file(svc_path, content)
+                    user_err = (proc_user.stderr or proc_user.stdout or f"exit {proc_user.returncode}").strip()
+                    note = f"{gui_domain}: {gui_err}; {user_domain}: {user_err}"
             else:
-                gui_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                user_err = (proc_user.stderr or proc_user.stdout or f"exit {proc_user.returncode}").strip()
-                note = f"{gui_domain}: {gui_err}; {user_domain}: {user_err}"
+                note = f"{gui_domain}: {gui_err}"
     elif manager == "systemd" and shutil.which("systemctl"):
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
         subprocess.run(["systemctl", "--user", "stop", SYSTEMD_UNIT_NAME], capture_output=True)
@@ -5862,7 +5879,7 @@ def _cmd_daemon_install(args: argparse.Namespace) -> int:
         dom_str = f", domain={domain}" if domain else ""
         print(f"Installed {manager} service at {svc_path} (loaded={str(loaded).lower()}{dom_str}).")
         if note:
-            print(f"  note: {note}", file=sys.stderr)
+            print(f"  note: {note}", file=sys.stdout if loaded else sys.stderr)
     return 0
 
 

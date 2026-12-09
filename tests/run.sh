@@ -2830,11 +2830,20 @@ if cmd == "bootout":
     sys.stderr.write("Boot-out failed: 113: Could not find specified service\n")
     sys.exit(113)
 
+if cmd == "enable":
+    if mode in ("user_fallback", "both_fail") and target.startswith("gui/"):
+        sys.stderr.write("Enable failed: 125: Domain does not support specified action\n")
+        sys.exit(125)
+    sys.exit(0)
+
 if cmd == "bootstrap":
     plist_path = args[2] if len(args) > 2 else ""
     plist_txt = open(plist_path, "r", encoding="utf-8").read() if plist_path else ""
     has_bg = bool(re.search(r"<key>LimitLoadToSessionType</key>\s*<string>Background</string>", plist_txt))
     if target.startswith("gui/"):
+        if mode == "gui_io_error":
+            sys.stderr.write("Bootstrap failed: 5: Input/output error\n")
+            sys.exit(5)
         if mode in ("user_fallback", "both_fail"):
             sys.stderr.write("Bootstrap failed: 125: Domain does not support specified action\n")
             sys.exit(125)
@@ -2889,32 +2898,39 @@ assert not os.path.exists(sys.argv[2]), "plist should not exist after --dry-run"
 assert open(sys.argv[3]).read() == "", "launchctl should not be invoked during --dry-run"
 ' "$LD_DRY" "$PLIST_PATH" "$LAUNCHCTL_LOG"
 
-# 2) Headless SSH/tmux fallback: gui/<uid> rc 125 -> rewrites with Background session -> user/<uid> rc 0
+# 2) Headless SSH/tmux fallback: gui/<uid> rc 125 -> rewrites with Background session -> user/<uid> rc 0 + fallback note
 LD_INST=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="user_fallback" \
   run_nl_bus_launchd daemon install --json)
 LD_INST_RC=$?
-check "nl-bus: daemon install falls back from gui/<uid> (rc 125) to user/<uid> with Background session and dual bootout" \
+LD_INST_CALLS=$(cat "$LAUNCHCTL_LOG")
+LD_INST_TXT=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="user_fallback" \
+  run_nl_bus_launchd daemon install 2>"$T/ld_inst_txt.err")
+check "nl-bus: daemon install falls back from gui/<uid> (rc 125) to user/<uid> with Background session, dual bootout, and fallback note" \
   python3 -c '
 import json, plistlib, shutil, subprocess, sys
 d = json.loads(sys.argv[1])
-rc, uid, plist_p, log_p = int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
-calls = [l.strip() for l in open(log_p) if l.strip()]
+rc, uid, plist_p, calls_raw, txt_out = int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+calls = [l.strip() for l in calls_raw.splitlines() if l.strip()]
 plist_bytes = open(plist_p, "rb").read()
 plist_txt = plist_bytes.decode("utf-8")
 parsed = plistlib.loads(plist_bytes)
 if shutil.which("plutil"):
     subprocess.check_call(["plutil", "-lint", plist_p], stdout=subprocess.DEVNULL)
 assert rc == 0 and d["ok"] is True and d["loaded"] is True and d["domain"] == f"user/{uid}", (rc, d)
+assert f"no Aqua gui/{uid} session available" in d.get("note", "") and f"user/{uid}" in d.get("note", ""), d
+assert f"domain=user/{uid}" in txt_out and f"no Aqua gui/{uid} session available" in txt_out, txt_out
 assert "managed-by: nonlocally/agent-plugins nl-bus-daemon" in plist_txt, plist_txt
 assert parsed["Label"] == "org.nonlocally.nl-bus-daemon", parsed
 assert parsed.get("LimitLoadToSessionType") == "Background", parsed
 assert calls == [
     f"bootout gui/{uid}/org.nonlocally.nl-bus-daemon",
     f"bootout user/{uid}/org.nonlocally.nl-bus-daemon",
+    f"enable gui/{uid}/org.nonlocally.nl-bus-daemon",
     f"bootstrap gui/{uid} {plist_p}",
+    f"enable user/{uid}/org.nonlocally.nl-bus-daemon",
     f"bootstrap user/{uid} {plist_p}",
 ], calls
-' "$LD_INST" "$LD_INST_RC" "$UID_NOW" "$PLIST_PATH" "$LAUNCHCTL_LOG"
+' "$LD_INST" "$LD_INST_RC" "$UID_NOW" "$PLIST_PATH" "$LD_INST_CALLS" "$LD_INST_TXT"
 
 # 3) uninstall --dry-run is side-effect-free; live uninstall boots out BOTH gui/<uid> and user/<uid> and removes plist
 : >"$LAUNCHCTL_LOG"
@@ -2938,32 +2954,57 @@ assert calls == [
 ], calls
 ' "$LD_UDRY" "$LD_UNINST" "$LD_UNINST_RC" "$UID_NOW" "$PLIST_PATH" "$LAUNCHCTL_LOG"
 
-# 4) Console login happy path (gui/<uid> succeeds) + both-domains-fail reporting
+# 4) Console login happy path (gui/<uid> succeeds) + S1 (gui rc 5 does NOT fall back) + S2 (both fail restores Aqua plist)
 : >"$LAUNCHCTL_LOG"
 LD_GUI=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="gui_ok" \
   run_nl_bus_launchd daemon install --json)
 GUI_PLIST_TXT=$(cat "$PLIST_PATH")
 GUI_CALLS=$(cat "$LAUNCHCTL_LOG")
+
+: >"$LAUNCHCTL_LOG"
+LD_GUI_RC5=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="gui_io_error" \
+  run_nl_bus_launchd daemon install --json)
+GUI_RC5_PLIST_TXT=$(cat "$PLIST_PATH")
+GUI_RC5_CALLS=$(cat "$LAUNCHCTL_LOG")
+
 : >"$LAUNCHCTL_LOG"
 LD_BOTH_FAIL=$(PATH="$T/stub-bin:$PATH" STUB_LAUNCHCTL_LOG="$LAUNCHCTL_LOG" STUB_LAUNCHCTL_MODE="both_fail" \
   run_nl_bus_launchd daemon install --json)
-check "nl-bus: daemon install uses gui/<uid> when available (no Background limit) and reports both errors if gui and user fail" \
+BOTH_FAIL_PLIST_TXT=$(cat "$PLIST_PATH")
+check "nl-bus: daemon install uses gui/<uid> when available, does not fall back on gui rc 5, and restores Aqua plist if both domains fail" \
   python3 -c '
 import json, sys
-gui_d, gui_plist, gui_calls_raw, fail_d, uid, plist_p = (
-    json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5], sys.argv[6]
-)
+gui_d, gui_plist, gui_calls_raw = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+rc5_d, rc5_plist, rc5_calls_raw = json.loads(sys.argv[4]), sys.argv[5], sys.argv[6]
+fail_d, fail_plist, uid, plist_p = json.loads(sys.argv[7]), sys.argv[8], sys.argv[9], sys.argv[10]
 gui_calls = [l.strip() for l in gui_calls_raw.splitlines() if l.strip()]
-assert gui_d["ok"] is True and gui_d["loaded"] is True and gui_d["domain"] == f"gui/{uid}", gui_d
+rc5_calls = [l.strip() for l in rc5_calls_raw.splitlines() if l.strip()]
+
+assert gui_d["ok"] is True and gui_d["loaded"] is True and gui_d["domain"] == f"gui/{uid}" and "note" not in gui_d, gui_d
 assert "LimitLoadToSessionType" not in gui_plist, gui_plist
 assert gui_calls == [
     f"bootout gui/{uid}/org.nonlocally.nl-bus-daemon",
     f"bootout user/{uid}/org.nonlocally.nl-bus-daemon",
+    f"enable gui/{uid}/org.nonlocally.nl-bus-daemon",
     f"bootstrap gui/{uid} {plist_p}",
 ], gui_calls
+
+# S1: gui rc 5 must NOT fall back to user/<uid> and must keep Aqua plist intact
+assert rc5_d["ok"] is True and rc5_d["loaded"] is False and "domain" not in rc5_d, rc5_d
+assert f"gui/{uid}:" in rc5_d.get("note", "") and "Input/output error" in rc5_d.get("note", ""), rc5_d
+assert "LimitLoadToSessionType" not in rc5_plist, rc5_plist
+assert rc5_calls == [
+    f"bootout gui/{uid}/org.nonlocally.nl-bus-daemon",
+    f"bootout user/{uid}/org.nonlocally.nl-bus-daemon",
+    f"enable gui/{uid}/org.nonlocally.nl-bus-daemon",
+    f"bootstrap gui/{uid} {plist_p}",
+], rc5_calls
+
+# S2: gui rc 125 + user failure must report both errors AND restore the Aqua plist on disk
 assert fail_d["ok"] is True and fail_d["loaded"] is False and "domain" not in fail_d, fail_d
 assert f"gui/{uid}:" in fail_d.get("note", "") and f"user/{uid}:" in fail_d.get("note", ""), fail_d
-' "$LD_GUI" "$GUI_PLIST_TXT" "$GUI_CALLS" "$LD_BOTH_FAIL" "$UID_NOW" "$PLIST_PATH"
+assert "LimitLoadToSessionType" not in fail_plist, fail_plist
+' "$LD_GUI" "$GUI_PLIST_TXT" "$GUI_CALLS" "$LD_GUI_RC5" "$GUI_RC5_PLIST_TXT" "$GUI_RC5_CALLS" "$LD_BOTH_FAIL" "$BOTH_FAIL_PLIST_TXT" "$UID_NOW" "$PLIST_PATH"
 
 # ── install.sh: new --api-key-stdin and ~/.local/bin shims ───────────────────────────────────
 
