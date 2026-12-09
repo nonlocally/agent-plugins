@@ -9,6 +9,8 @@ heartbeat, poll_device (v1.1 wait_ms), ack, send, reply, leave, retire.
 from __future__ import annotations
 
 import json
+import select
+import socket
 import socketserver
 import sys
 import threading
@@ -38,10 +40,17 @@ class _BusState:
         self.agents: dict[str, dict[str, Any]] = {}
         self.by_session_key: dict[str, str] = {}
         self.queues: dict[str, list[dict[str, Any]]] = {}
+        self.in_flight: dict[str, dict[str, dict[str, Any]]] = {}
         self.messages: dict[str, dict[str, Any]] = {}
+        self.dropped_send_ids: set[str] = set()
+        self.dropped_poll_agents: set[str] = set()
         self.acks: list[dict[str, Any]] = []
         self.device_auths: dict[str, dict[str, Any]] = {}
         self.heartbeats: list[dict[str, Any]] = []
+        self.topologies: dict[str, dict[str, Any]] = {}
+        self.work_queues: dict[tuple[str, str], dict[str, Any]] = {}
+        self.next_q = 1
+        self.next_qi = 1
 
     def snapshot(self) -> dict[str, Any]:
         with self.cond:
@@ -167,7 +176,15 @@ class _BusState:
             target = self._resolve_target(str(body.get("target") or ""), bus)
             if not target:
                 return 404, {"error": "unknown target", "code": "unknown_target"}
-            mid = f"m_{self.next_msg:032x}"
+            mid = str(body.get("id") or f"m_{self.next_msg:032x}")
+            existing = self.messages.get(mid)
+            if existing is not None:
+                return 200, {
+                    "ok": True,
+                    "id": mid,
+                    "target": existing["target"],
+                    "conversation_id": existing["conversation_id"],
+                }
             self.next_msg += 1
             cid = f"c_{self.next_conv:032x}"
             self.next_conv += 1
@@ -222,28 +239,40 @@ class _BusState:
             self.cond.notify_all()
             return 200, {"ok": True, "id": mid, "conversation_id": orig["conversation_id"]}
 
-    def poll_device(self, body: dict[str, Any]) -> dict[str, Any]:
+    def poll_device(self, body: dict[str, Any], *, is_disconnected: Any = None) -> dict[str, Any]:
         agents = [a for a in (body.get("agents") or []) if isinstance(a, str)]
         wait_ms = body.get("wait_ms")
+        max_per_target = int(body.get("max_per_target") or 1)
         deadline = time.monotonic() + (min(float(wait_ms) / 1000.0, 25.0) if isinstance(wait_ms, (int, float)) else 0.0)
         with self.cond:
             while True:
+                if is_disconnected is not None and is_disconnected():
+                    return {"ok": True, "messages": []}
                 out: list[dict[str, Any]] = []
                 for aid in agents:
                     q = self.queues.get(aid)
-                    if q:
-                        out.extend(q)
-                        q.clear()
+                    leased_map = self.in_flight.setdefault(aid, {})
+                    slots = max(0, max_per_target - len(leased_map))
+                    if q and slots > 0:
+                        take = q[:slots]
+                        del q[:slots]
+                        for item in take:
+                            leased_map[str(item["id"])] = item
+                        out.extend(take)
                 if out:
                     return {"ok": True, "messages": out}
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {"ok": True, "messages": []}
-                self.cond.wait(timeout=remaining)
+                self.cond.wait(timeout=min(remaining, 0.1))
 
     def ack(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.cond:
             self.acks.append(dict(body))
+            aid = str(body.get("agent") or "")
+            mid = str(body.get("id") or "")
+            if aid in self.in_flight:
+                self.in_flight[aid].pop(mid, None)
             return {"ok": True}
 
     def leave(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -260,6 +289,225 @@ class _BusState:
             self.agents.pop(aid, None)
             self.queues.pop(aid, None)
             return {"ok": True}
+
+    def send_batch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        items = body.get("items") or []
+        results: list[dict[str, Any]] = []
+        sent = 0
+        failed = 0
+        for item in items:
+            if not isinstance(item, dict):
+                failed += 1
+                results.append({"ok": False, "code": "invalid_request", "error": "invalid item"})
+                continue
+            status, payload = self.send(item)
+            if status == 200:
+                sent += 1
+                results.append({"ok": True, **payload})
+            else:
+                failed += 1
+                results.append({"ok": False, **payload})
+        return 200, {"ok": True, "sent": sent, "failed": failed, "results": results}
+
+    def bus_acl_summary(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        bus = str(body.get("bus") or "")
+        if bus not in ("general", "research"):
+            return 404, {"error": "bus not found", "code": "not_found"}
+        return 200, {
+            "ok": True,
+            "bus": bus,
+            "visibility": "open" if bus == "general" else "private",
+            "acl_version": 3,
+            "explicit_accounts": [{"user": "ada", "owui_subs": ["sub-ada-1"]}],
+            "group_ids": [],
+            "has_unlinked_principals": False,
+            "has_active_event_guests": False,
+            "has_gateway_viewers": False,
+        }
+
+    def topology_get(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = f"{body.get('bus')}/{body.get('swarm_id') or ''}"
+        return 200, {
+            "ok": True,
+            "bus": body.get("bus"),
+            "swarm_id": body.get("swarm_id"),
+            "topology": self.topologies.get(key),
+        }
+
+    def topology_put(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = f"{body.get('bus')}/{body.get('swarm_id') or ''}"
+        cur = self.topologies.get(key)
+        cur_ver = int(cur["version"]) if cur else 0
+        if_ver = body.get("if_version")
+        if if_ver is not None and int(if_ver) != cur_ver:
+            return 409, {"error": f"version conflict (current {cur_ver})", "code": "version_conflict"}
+        if body.get("spec") is None:
+            self.topologies.pop(key, None)
+            return 200, {"ok": True, "bus": body.get("bus"), "swarm_id": body.get("swarm_id"), "cleared": True}
+        spec = body["spec"]
+        new_ver = cur_ver + 1
+        topo = {
+            "version": new_ver,
+            "default": str(spec.get("default", "deny")),
+            "rule_count": len(spec.get("rules") or []),
+            "spec": spec,
+            "spec_sha256": "0" * 64,
+            "active": bool(body.get("activate", True)),
+        }
+        self.topologies[key] = topo
+        return 200, {"ok": True, "bus": body.get("bus"), "swarm_id": body.get("swarm_id"), "topology": topo}
+
+    def queue_list(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        bus = str(body.get("bus") or "")
+        out = []
+        for (bname, _qname), q in self.work_queues.items():
+            if bname != bus:
+                continue
+            counts = {"ready": 0, "claimed": 0, "acked": 0, "dead": 0, "cancelled": 0}
+            for it in q["items"]:
+                if it["state"] in counts:
+                    counts[it["state"]] += 1
+            out.append({
+                "id": q["id"],
+                "name": q["name"],
+                "swarm_id": q.get("swarm_id"),
+                "mode": q["mode"],
+                "shared": q["shared"],
+                "pending": counts["ready"],
+                "claimed": counts["claimed"],
+                "acked": counts["acked"],
+                "dead": counts["dead"],
+                "cancelled": counts["cancelled"],
+                "metadata": q["metadata"],
+            })
+        return 200, {"ok": True, "bus": bus, "queues": out}
+
+    def queue_create(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        bus = str(body.get("bus") or "")
+        name = str(body.get("name") or "")
+        key = (bus, name)
+        if key not in self.work_queues:
+            qid = f"q_{self.next_q:016x}"
+            self.next_q += 1
+            self.work_queues[key] = {
+                "id": qid,
+                "bus": bus,
+                "name": name,
+                "mode": str(body.get("mode") or "unordered"),
+                "shared": bool(body.get("shared")),
+                "swarm_id": body.get("swarm_id"),
+                "metadata": body.get("metadata") or {},
+                "items": [],
+            }
+        q = self.work_queues[key]
+        return 200, {"ok": True, "queue_id": q["id"], "name": q["name"], "bus": bus, "mode": q["mode"], "shared": q["shared"]}
+
+    def queue_put(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = (str(body.get("bus") or ""), str(body.get("queue") or ""))
+        q = self.work_queues.get(key)
+        if not q:
+            return 404, {"error": "unknown queue", "code": "not_found"}
+        out_items = []
+        for entry in body.get("items") or []:
+            iid = f"qi_{self.next_qi:016x}"
+            self.next_qi += 1
+            rec = {
+                "id": iid,
+                "client_item_id": entry.get("id"),
+                "body": entry.get("body"),
+                "group_key": entry.get("group_key"),
+                "affinity_key": entry.get("affinity_key"),
+                "tag": entry.get("tag"),
+                "state": "ready",
+                "attempts": 0,
+                "lease": None,
+            }
+            q["items"].append(rec)
+            out_items.append({"id": iid, "state": "ready"})
+        return 200, {"ok": True, "queue_id": q["id"], "queue": q["name"], "items": out_items}
+
+    def queue_claim(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = (str(body.get("bus") or ""), str(body.get("queue") or ""))
+        q = self.work_queues.get(key)
+        if not q:
+            return 404, {"error": "unknown queue", "code": "not_found"}
+        max_n = int(body.get("max") or 1)
+        claimed = []
+        for it in q["items"]:
+            if it["state"] == "ready" and len(claimed) < max_n:
+                it["state"] = "claimed"
+                it["attempts"] += 1
+                it["lease"] = f"ql_{it['id']}"
+                claimed.append(dict(it))
+        return 200, {"ok": True, "queue_id": q["id"], "queue": q["name"], "items": claimed}
+
+    def queue_extend(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return 200, {"ok": True, "id": body.get("id"), "lease": body.get("lease"), "lease_seconds": body.get("lease_s")}
+
+    def queue_ack(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = (str(body.get("bus") or ""), str(body.get("queue") or ""))
+        q = self.work_queues.get(key)
+        if not q:
+            return 404, {"error": "unknown queue", "code": "not_found"}
+        for it in q["items"]:
+            if it["id"] == body.get("id"):
+                it["state"] = "acked"
+                it["body"] = None
+        return 200, {"ok": True, "queue_id": q["id"], "queue": q["name"], "acked": 1, "failed": 0}
+
+    def queue_nack(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = (str(body.get("bus") or ""), str(body.get("queue") or ""))
+        q = self.work_queues.get(key)
+        if not q:
+            return 404, {"error": "unknown queue", "code": "not_found"}
+        action = str(body.get("action") or "requeue")
+        new_state = "dead" if action == "dead" else "ready"
+        for it in q["items"]:
+            if it["id"] == body.get("id"):
+                it["state"] = new_state
+        return 200, {"ok": True, "id": body.get("id"), "state": new_state}
+
+    def queue_cancel(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = (str(body.get("bus") or ""), str(body.get("queue") or ""))
+        q = self.work_queues.get(key)
+        if not q:
+            return 404, {"error": "unknown queue", "code": "not_found"}
+        ids = set(body.get("ids") or [])
+        tags = set(body.get("tags") or [])
+        gkeys = set(body.get("group_keys") or [])
+        akeys = set(body.get("affinity_keys") or [])
+        cids = set(body.get("client_item_ids") or [])
+        cancelled_items = []
+        for it in q["items"]:
+            if it["state"] not in ("ready", "claimed"):
+                continue
+            if (
+                it["id"] in ids
+                or (it.get("client_item_id") in cids)
+                or (it.get("tag") in tags)
+                or (it.get("group_key") in gkeys)
+                or (it.get("affinity_key") in akeys)
+            ):
+                it["state"] = "cancelled"
+                it["body"] = None
+                cancelled_items.append({"id": it["id"], "client_item_id": it.get("client_item_id")})
+        return 200, {
+            "ok": True,
+            "bus": q["bus"],
+            "queue_id": q["id"],
+            "queue": q["name"],
+            "cancelled_count": len(cancelled_items),
+            "has_more": False,
+            "cancelled": cancelled_items,
+        }
+
+    def queue_set_metadata(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = (str(body.get("bus") or ""), str(body.get("queue") or ""))
+        q = self.work_queues.get(key)
+        if not q:
+            return 404, {"error": "unknown queue", "code": "not_found"}
+        q["metadata"] = body.get("metadata") or {}
+        return 200, {"ok": True, "queue_id": q["id"], "metadata": q["metadata"]}
 
     def device_auth_start(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.cond:
@@ -416,12 +664,75 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, STATE.heartbeat(body))
         elif op == "send":
             status, payload = STATE.send(body)
+            mid = str(body.get("id") or "")
+            if status == 200 and body.get("message") == "__DROP_SEND_ONCE__" and mid not in STATE.dropped_send_ids:
+                STATE.dropped_send_ids.add(mid)
+                self.close_connection = True
+                return
+            self._send_json(status, payload)
+        elif op == "send_batch":
+            status, payload = STATE.send_batch(body)
+            self._send_json(status, payload)
+        elif op == "bus_acl_summary":
+            status, payload = STATE.bus_acl_summary(body)
+            self._send_json(status, payload)
+        elif op == "topology_get":
+            status, payload = STATE.topology_get(body)
+            self._send_json(status, payload)
+        elif op == "topology_put":
+            status, payload = STATE.topology_put(body)
+            self._send_json(status, payload)
+        elif op == "queue_list":
+            status, payload = STATE.queue_list(body)
+            self._send_json(status, payload)
+        elif op == "queue_create":
+            status, payload = STATE.queue_create(body)
+            self._send_json(status, payload)
+        elif op == "queue_put":
+            status, payload = STATE.queue_put(body)
+            self._send_json(status, payload)
+        elif op == "queue_claim":
+            status, payload = STATE.queue_claim(body)
+            self._send_json(status, payload)
+        elif op == "queue_extend":
+            status, payload = STATE.queue_extend(body)
+            self._send_json(status, payload)
+        elif op == "queue_ack":
+            status, payload = STATE.queue_ack(body)
+            self._send_json(status, payload)
+        elif op == "queue_nack":
+            status, payload = STATE.queue_nack(body)
+            self._send_json(status, payload)
+        elif op == "queue_cancel":
+            status, payload = STATE.queue_cancel(body)
+            self._send_json(status, payload)
+        elif op == "queue_set_metadata":
+            status, payload = STATE.queue_set_metadata(body)
             self._send_json(status, payload)
         elif op == "reply":
             status, payload = STATE.reply(body)
             self._send_json(status, payload)
         elif op == "poll_device":
-            self._send_json(200, STATE.poll_device(body))
+            poll_agents = [a for a in (body.get("agents") or []) if isinstance(a, str)]
+            for aid in poll_agents:
+                agent_rec = STATE.agents.get(aid)
+                if agent_rec and agent_rec.get("name") == "drop-watch" and aid not in STATE.dropped_poll_agents:
+                    STATE.dropped_poll_agents.add(aid)
+                    self.close_connection = True
+                    return
+            sock = self.connection
+
+            def _disconnected() -> bool:
+                try:
+                    r, _, _ = select.select([sock], [], [], 0)
+                    if r:
+                        data = sock.recv(1, socket.MSG_PEEK)
+                        return len(data) == 0
+                except OSError:
+                    return True
+                return False
+
+            self._send_json(200, STATE.poll_device(body, is_disconnected=_disconnected))
         elif op == "ack":
             self._send_json(200, STATE.ack(body))
         elif op == "leave":

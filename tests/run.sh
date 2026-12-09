@@ -882,7 +882,7 @@ TO_STATUS=$?
 check "nl-bus: send --wait exits 2 with timed_out=true when no reply arrives" \
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert int(sys.argv[2])==2 and d["ok"] is False and d["timed_out"] is True' "$T/timeout.json" "$TO_STATUS"
 # Drain beta's queued messages before allow-from tests
-"$NL_BUS" listen --agent "$BETA_ID" --timeout 1 --json >/dev/null
+"$NL_BUS" listen --agent "$BETA_ID" --timeout 1 --drain --json >/dev/null
 
 # --allow-from blocks disallowed sender AND missing sender.user (G10b)
 ANON_JSON=$("$NL_BUS" register --bus general --name anon-sender --direct --json)
@@ -896,6 +896,341 @@ check "nl-bus: listen --allow-from blocks disallowed and userless senders, acks 
     python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"messages\"]==[] and d[\"timed_out\"] is True" "$1" &&
     python3 -c "import json,sys; lines=[json.loads(l) for l in open(sys.argv[1])]; acks=[json.loads(r[\"body\"]) for r in lines if r[\"body\"] and json.loads(r[\"body\"]).get(\"op\")==\"ack\"]; assert sum(1 for a in acks if a.get(\"status\")==\"failed\" and \"allow-from\" in a.get(\"detail\",\"\")) >= 2" "$3"
   ' _ "$BLOCK_OUT" "$T/block.err" "$MOCK_BUS_LOG"
+
+# ── nl-bus v0.8.0: locks, print-then-ack, drain/watch, multi-send, bus inference, inputs, acl/topology/queue ──
+
+# 1. --bus inference from --from session + fail closed when missing (never default to general!)
+RES_JSON=$("$NL_BUS" register --bus research --name res-alpha --direct --json)
+RES_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$RES_JSON")
+RES_BETA_JSON=$("$NL_BUS" register --bus research --name res-beta --direct --json)
+RES_BETA_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$RES_BETA_JSON")
+INFER_OUT=$("$NL_BUS" send res-beta --from "$RES_ID" --json -m "inferred bus hello")
+check "nl-bus: send infers --bus from --from session and attaches m_<32hex> client id" \
+  python3 -c '
+import json, re, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and re.fullmatch(r"m_[0-9a-f]{32}", d["id"]), d
+lines = [json.loads(l) for l in open(sys.argv[2])]
+sends = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "send"]
+last = sends[-1]
+assert last["bus"] == "research" and re.fullmatch(r"m_[0-9a-f]{32}", last["id"]), last
+' "$INFER_OUT" "$MOCK_BUS_LOG"
+
+rm -f "$HOME/.local/state/communicate/bus/nl-bus-sessions/$RES_ID.json"
+"$NL_BUS" send res-beta --from "$RES_ID" -m "should fail closed" >/dev/null 2>"$T/nobus.err"
+check "nl-bus: send fails closed without --bus when no session record exists (never leaks to general)" \
+  bash -c 'test "$1" -ne 0 && grep -q "general" "$2"' _ "$?" "$T/nobus.err"
+PATH="$T/fakebin:$PATH" CLAUDE_CODE_MESSAGING_SOCKET=/tmp/fake.sock "$NL_BUS" send beta -- "no bus native" >/dev/null 2>"$T/nat_nobus.err"
+check "nl-bus: native com8 send also refuses defaulting to general when --bus is omitted" \
+  bash -c 'test "$1" -ne 0 && grep -q "general" "$2"' _ "$?" "$T/nat_nobus.err"
+# Re-register res-alpha so session file is restored
+"$NL_BUS" register --bus research --name res-alpha --direct --json >/dev/null
+
+# 2. Message input modes (--stdin, -F, -m), 32 KB streaming cap, and trailing --json warning (never stripped)
+printf 'piped-body-α→β' | "$NL_BUS" send "$RES_BETA_ID" --from "$RES_ID" --json --stdin >/dev/null
+printf 'file-body-123' >"$T/msg.txt"
+"$NL_BUS" send "$RES_BETA_ID" --from "$RES_ID" --json -F "$T/msg.txt" >/dev/null
+python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 32769)' | "$NL_BUS" send "$RES_BETA_ID" --from "$RES_ID" --stdin >/dev/null 2>"$T/big.err"
+check "nl-bus: --stdin enforces 32 KiB MAX_MESSAGE cap before reading unbounded input" \
+  bash -c 'test "$1" -ne 0 && grep -q "32768" "$2"' _ "$?" "$T/big.err"
+
+"$NL_BUS" send "$RES_BETA_ID" --from "$RES_ID" -- "keep trailing" --json >"$T/trail.out" 2>"$T/trail.err"
+check "nl-bus: warns on trailing --json after -- without stripping it from the message" \
+  bash -c 'grep -q "warning: trailing" "$1"' _ "$T/trail.err"
+
+# 3. --drain passes max_per_target=16 to coalesce all queued messages in ONE poll + preserves trailing --json + wait_ms <= 11000
+DRAIN_OUT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 3 --drain --json)
+check "nl-bus: listen --drain passes max_per_target=16, returns all queued messages in one wake, preserves trailing --json" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+bodies = [m["message"] for m in d["messages"]]
+assert "inferred bus hello" in bodies and "piped-body-α→β" in bodies and "file-body-123" in bodies, bodies
+assert "keep trailing --json" in bodies, bodies
+lines = [json.loads(l) for l in open(sys.argv[2])]
+polls = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "poll_device"]
+assert all((p.get("wait_ms") or 0) <= 11000 for p in polls), polls
+assert any((p.get("max_per_target") or 1) == 16 for p in polls), polls
+' "$DRAIN_OUT" "$MOCK_BUS_LOG"
+
+# 4. Single-consumer per-(hub, agent) lock + B1 send --wait fails BEFORE sending + --takeover + --timeout 0
+"$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 0 --json >"$T/lock1.out" 2>"$T/lock1.err" &
+LOCK1_PID=$!
+python3 -c '
+import glob, json, sys, time
+pid, sdir = int(sys.argv[1]), sys.argv[2]
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    for p in glob.glob(sdir + "/*.lock"):
+        try:
+            if json.loads(open(p).read()).get("pid") == pid:
+                sys.exit(0)
+        except Exception:
+            pass
+    time.sleep(0.05)
+' "$LOCK1_PID" "$HOME/.local/state/communicate/bus/nl-bus-sessions"
+LOCK2_OUT=$("$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 2 --json 2>"$T/lock2.err")
+LOCK2_RC=$?
+check "nl-bus: second concurrent consumer on same (hub,agent) fails with already_listening and holder pid" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==1 and d["code"]=="already_listening" and isinstance(d.get("pid"), int)' "$LOCK2_OUT" "$LOCK2_RC"
+
+BEFORE_SENDS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="send"))' "$MOCK_BUS_LOG")
+SW_LOCK_OUT=$("$NL_BUS" send "$RES_ID" --from "$RES_BETA_ID" --wait 3 --json -m "must not deliver while locked" 2>"$T/sw_lock.err")
+SW_LOCK_RC=$?
+AFTER_SENDS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="send"))' "$MOCK_BUS_LOG")
+check "nl-bus: send --wait checks consumer lock BEFORE sending (never delivers then fails already_listening)" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==1 and d["code"]=="already_listening" and int(sys.argv[3])==int(sys.argv[4])' "$SW_LOCK_OUT" "$SW_LOCK_RC" "$BEFORE_SENDS" "$AFTER_SENDS"
+
+"$NL_BUS" listen --agent "$RES_BETA_ID" --timeout 3 --takeover --json >"$T/lock3.out" 2>"$T/lock3.err" &
+LOCK3_PID=$!
+sleep 0.5
+"$NL_BUS" send "$RES_BETA_ID" --from "$RES_ID" --json -m "after takeover" >/dev/null
+wait "$LOCK3_PID"
+LOCK3_RC=$?
+wait "$LOCK1_PID" 2>/dev/null || true
+check "nl-bus: listen --takeover replaces prior holder and receives subsequent message" \
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert int(sys.argv[2])==0 and d["messages"][0]["message"]=="after takeover"' "$T/lock3.out" "$LOCK3_RC"
+
+# 4b. B3: orphaned listen --timeout 0 exits when parent exits (and refuses ppid=1 without --no-parent-check)
+ORPHAN_RC=$(python3 -c '
+import os, subprocess, sys, time
+# Fork a short-lived child that starts nl-bus listen --timeout 0 in background and immediately exits (reparenting to ppid=1)
+pid = os.fork()
+if pid == 0:
+    p = subprocess.Popen([sys.argv[1], "listen", "--agent", sys.argv[2], "--timeout", "0", "--json"], stdout=open(sys.argv[3], "w"), stderr=open(sys.argv[4], "w"))
+    open(sys.argv[5], "w").write(str(p.pid))
+    os._exit(0)
+os.waitpid(pid, 0)
+time.sleep(0.4)
+child_pid = int(open(sys.argv[5]).read().strip())
+# Poll up to 2s for orphan to notice ppid==1 / reparenting and exit
+deadline = time.monotonic() + 2.0
+alive = True
+while time.monotonic() < deadline:
+    try:
+        os.kill(child_pid, 0)
+        time.sleep(0.1)
+    except ProcessLookupError:
+        alive = False
+        break
+print("0" if not alive else "1")
+' "$NL_BUS" "$RES_BETA_ID" "$T/orphan.out" "$T/orphan.err" "$T/orphan.pid")
+check "nl-bus: listen --timeout 0 refuses/exits when parent dies (reparented to ppid=1) unless --no-parent-check" \
+  test "$ORPHAN_RC" -eq 0
+
+# 5. watch --jsonl: print-then-ack (closed stdout pipe MUST NOT ack!) + normal delivery acks
+"$NL_BUS" send "$RES_BETA_ID" --from "$RES_ID" --json -m "watch-broken-pipe-msg" >/dev/null
+BEFORE_ACKS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="ack"))' "$MOCK_BUS_LOG")
+python3 -c '
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "watch", "--agent", sys.argv[2], "--jsonl"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+p.stdout.close()
+p.wait(timeout=5)
+' "$NL_BUS" "$RES_BETA_ID"
+AFTER_ACKS=$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["body"] and json.loads(json.loads(l)["body"]).get("op")=="ack"))' "$MOCK_BUS_LOG")
+check "nl-bus: watch stops on BrokenPipeError without acking the undelivered message" \
+  test "$BEFORE_ACKS" -eq "$AFTER_ACKS"
+
+"$NL_BUS" send "$RES_BETA_ID" --from "$RES_ID" --json -m "watch-live-msg" >/dev/null
+WATCH_LINE=$(python3 -c '
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "watch", "--agent", sys.argv[2], "--jsonl"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+line = p.stdout.readline().strip()
+p.terminate()
+p.wait(timeout=5)
+print(line)
+' "$NL_BUS" "$RES_BETA_ID")
+check "nl-bus: watch --jsonl emits NDJSON envelope and flushes cleanly" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["event"]=="message" and d["message"]["message"]=="watch-live-msg"' "$WATCH_LINE"
+
+check "nl-bus: watch long-polls at the gateway-safe cap (wait_ms == 11000, never above)" \
+  python3 -c '
+import json, sys
+bodies = [json.loads(l)["body"] for l in open(sys.argv[1])]
+polls = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "poll_device"]
+assert polls and all((p.get("wait_ms") or 0) <= 11000 for p in polls), [p.get("wait_ms") for p in polls]
+assert any(p.get("wait_ms") == 11000 for p in polls), [p.get("wait_ms") for p in polls]
+' "$MOCK_BUS_LOG"
+
+# 5b. B5: dropped connections (RemoteDisconnected) retry cleanly with same client id on send and back off in watch
+DROP_W_JSON=$("$NL_BUS" register --bus research --name drop-watch --direct --json)
+DROP_W_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$DROP_W_JSON")
+DROP_SEND_OUT=$("$NL_BUS" send "$DROP_W_ID" --from "$RES_ID" --json -m "__DROP_SEND_ONCE__" 2>"$T/drop_send.err")
+DROP_SEND_RC=$?
+check "nl-bus: send retries dropped-after-commit connection with identical client id and no traceback" \
+  python3 -c '
+import json, re, sys
+assert int(sys.argv[2]) == 0, (sys.argv[2], sys.argv[1], open(sys.argv[3]).read())
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and re.fullmatch(r"m_[0-9a-f]{32}", d["id"]), d
+assert "Traceback" not in open(sys.argv[3]).read()
+lines = [json.loads(l) for l in open(sys.argv[4])]
+attempts = [json.loads(r["body"]) for r in lines if r["body"] and json.loads(r["body"]).get("op") == "send" and json.loads(r["body"]).get("message") == "__DROP_SEND_ONCE__"]
+assert len(attempts) == 2 and attempts[0]["id"] == attempts[1]["id"] == d["id"], attempts
+' "$DROP_SEND_OUT" "$DROP_SEND_RC" "$T/drop_send.err" "$MOCK_BUS_LOG"
+
+DROP_WATCH_OUT=$(python3 -c '
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "watch", "--agent", sys.argv[2], "--jsonl"], stdout=subprocess.PIPE, stderr=open(sys.argv[3], "w"), text=True)
+line = p.stdout.readline().strip()
+p.terminate()
+p.wait(timeout=5)
+print(line)
+' "$NL_BUS" "$DROP_W_ID" "$T/drop_watch.err")
+check "nl-bus: watch recovers from mid-poll RemoteDisconnected without traceback and delivers message once" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+err = open(sys.argv[2]).read()
+assert d["event"] == "message" and d["message"]["message"] == "__DROP_SEND_ONCE__", d
+assert "Traceback" not in err and "retrying with backoff" in err, err
+' "$DROP_WATCH_OUT" "$T/drop_watch.err"
+
+# 6. One-shot heartbeat
+HB_OUT=$("$NL_BUS" heartbeat --agent "$RES_BETA_ID" --json)
+check "nl-bus: one-shot heartbeat succeeds" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["status"]=="live"' "$HB_OUT"
+
+# 7. Multi-target send_batch (--to + comma-separated + partial failure exits non-zero)
+BATCH_OK=$("$NL_BUS" send --to "$BETA_ID" --to "$GAMMA_ID" --bus general --from "$ALPHA_ID" --json -- "hello both")
+BATCH_OK_RC=$?
+check "nl-bus: multi-target send uses /v1 send_batch with per-item m_<32hex> ids and parses --to ... -- msg" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==0 and d["ok"] is True and d["sent"]==2 and d["failed"]==0' "$BATCH_OK" "$BATCH_OK_RC"
+# Drain beta & gamma
+"$NL_BUS" listen --agent "$BETA_ID" --timeout 1 --drain --json >/dev/null
+"$NL_BUS" listen --agent "$GAMMA_ID" --timeout 1 --drain --json >/dev/null
+
+BATCH_PARTIAL=$("$NL_BUS" send "$BETA_ID,nonexistent-agent" --bus general --from "$ALPHA_ID" --json -m "partial fail")
+BATCH_PARTIAL_RC=$?
+check "nl-bus: multi-target send exits non-zero when any target fails" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert int(sys.argv[2])==1 and d["ok"] is False and d["sent"]==1 and d["failed"]==1' "$BATCH_PARTIAL" "$BATCH_PARTIAL_RC"
+"$NL_BUS" listen --agent "$BETA_ID" --timeout 1 --drain --json >/dev/null
+
+# 8. acl, topology (CAS --if-version required), and queue subcommands (--yes required for broad cancel)
+ACL_OUT=$("$NL_BUS" acl research --json)
+check "nl-bus: acl calls bus_acl_summary and returns acl_version" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] is True and d["acl_version"]==3 and d["bus"]=="research"' "$ACL_OUT"
+
+"$NL_BUS" topology put --bus research --stdin <<<'{"default":"deny","rules":[]}' >/dev/null 2>&1
+check "nl-bus: topology put refuses missing --if-version" test $? -ne 0
+TOPO_PUT=$(printf '{"default":"deny","rules":[]}' | "$NL_BUS" topology put --bus research --if-version 0 --stdin --json)
+TOPO_GET=$("$NL_BUS" topology get --bus research --json)
+TOPO_CLR=$("$NL_BUS" topology clear --bus research --if-version 1 --json)
+check "nl-bus: topology put/get/clear work with CAS --if-version" \
+  python3 -c 'import json,sys; p=json.loads(sys.argv[1]); g=json.loads(sys.argv[2]); c=json.loads(sys.argv[3]); assert p["topology"]["version"]==1 and g["topology"]["version"]==1 and c["cleared"] is True' "$TOPO_PUT" "$TOPO_GET" "$TOPO_CLR"
+
+Q_CR=$("$NL_BUS" queue create --bus research --name jobs --mode group_fifo --shared --json)
+Q_PUT=$(printf '{"lemma":"L1"}' | "$NL_BUS" queue put --bus research --queue jobs --tag ct-1 --group-key g1 --stdin --json)
+Q_LIST=$("$NL_BUS" queue list --bus research --json)
+Q_CLM=$("$NL_BUS" queue claim --bus research --queue jobs --agent "$RES_BETA_ID" --max 1 --json)
+Q_IID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["items"][0]["id"])' "$Q_CLM")
+Q_LSE=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["items"][0]["lease"])' "$Q_CLM")
+Q_EXT=$("$NL_BUS" queue extend --bus research --queue jobs --agent "$RES_BETA_ID" --id "$Q_IID" --lease "$Q_LSE" --lease-s 180 --json)
+Q_ACK=$("$NL_BUS" queue ack --bus research --queue jobs --agent "$RES_BETA_ID" --id "$Q_IID" --lease "$Q_LSE" --json)
+check "nl-bus: queue create/put/list/claim/extend/ack round-trip works" \
+  python3 -c 'import json,sys; assert json.loads(sys.argv[1])["shared"] is True and json.loads(sys.argv[2])["queues"][0]["pending"]==1 and json.loads(sys.argv[3])["lease_seconds"]==180 and json.loads(sys.argv[4])["acked"]==1' "$Q_CR" "$Q_LIST" "$Q_EXT" "$Q_ACK"
+
+"$NL_BUS" queue put --bus research --queue jobs --tag ct-2 -m "cancel me" --json >/dev/null
+"$NL_BUS" queue cancel --bus research --queue jobs --tag ct-2 --json >/dev/null 2>&1
+check "nl-bus: queue cancel refuses broad --tag selector without --yes" test $? -ne 0
+Q_CAN=$("$NL_BUS" queue cancel --bus research --queue jobs --tag ct-2 --yes --json)
+Q_CAN_TXT=$("$NL_BUS" queue cancel --bus research --queue jobs --tag ct-2 --yes)
+check "nl-bus: queue cancel executes broad selector with --yes and prints clean integer count in text mode" \
+  bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"ok\"] is True and d[\"cancelled_count\"]==1 and len(d[\"cancelled\"])==1" "$1" && grep -q "^Cancelled 0 item(s)" <<<"$2"' _ "$Q_CAN" "$Q_CAN_TXT"
+
+# send --wait prints the reply before acking it: with stdout already closed, the reply must stay unacked
+( "$NL_BUS" send beta --bus general --from "$ALPHA_ID" --wait 10 --json -- "reply-pipe-check" | true ) 2>/dev/null &
+RP_PID=$!
+RP_Q=$("$NL_BUS" listen --agent "$BETA_ID" --timeout 5 --drain --json)
+RP_QID=$(python3 -c 'import json,sys; print([m for m in json.loads(sys.argv[1])["messages"] if m["message"]=="reply-pipe-check"][0]["id"])' "$RP_Q")
+RP_R=$("$NL_BUS" reply "$RP_QID" --from "$BETA_ID" --json -- "reply into a closed pipe")
+RP_RID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$RP_R")
+wait "$RP_PID"
+check "nl-bus: send --wait never acks a reply it could not print (stdout closed)" \
+  python3 -c '
+import json, sys
+bodies = [json.loads(l)["body"] for l in open(sys.argv[2])]
+acks = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "ack"]
+assert not any(a.get("id") == sys.argv[1] for a in acks), sys.argv[1]
+' "$RP_RID" "$MOCK_BUS_LOG"
+
+# listen prints before it acks: with stdout already closed, the polled message must stay unacked
+LP_SENT=$("$NL_BUS" send beta --bus general --from "$GAMMA_ID" --json -- "listen-pipe-check")
+LP_MID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$LP_SENT")
+python3 -c '
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "listen", "--agent", sys.argv[2], "--timeout", "5", "--drain", "--json"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+p.stdout.close()
+p.wait(timeout=10)
+' "$NL_BUS" "$BETA_ID"
+check "nl-bus: listen never acks a message it could not print (stdout closed)" \
+  python3 -c '
+import json, sys
+bodies = [json.loads(l)["body"] for l in open(sys.argv[2])]
+acks = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "ack"]
+assert not any(a.get("id") == sys.argv[1] for a in acks), sys.argv[1]
+' "$LP_MID" "$MOCK_BUS_LOG"
+
+# send --wait must not ack an unrelated message it has not printed yet (killed before the reply arrives)
+KILLED_SENT=$("$NL_BUS" send alpha --bus general --from "$GAMMA_ID" --json -- "note before kill")
+KILLED_MID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$KILLED_SENT")
+"$NL_BUS" send beta --bus general --from "$ALPHA_ID" --wait 30 --json -- "killed while waiting" >"$T/killed.json" 2>/dev/null &
+KILLED_PID=$!
+sleep 2
+kill -TERM "$KILLED_PID"
+wait "$KILLED_PID" 2>/dev/null
+check "nl-bus: send --wait never acks an unrelated message before printing it (SIGTERM before the reply)" \
+  python3 -c '
+import json, sys
+mid = sys.argv[1]
+bodies = [json.loads(l)["body"] for l in open(sys.argv[2])]
+acks = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "ack"]
+assert not any(a.get("id") == mid for a in acks), mid
+assert mid not in open(sys.argv[3]).read()
+' "$KILLED_MID" "$MOCK_BUS_LOG" "$T/killed.json"
+
+# listen/watch exit when the parent dies AFTER they start (the in-loop check, not the start-time ppid=1 refusal):
+# the next message must be left unprinted and unacked for redelivery
+for PD_MODE in listen watch; do
+  PD_JSON=$("$NL_BUS" register --bus research --name "pd-$PD_MODE" --direct --json)
+  PD_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$PD_JSON")
+  python3 -c '
+import os, subprocess, sys, time
+pid = os.fork()
+if pid == 0:
+    extra = ["--timeout", "0", "--json"] if sys.argv[2] == "listen" else ["--jsonl"]
+    p = subprocess.Popen([sys.argv[1], sys.argv[2], "--agent", sys.argv[3]] + extra,
+                         stdout=open(sys.argv[4], "w"), stderr=subprocess.DEVNULL)
+    open(sys.argv[5], "w").write(str(p.pid))
+    time.sleep(1.5)  # the consumer starts under a live parent, then the parent dies
+    os._exit(0)
+os.waitpid(pid, 0)
+' "$NL_BUS" "$PD_MODE" "$PD_ID" "$T/pd-$PD_MODE.out" "$T/pd-$PD_MODE.pid"
+  PD_SENT=$("$NL_BUS" send "$PD_ID" --from "$RES_ID" --json -m "after parent death $PD_MODE")
+  PD_MID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$PD_SENT")
+  check "nl-bus: $PD_MODE exits without printing or acking once its parent dies after start" \
+    python3 -c '
+import json, os, sys, time
+mid, log, out, pidf = sys.argv[1:5]
+pid = int(open(pidf).read())
+deadline = time.monotonic() + 5
+alive = True
+while time.monotonic() < deadline:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.1)
+    except ProcessLookupError:
+        alive = False
+        break
+if alive:
+    os.kill(pid, 15)
+bodies = [json.loads(l)["body"] for l in open(log)]
+acks = [json.loads(b) for b in bodies if b and json.loads(b).get("op") == "ack"]
+assert not alive, "consumer still running"
+assert not any(a.get("id") == mid for a in acks), "acked after parent death"
+assert mid not in open(out).read(), "printed after parent death"
+' "$PD_MID" "$MOCK_BUS_LOG" "$T/pd-$PD_MODE.out" "$T/pd-$PD_MODE.pid"
+done
 
 # leave + retire
 out=$("$NL_BUS" leave --agent "$ALPHA_ID" --bus general --json)
