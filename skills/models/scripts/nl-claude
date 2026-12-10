@@ -58,14 +58,6 @@ MODELS: dict[str, dict[str, Any]] = {
         "behaves_as": "claude-sonnet-4-6",
         "default_effort": "medium",
     },
-    "ergo": {
-        "label": "Amazon Ergo",
-        "description": "Self-hosted on MIT Engaging (8xB200, text-only, 262k context)",
-        "auto_compact_window": None,
-        "max_output_tokens": "32000",
-        "behaves_as": "claude-sonnet-4-6",
-        "default_effort": "medium",
-    },
     "claude-opus-5-5": {
         "label": "Claude Opus 5.5",
         "description": "Nonlocally platform cloud route",
@@ -84,14 +76,14 @@ MODELS: dict[str, dict[str, Any]] = {
     },
 }
 
-CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2", "pixcuit-1"})
+CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2", "pixcuit-1", "ergo"})
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
 def _usage() -> str:
     names = ", ".join(MODELS)
     return (
-        "usage: nl-claude [<model>] [--model <id>] [--effort <low|medium|high>] [--list] [--dry-run] [--] [claude args...]\n"
+        "usage: nl-claude [<model>] [--model <id>] [--effort <low|medium|high|xhigh|max>] [--list] [--dry-run] [--] [claude args...]\n"
         f"canonical models (default: {DEFAULT_MODEL}): {names}"
     )
 
@@ -140,7 +132,7 @@ def _write_picker_settings(
     model: str,
     base: str,
     key_path: str,
-    effort: str,
+    effort: str | None,
     max_output_tokens: str | None,
 ) -> str:
     """Write non-secret Claude Code --settings overrides (never contains credentials).
@@ -186,15 +178,16 @@ def _write_picker_settings(
     }
     if meta.get("behaves_as"):
         picker_option["behavesAs"] = meta["behaves_as"]
-    payload = {
+    payload: dict[str, Any] = {
         "env": settings_env,
-        "effortLevel": effort,
         "apiKeyHelper": f"tr -d ' \\t\\r\\n' < {shlex.quote(key_path)}",
         "modelPicker": {
             "replaceBuiltInOptions": True,
             "options": [picker_option],
         },
     }
+    if effort is not None:
+        payload["effortLevel"] = effort
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", model)
     cache = _cache_dir()
     os.makedirs(cache, mode=0o700, exist_ok=True)
@@ -283,15 +276,18 @@ def _parse_args(argv: list[str]) -> tuple[str, str | None, bool, bool, list[str]
     if not SAFE_MODEL_RE.match(chosen):
         sys.stderr.write(f"nl-claude: invalid model ID '{chosen}'.\n")
         raise SystemExit(2)
-    if effort is None:
+    if effort is not None:
+        if effort not in VALID_EFFORTS:
+            sys.stderr.write(
+                f"nl-claude: invalid effort '{effort}'. Choose one of: {', '.join(sorted(VALID_EFFORTS))}.\n"
+            )
+            raise SystemExit(2)
+    else:
         env_effort = os.environ.get("CLAUDE_CODE_EFFORT_LEVEL", "").strip().lower()
-        if env_effort:
+        if env_effort == "auto":
+            effort = "auto"
+        elif env_effort in VALID_EFFORTS:
             effort = env_effort
-    if effort is not None and effort not in VALID_EFFORTS:
-        sys.stderr.write(
-            f"nl-claude: invalid effort '{effort}'. Choose one of: {', '.join(sorted(VALID_EFFORTS))}.\n"
-        )
-        raise SystemExit(2)
     return chosen, effort, dry_run, list_models, rest
 
 
@@ -315,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     claude_bin = claude_bin or "claude"
 
     meta = MODELS.get(model) or {}
-    resolved_effort = effort or meta.get("default_effort") or "medium"
+    resolved_effort: str | None = None if effort == "auto" else (effort or meta.get("default_effort") or "medium")
     max_output_tokens = os.environ.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "").strip() or meta.get(
         "max_output_tokens"
     )

@@ -487,16 +487,36 @@ assert s["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
 assert "behavesAs" not in s["modelPicker"]["options"][0]
 ' "$out"
 
-out=$("$NL_CLAUDE" --dry-run --effort low ergo)
-check "nl-claude: supports --effort override and ergo alias" \
+out=$("$NL_CLAUDE" --dry-run --effort low kimi-k3.1-pro)
+check "nl-claude: supports --effort override and 32k cap on kimi-k3.1-pro" \
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 s = json.load(open(d["settings_path"]))
-assert d["env"]["ANTHROPIC_MODEL"] == "ergo"
+assert d["env"]["ANTHROPIC_MODEL"] == "kimi-k3.1-pro"
 assert d["effort_level"] == "low" and s["effortLevel"] == "low"
 assert s["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
 ' "$out"
+
+out=$(CLAUDE_CODE_EFFORT_LEVEL=high "$NL_CLAUDE" --dry-run glm)
+check "nl-claude: honors valid CLAUDE_CODE_EFFORT_LEVEL env var" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=json.load(open(d["settings_path"])); assert d["effort_level"]=="high" and s["effortLevel"]=="high"' "$out"
+
+out=$(CLAUDE_CODE_EFFORT_LEVEL=auto "$NL_CLAUDE" --dry-run glm)
+check "nl-claude: CLAUDE_CODE_EFFORT_LEVEL=auto launches and omits effortLevel from --settings" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=json.load(open(d["settings_path"])); assert d["effort_level"] is None and "effortLevel" not in s' "$out"
+
+out=$(CLAUDE_CODE_EFFORT_LEVEL=future_mode "$NL_CLAUDE" --dry-run glm)
+check "nl-claude: unrecognized CLAUDE_CODE_EFFORT_LEVEL falls back to model default instead of failing" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); s=json.load(open(d["settings_path"])); assert d["effort_level"]=="medium" and s["effortLevel"]=="medium"' "$out"
+
+"$NL_CLAUDE" --dry-run --effort bogus glm >/dev/null 2>&1
+check "nl-claude: explicit invalid --effort exits 2" test $? -eq 2
+
+out=$("$NL_CLAUDE" ergo 2>&1)
+status=$?
+check "nl-claude: refuses Chat-only ergo and points to nl-ask" \
+  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
 
 out=$("$NL_CLAUDE" --dry-run deepseek-v4.1-flash)
 check "nl-claude: deepseek-v4.1-flash enables 114000 auto-compact window in env and --settings" \
@@ -591,18 +611,35 @@ status=$?
 check "nl-claude: refuses Chat-only pixcuit-1 and points to nl-ask" \
   bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
 
-out=$("$NL_CODEX" --dry-run --effort low --keep-apps ergo fork)
-check "nl-codex: supports --effort, --keep-apps, ergo alias, and new Codex subcommands" \
+out=$("$NL_CODEX" ergo 2>&1)
+status=$?
+check "nl-codex: refuses Chat-only ergo and points to nl-ask" \
+  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+
+out=$("$NL_CODEX" --dry-run --effort low --keep-apps glm fork)
+check "nl-codex: supports --effort, --keep-apps, and new Codex subcommands" \
   python3 -c '
 import json, sys
 cmd = json.loads(sys.argv[1])["command"]
-assert "model=\"ergo\"" in cmd
+assert "model=\"glm\"" in cmd
 assert "model_context_window=262144" in cmd
 assert "model_auto_compact_token_limit=210000" in cmd
 assert "model_reasoning_effort=\"low\"" in cmd
 assert "features.apps=false" not in cmd
 assert cmd[-1] == "fork"
 ' "$out"
+
+out=$(NONLOCALLY_CODEX_KEEP_APPS=1 NONLOCALLY_CODEX_EFFORT=high "$NL_CODEX" --dry-run glm exec "ping")
+check "nl-codex: honors NONLOCALLY_CODEX_KEEP_APPS=1 and NONLOCALLY_CODEX_EFFORT env vars" \
+  python3 -c '
+import json, sys
+cmd = json.loads(sys.argv[1])["command"]
+assert "features.apps=false" not in cmd
+assert "model_reasoning_effort=\"high\"" in cmd
+' "$out"
+
+"$NL_CODEX" --dry-run --effort bogus glm exec "ping" >/dev/null 2>&1
+check "nl-codex: explicit invalid --effort exits 2" test $? -eq 2
 
 out=$("$NL_CODEX" --dry-run gpt-6.1-sol exec "ping")
 check "nl-codex: gpt-6.1-sol preserves 500k context window" \

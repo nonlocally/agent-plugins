@@ -56,7 +56,7 @@ CATALOGUE: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "atarray-scientist-v2",
-        "name": "AtArray 3",
+        "name": "AtArray 4",
         "status_id": "atarray-scientist-v2",
         "routing": "Self-hosted (AICR)",
         "vision": True,
@@ -70,7 +70,7 @@ CATALOGUE: tuple[dict[str, Any], ...] = (
         "routing": "Self-hosted (Engaging)",
         "vision": False,
         "context": 262144,
-        "best_for": "Fast self-hosted 8xB200 coding & reasoning (text-only)",
+        "best_for": "Fast self-hosted 8xB200 coding & reasoning, text-only (Chat Completions / nl-ask)",
     },
     {
         "id": "claude-opus-5-5",

@@ -49,12 +49,6 @@ MODELS: dict[str, dict[str, Any]] = {
         "auto_compact_limit": 100000,
         "default_effort": "medium",
     },
-    "ergo": {
-        "label": "Amazon Ergo",
-        "context_window": 262144,
-        "auto_compact_limit": 210000,
-        "default_effort": "medium",
-    },
     "claude-opus-5-5": {
         "label": "Claude Opus 5.5",
         "context_window": 200000,
@@ -69,7 +63,7 @@ MODELS: dict[str, dict[str, Any]] = {
     },
 }
 
-CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2", "pixcuit-1"})
+CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2", "pixcuit-1", "ergo"})
 VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 CODEX_SUBCOMMANDS = frozenset(
     {
@@ -106,7 +100,7 @@ CODEX_SUBCOMMANDS = frozenset(
 def _usage() -> str:
     names = ", ".join(MODELS)
     return (
-        "usage: nl-codex [<model>] [--model <id>] [--effort <low|medium|high>] [--keep-apps] [--list] [--dry-run] [--] [codex args...]\n"
+        "usage: nl-codex [<model>] [--model <id>] [--effort <minimal|low|medium|high|xhigh>] [--keep-apps] [--list] [--dry-run] [--] [codex args...]\n"
         f"canonical models (default: {DEFAULT_MODEL}): {names}"
     )
 
