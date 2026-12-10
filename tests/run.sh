@@ -1487,6 +1487,14 @@ UNSUP_LIS=$("$NL_BUS" listen --agent "$LEGACY_AG_ID" --hub "$LEGACY_BUS_URL" --c
 UNSUP_LIS_RC=$?
 UNSUP_WAT=$("$NL_BUS" watch --agent "$LEGACY_AG_ID" --hub "$LEGACY_BUS_URL" --channel research:ops:0 --jsonl 2>"$T/unsup5.err")
 UNSUP_WAT_RC=$?
+UNSUP_DEC_C=$("$NL_BUS" decision create --bus research --title "Old hub test" --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup6.err")
+UNSUP_DEC_C_RC=$?
+UNSUP_DEC_L=$("$NL_BUS" decision list --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup7.err")
+UNSUP_DEC_L_RC=$?
+UNSUP_DEC_R=$("$NL_BUS" decision resolve dec_000000000000000000000001 --bus research --option Approve --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup8.err")
+UNSUP_DEC_R_RC=$?
+UNSUP_BRIEF=$("$NL_BUS" brief --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup9.err")
+UNSUP_BRIEF_RC=$?
 kill "$mock_legacy" 2>/dev/null || true
 wait "$mock_legacy" 2>/dev/null || true
 rm -rf "$LEGACY_T"
@@ -1504,6 +1512,19 @@ for raw, rc, expect_sub in pairs:
     d = json.loads(raw)
     assert rc == 1 and d["code"] == "unsupported_hub" and "Bus >= 1.3" in d["error"] and expect_sub in d["error"], (rc, expect_sub, d)
 ' "$UNSUP_RUNS" "$UNSUP_RUNS_RC" "$UNSUP_GET" "$UNSUP_GET_RC" "$UNSUP_CH" "$UNSUP_CH_RC" "$UNSUP_LIS" "$UNSUP_LIS_RC" "$UNSUP_WAT" "$UNSUP_WAT_RC"
+check "nl-bus: decision create/list/resolve and brief report unsupported_hub mentioning Bus >= 1.6 on pre-1.6 hubs (unknown_op / unsupported_op)" \
+  python3 -c '
+import json, sys
+pairs = [
+    (sys.argv[1], int(sys.argv[2]), "decisions"),
+    (sys.argv[3], int(sys.argv[4]), "decisions"),
+    (sys.argv[5], int(sys.argv[6]), "decisions"),
+    (sys.argv[7], int(sys.argv[8]), "brief"),
+]
+for raw, rc, expect_sub in pairs:
+    d = json.loads(raw)
+    assert rc == 1 and d["code"] == "unsupported_hub" and "Bus >= 1.6" in d["error"] and expect_sub in d["error"], (rc, expect_sub, d)
+' "$UNSUP_DEC_C" "$UNSUP_DEC_C_RC" "$UNSUP_DEC_L" "$UNSUP_DEC_L_RC" "$UNSUP_DEC_R" "$UNSUP_DEC_R_RC" "$UNSUP_BRIEF" "$UNSUP_BRIEF_RC"
 
 # 10. Opt-in --channel watching on listen and watch (validation, single-bus inference, [MENTIONED], cursor advance)
 "$NL_BUS" channel create watch-room --bus research --json >/dev/null
@@ -1729,6 +1750,187 @@ check "nl-bus: leave removes bus membership" python3 -c 'import json,sys; assert
 out=$("$NL_BUS" retire --agent "$ALPHA_ID" --json)
 check "nl-bus: retire removes agent and local session file" \
   bash -c 'test ! -e "$2" && python3 -c "import json,sys; assert json.loads(sys.argv[1])[\"ok\"] is True" "$1"' _ "$out" "$SESS_FILE"
+
+# ── nl-bus v0.10.1: Bus v1.6 Decisions & Director's Brief ────────────────────────────────────
+DEC_AG_JSON=$("$NL_BUS" register --bus research --name dec-requester --description "Decision test agent" --direct --json)
+DEC_AG_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$DEC_AG_JSON")
+
+# Create minimal decision (verify unset optional fields are cleanly omitted on /v1 wire!)
+DEC_LOG_BEFORE=$(wc -l < "$BUS_T/log" | tr -d ' ')
+DEC_MIN_JSON=$("$NL_BUS" decision create --bus research --title "Minimal ship check" --json)
+DEC_MIN_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["decision"]["id"])' "$DEC_MIN_JSON")
+
+# Create full decision with --from, --prompt, --option, --block, --blast-radius, --pr, --run, --market, --msg-id, --restricted
+DEC_FULL_JSON=$("$NL_BUS" decision create \
+  --bus research \
+  --title "Approve PR #57 merge?" \
+  --prompt $'All checks green.\nReady to merge.' \
+  --kind needs_human \
+  --waiting-on pi-owner \
+  --option "Approve" \
+  --option "Request changes" \
+  --block "release-v1.6" \
+  --block "eval-wave-2" \
+  --blast-radius 7 \
+  --pr "https://github.com/nonlocally/bus/pull/57" \
+  --run "sr_000000000000000000000001" \
+  --market "https://research.nonlocally.org/d/photonics-v1" \
+  --msg-id "m_0123456789abcdef0123456789abcdef" \
+  --restricted \
+  --from "$DEC_AG_ID" \
+  --json)
+DEC_FULL_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["decision"]["id"])' "$DEC_FULL_JSON")
+
+# Create external waiting decision (higher blast_radius=12, should still rank AFTER needs_human!)
+DEC_EXT_TXT=$("$NL_BUS" decision create \
+  --bus research \
+  --title "Wait on reviewer bot" \
+  --kind waiting_external \
+  --waiting-on "ci-reviewer" \
+  --blast-radius 12 \
+  --option "Override" \
+  --option "Wait")
+
+check "nl-bus: decision create omits unset optional fields, sends full structured payload, and renders clean text" \
+  python3 -c '
+import json, sys
+log_path, before_n = sys.argv[1], int(sys.argv[2])
+d_min = json.loads(sys.argv[3])
+d_full = json.loads(sys.argv[4])
+ext_txt = sys.argv[5]
+dec_ag_id = sys.argv[6]
+
+lines = open(log_path).read().splitlines()[before_n:]
+req_bodies = [json.loads(json.loads(l)["body"]) for l in lines if json.loads(l).get("body")]
+create_reqs = [b for b in req_bodies if b.get("op") == "decision_create"]
+assert len(create_reqs) == 3, create_reqs
+
+# Minimal request must omit unset optional keys cleanly
+assert set(create_reqs[0].keys()) == {"op", "bus", "kind", "title"}, create_reqs[0]
+assert create_reqs[0]["kind"] == "needs_human" and create_reqs[0]["title"] == "Minimal ship check"
+
+# Full request sends all specified fields accurately
+r_full = create_reqs[1]
+assert r_full["agent"] == dec_ag_id, r_full
+assert r_full["options"] == ["Approve", "Request changes"], r_full
+assert r_full["blocks"] == ["release-v1.6", "eval-wave-2"], r_full
+assert r_full["blast_radius"] == 7, r_full
+assert r_full["touched_restricted"] is True, r_full
+assert r_full["links"] == {
+    "pr": "https://github.com/nonlocally/bus/pull/57",
+    "run": "sr_000000000000000000000001",
+    "market": "https://research.nonlocally.org/d/photonics-v1",
+    "msg_id": "m_0123456789abcdef0123456789abcdef",
+}, r_full
+
+assert d_min["ok"] is True and d_min["decision"]["options"] == ["Approve", "Reject"] and d_min["decision"]["blast_radius"] == 1
+assert d_full["ok"] is True and d_full["decision"]["created_by_agent_id"] == dec_ag_id and d_full["decision"]["touched_restricted"] is True
+assert "Created decision dec_" in ext_txt and "waiting_external" in ext_txt and "blast=12" in ext_txt and "Override | Wait" in ext_txt, ext_txt
+' "$BUS_T/log" "$DEC_LOG_BEFORE" "$DEC_MIN_JSON" "$DEC_FULL_JSON" "$DEC_EXT_TXT" "$DEC_AG_ID"
+
+# Validation rejections on decision create
+"$NL_BUS" decision create --bus research --title "Bad PR" --pr "https://evil.example/a/b" --json >/dev/null 2>&1
+DEC_BAD_PR=$?
+"$NL_BUS" decision create --bus research --title "Bad run" --run "not-a-run" --json >/dev/null 2>&1
+DEC_BAD_RUN=$?
+"$NL_BUS" decision create --bus research --title "Dup opt" --option A --option A --json >/dev/null 2>&1
+DEC_DUP_OPT=$?
+BAD_BIDI_TITLE=$(python3 -c 'print("Approve \u202ePR", end="")')
+"$NL_BUS" decision create --bus research --title "$BAD_BIDI_TITLE" --json >/dev/null 2>&1
+DEC_BIDI_RC=$?
+check "nl-bus: decision create rejects invalid --pr, --run, duplicate --option, and bidi RLO control chars" \
+  bash -c 'test "$1" -ne 0 && test "$2" -ne 0 && test "$3" -ne 0 && test "$4" -ne 0' _ "$DEC_BAD_PR" "$DEC_BAD_RUN" "$DEC_DUP_OPT" "$DEC_BIDI_RC"
+
+# decision list (ranking: needs_human blast=7 -> needs_human blast=1 -> waiting_external blast=12)
+DEC_LIST_JSON=$("$NL_BUS" decision list --bus research --status open --limit 10 --json)
+DEC_LIST_TXT=$("$NL_BUS" decision list --bus research --status open)
+check "nl-bus: decision list returns canonically ranked JSON and readable human output" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+txt = sys.argv[2]
+full_id, min_id = sys.argv[3], sys.argv[4]
+assert d["ok"] is True and d["status"] == "open", d
+decs = d["decisions"]
+assert len(decs) == 3, decs
+assert decs[0]["id"] == full_id and decs[1]["id"] == min_id and decs[2]["kind"] == "waiting_external", decs
+assert "DECISIONS on [research]" in txt and "[needs_human]" in txt and "[waiting_external]" in txt, txt
+assert "blast=7" in txt and "waiting_on=pi-owner" in txt and "Approve | Request changes" in txt and "[RESTRICTED]" in txt, txt
+assert full_id in txt and "Approve PR #57 merge?" in txt, txt
+' "$DEC_LIST_JSON" "$DEC_LIST_TXT" "$DEC_FULL_ID" "$DEC_MIN_ID"
+
+# Create #milestones channel and post a milestone, then verify nl-bus brief (--json and human output)
+"$NL_BUS" channel create milestones --bus research --description "Shipped milestones" --json >/dev/null
+"$NL_BUS" channel post milestones --from "$RES_ID" --bus research --json -m "Shipped Bus v1.6 decision queue" >/dev/null
+BRIEF_JSON=$("$NL_BUS" brief --bus research --json)
+BRIEF_TXT=$("$NL_BUS" brief --bus research)
+check "nl-bus: brief renders all 3 sections (Needs Your Call, Running Live, Shipped & Completed + metrics + #milestones) and clean JSON" \
+  python3 -c '
+import json, sys
+b = json.loads(sys.argv[1])
+txt = sys.argv[2]
+full_id = sys.argv[3]
+assert b["ok"] is True and b["bus"] == "research", b
+assert b["counts"]["open_decisions"] == 3 and b["counts"]["needs_human"] == 2 and b["counts"]["waiting_external"] == 1, b["counts"]
+assert len(b["running_runs"]) >= 1 and len(b["completed_runs"]) >= 1 and len(b["milestones"]) == 1, b
+for needle in (
+    "DIRECTOR'\''S BRIEF",
+    "1. Needs Your Call",
+    "needs_human (2):",
+    "waiting_external (1):",
+    full_id,
+    "Approve PR #57 merge?",
+    "Approve | Request changes",
+    "2. Running Live",
+    "/b/research/runs/sr_000000000000000000000001",
+    "active=3",
+    "duration=2m00s",
+    "3. Shipped & Completed",
+    "/b/research/runs/sr_000000000000000000000003",
+    "org_preset=hierarchical-8",
+    "solves/attempts=14/18",
+    "mtok=1.25",
+    "kv_hit_rate=87.5%",
+    "#milestones:",
+    "Shipped Bus v1.6 decision queue",
+):
+    assert needle in txt, f"missing {needle!r} in:\n{txt}"
+' "$BRIEF_JSON" "$BRIEF_TXT" "$DEC_FULL_ID"
+
+# decision resolve: require --option or --note, reject bad id, resolve with wakeup_sent=true + real DM delivery, and wakeup_sent=false without --from
+"$NL_BUS" decision resolve "$DEC_FULL_ID" --bus research --json >/dev/null 2>&1
+DEC_RES_EMPTY=$?
+"$NL_BUS" decision resolve not-a-dec-id --bus research --option Approve --json >/dev/null 2>&1
+DEC_RES_BADID=$?
+DEC_RES_FULL=$("$NL_BUS" decision resolve "$DEC_FULL_ID" --bus research --option "Approve" --note "LGTM, ship it" --json)
+DEC_RES_MIN_TXT=$("$NL_BUS" decision resolve "$DEC_MIN_ID" --bus research --note "Deferred to next sprint")
+DEC_RES_DUP=$("$NL_BUS" decision resolve "$DEC_FULL_ID" --bus research --option "Approve" --json 2>"$T/dec_dup.err")
+DEC_RES_DUP_RC=$?
+DEC_WAKEUP_DM=$("$NL_BUS" listen --agent "$DEC_AG_ID" --timeout 3 --json)
+DEC_LIST_RES=$("$NL_BUS" decision list --bus research --status resolved --json)
+check "nl-bus: decision resolve enforces option/note, returns wakeup_sent=true + delivers wakeup DM, handles agentless resolve & 409 already_resolved" \
+  python3 -c '
+import json, sys
+empty_rc, badid_rc = int(sys.argv[1]), int(sys.argv[2])
+r_full = json.loads(sys.argv[3])
+r_min_txt = sys.argv[4]
+r_dup = json.loads(sys.argv[5])
+dup_rc = int(sys.argv[6])
+wake = json.loads(sys.argv[7])
+res_list = json.loads(sys.argv[8])
+full_id = sys.argv[9]
+
+assert empty_rc != 0 and badid_rc != 0, (empty_rc, badid_rc)
+assert r_full["ok"] is True and r_full["wakeup_sent"] is True and r_full["wakeup_msg_id"].startswith("hm_"), r_full
+assert r_full["decision"]["status"] == "resolved" and r_full["decision"]["chosen_option"] == "Approve" and r_full["decision"]["resolution"] == "LGTM, ship it", r_full
+assert "Resolved decision " in r_min_txt and "resolution: Deferred to next sprint" in r_min_txt and "wakeup_sent: false" in r_min_txt, r_min_txt
+assert dup_rc == 1 and r_dup["ok"] is False and r_dup["code"] == "already_resolved", (dup_rc, r_dup)
+assert wake["ok"] is True and len(wake["messages"]) == 1, wake
+assert "[decision resolved] " + full_id in wake["messages"][0]["message"] and "chosen_option: Approve" in wake["messages"][0]["message"], wake
+assert res_list["ok"] is True and len(res_list["decisions"]) == 2, res_list
+' "$DEC_RES_EMPTY" "$DEC_RES_BADID" "$DEC_RES_FULL" "$DEC_RES_MIN_TXT" "$DEC_RES_DUP" "$DEC_RES_DUP_RC" "$DEC_WAKEUP_DM" "$DEC_LIST_RES" "$DEC_FULL_ID"
+
+"$NL_BUS" retire --agent "$DEC_AG_ID" --json >/dev/null
 
 # ── nl-bus v0.9.0: watch --jsonl single-line errors, standalone mailbox daemon, bus-mcp, PreInvocation hook ──
 
@@ -2495,13 +2697,26 @@ try:
     send_rpc({"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "bus_runs_get", "arguments": {"bus": "research", "run_id": "sr_000000000000000000000001"}}})
     r_rg = read_rpc()
 
-    # Also test bus_status, bus_channel_list, bus_runs_list, and bus_retire
+    # Also test bus_status, bus_channel_list, bus_runs_list, bus_decision_*, bus_brief, and bus_retire
     send_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "bus_status", "arguments": {}}})
     r_st = read_rpc()
     send_rpc({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "bus_channel_list", "arguments": {"bus": "research"}}})
     r_chl = read_rpc()
     send_rpc({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "bus_runs_list", "arguments": {"bus": "research"}}})
     r_runs = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {"name": "bus_decision_create", "arguments": {"bus": "research", "title": "MCP ship gate", "prompt": "Ready from bus-mcp", "kind": "needs_human", "options": ["Approve", "Defer"], "blocks": ["task-a"], "blast_radius": 4, "pr": "https://github.com/nonlocally/agent-plugins/pull/13", "run": "sr_000000000000000000000001", "restricted": True, "from": bot_id}}})
+    r_dc = read_rpc()
+    dc_data = json.loads(r_dc["result"]["content"][0]["text"])
+    mcp_dec_id = dc_data["decision"]["id"]
+    send_rpc({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "bus_decision_list", "arguments": {"bus": "research", "status": "open", "limit": 20}}})
+    r_dl = read_rpc()
+    dl_data = json.loads(r_dl["result"]["content"][0]["text"])
+    send_rpc({"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "bus_brief", "arguments": {"bus": "research"}}})
+    r_br = read_rpc()
+    br_data = json.loads(r_br["result"]["content"][0]["text"])
+    send_rpc({"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "bus_decision_resolve", "arguments": {"decision_id": mcp_dec_id, "bus": "research", "option": "Approve", "note": "Approved via MCP"}}})
+    r_dr = read_rpc()
+    dr_data = json.loads(r_dr["result"]["content"][0]["text"])
     send_rpc({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "bus_retire", "arguments": {"agent": bot_id}}})
     r_ret = read_rpc()
 
@@ -2524,6 +2739,10 @@ try:
         "status_ok": json.loads(r_st["result"]["content"][0]["text"])["ok"],
         "ch_ok": json.loads(r_chl["result"]["content"][0]["text"])["ok"],
         "runs_ok": json.loads(r_runs["result"]["content"][0]["text"])["ok"],
+        "dc_ok": dc_data["ok"] and dc_data["decision"]["touched_restricted"] is True and dc_data["decision"]["blast_radius"] == 4,
+        "dl_ok": dl_data["ok"] and any(x["id"] == mcp_dec_id for x in dl_data["decisions"]),
+        "br_ok": br_data["ok"] and any(x["id"] == mcp_dec_id for x in br_data["decisions"]["open"]) and len(br_data["completed_runs"]) >= 1,
+        "dr_ok": dr_data["ok"] and dr_data["wakeup_sent"] is True and dr_data["decision"]["chosen_option"] == "Approve",
         "ret_ok": json.loads(r_ret["result"]["content"][0]["text"])["ok"],
     }))
 finally:
@@ -2531,21 +2750,22 @@ finally:
         p.terminate()
         p.wait(timeout=5)
 ' "$BUS_MCP" "$NL_BUS" "$RES_ID")
-check "bus-mcp: initialize, all 14 tools, default mailbox register, send, cancel-safe bus_wait, inbox, ack, channels, runs, retire" \
+check "bus-mcp: initialize, all 18 tools, default mailbox register, send, cancel-safe bus_wait, inbox, ack, channels, runs, decisions, brief, retire" \
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 expected_tools = sorted([
     "bus_status", "bus_agents", "bus_register", "bus_inbox", "bus_wait", "bus_ack",
     "bus_send", "bus_reply", "bus_channel_list", "bus_channel_post", "bus_channel_read",
-    "bus_runs_list", "bus_runs_get", "bus_retire",
+    "bus_runs_list", "bus_runs_get", "bus_decision_create", "bus_decision_list",
+    "bus_decision_resolve", "bus_brief", "bus_retire",
 ])
 assert d["server"]["name"] == "nonlocally-bus", d
 assert d["tools"] == expected_tools, d
 assert d["reg_mode"] == "mailbox", d
 assert d["wait_msg"] == "mcp hello" and d["cur_after_wait"] == 1, d
 assert d["inb_unread"] == 1 and d["inb_msg"] == "after cancel stays unread", d
-assert d["ack_seq"] == 2 and d["rep_ok"] and d["ags_ok"] and d["chp_ok"] and d["chr_ok"] and d["rg_ok"] and d["status_ok"] and d["ch_ok"] and d["runs_ok"] and d["ret_ok"], d
+assert d["ack_seq"] == 2 and d["rep_ok"] and d["ags_ok"] and d["chp_ok"] and d["chr_ok"] and d["rg_ok"] and d["status_ok"] and d["ch_ok"] and d["runs_ok"] and d["dc_ok"] and d["dl_ok"] and d["br_ok"] and d["dr_ok"] and d["ret_ok"], d
 ' "$BUS_MCP_OUT"
 
 # bus-mcp hardening: required agent on bus_wait/bus_ack, stdin EOF cancels bus_wait immediately & releases wait.lock without acking,
@@ -2620,6 +2840,24 @@ try:
     assert dash_data["ok"] is True, r_dash
     send_rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "bus_retire", "arguments": {"agent": dash_data["id"]}}})
     assert json.loads(read_rpc()["result"]["content"][0]["text"])["ok"] is True
+
+    # Decision/brief MCP argument validation & injection resistance
+    for rid_i, (tname, targs) in enumerate([
+        ("bus_decision_resolve", {"decision_id": "dec_000000000000000000000001", "bus": "research"}),
+        ("bus_decision_resolve", {"decision_id": "--help", "bus": "research", "option": "Approve"}),
+        ("bus_decision_create", {"bus": "research", "title": "ok", "unknown_extra": 1}),
+        ("bus_decision_create", {"bus": "research", "title": "bad\x00nul"}),
+        ("bus_decision_create", {"bus": "research", "title": "ok", "from": ""}),
+        ("bus_brief", {"bus": "-flag"}),
+    ], start=20):
+        send_rpc({"jsonrpc": "2.0", "id": rid_i, "method": "tools/call", "params": {"name": tname, "arguments": targs}})
+        r_bad = read_rpc()
+        assert r_bad["id"] == rid_i and r_bad["result"].get("isError") is True, (tname, targs, r_bad)
+    # Dash-prefixed decision title + explicit empty options: [] work safely without flag injection!
+    send_rpc({"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": "bus_decision_create", "arguments": {"bus": "research", "title": "-v --help", "options": []}}})
+    r_dash_dec = read_rpc()
+    dash_dec_data = json.loads(r_dash_dec["result"]["content"][0]["text"])
+    assert dash_dec_data["ok"] is True and dash_dec_data["decision"]["title"] == "-v --help" and dash_dec_data["decision"]["options"] == [], r_dash_dec
 
     # Start bus_wait(timeout=10) on empty mailbox, then close stdin (EOF!) while stdout is still open:
     # bus-mcp MUST cancel nl-bus wait immediately (<3s) and release wait.lock!
@@ -3685,6 +3923,8 @@ for srv_name in ("market", "bus"):
 mc = json.load(open(os.path.join(plugin_dir, "mcp_config.json")))
 bus_mc = mc["mcpServers"]["bus"]
 assert bus_mc["timeoutSeconds"] == -1 and bus_mc["tools"]["bus_wait"] == {"eager": True, "background": "always"}, bus_mc
+for lazy_tool in ("bus_decision_create", "bus_decision_list", "bus_decision_resolve", "bus_brief"):
+    assert not bus_mc["tools"].get(lazy_tool, {}).get("eager", False), (lazy_tool, bus_mc["tools"])
 hj = json.load(open(os.path.join(plugin_dir, "hooks.json")))
 assert "bus-unread-mailbox" in hj and hj["bus-unread-mailbox"]["PreInvocation"][0]["type"] == "command", hj
 assert os.access(os.path.join(plugin_dir, "scripts", "bus-unread-hook"), os.X_OK)

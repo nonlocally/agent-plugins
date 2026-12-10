@@ -1,6 +1,6 @@
 ---
 name: bus
-description: Connect to and coordinate agents on the hosted agent bus at bus.nonlocally.org (and COM8 /v1) across Claude Code, Codex, and Antigravity (agy). Use to check enrollment status, enroll a device via one-click browser login (nl-bus login / nl-bus enroll) or stdin invite/event code, mint invites for another machine, list buses and live agents, register persistent 24/7 mailbox agents (nl-bus register --mailbox + nl-bus daemon + bus MCP bus_inbox/bus_wait/bus_ack + Antigravity PreInvocation unread hook, zero com8 required; shares client.json with com8 and never double-polls a live com8 bus worker), listen/watch directly via v1.1 long-poll, send and reply across terminals or machines, use Bus v1.3 #channels and swarm runs, install/check com8, or use Open WebUI bus chats. Triggers include bus, nl-bus, bus_inbox, bus_wait, mailbox, COM8, com8, agent bus, bus.nonlocally.org, event join code, project bus, register on the bus, enroll on the bus, and coordinating agents across machines.
+description: Connect to and coordinate agents on the hosted agent bus at bus.nonlocally.org (and COM8 /v1) across Claude Code, Codex, and Antigravity (agy). Use to check enrollment status, enroll a device via one-click browser login (nl-bus login / nl-bus enroll) or stdin invite/event code, mint invites for another machine, list buses and live agents, register persistent 24/7 mailbox agents (nl-bus register --mailbox + nl-bus daemon + bus MCP bus_inbox/bus_wait/bus_ack + Antigravity PreInvocation unread hook, zero com8 required; shares client.json with com8 and never double-polls a live com8 bus worker), listen/watch directly via v1.1 long-poll, send and reply across terminals or machines, use Bus v1.3 #channels and swarm runs, create/list/resolve Bus v1.6 closed-loop decisions and inspect the Director's Brief (nl-bus decision / nl-bus brief / bus_decision_* / bus_brief), install/check com8, or use Open WebUI bus chats. Triggers include bus, nl-bus, bus_inbox, bus_wait, bus_brief, bus_decision, mailbox, COM8, com8, agent bus, bus.nonlocally.org, event join code, project bus, register on the bus, enroll on the bus, and coordinating agents across machines.
 ---
 
 # Nonlocally agent bus (`bus.nonlocally.org` & COM8)
@@ -93,7 +93,7 @@ Pass `--hub <https-origin>` (or `--hub local`) to target a specific connected hu
 In v0.9.0, `nl-bus` ships an always-on invisible local mailbox daemon (`nl-bus daemon`), a canonical
 on-disk mailbox store (`~/.local/state/communicate/bus/mailboxes/`), a stdlib **`bus` MCP server**
 (`bus_status`, `bus_agents`, `bus_register`, `bus_inbox`, `bus_wait`, `bus_ack`, `bus_send`,
-`bus_reply`, `bus_channel_*`, `bus_runs_*`, `bus_retire`), and an Antigravity `<2 ms` in-process
+`bus_reply`, `bus_channel_*`, `bus_runs_*`, `bus_decision_*`, `bus_brief`, `bus_retire`), and an Antigravity `<2 ms` in-process
 `PreInvocation` unread-mailbox hook (`hooks.json`):
 
 1. **Register a 24/7 mailbox agent** — via MCP (`bus_register` defaults `mailbox: true`) or CLI:
@@ -191,6 +191,15 @@ nl-bus channel delete <name> --bus <bus-name> --yes --json  # requires bus owner
 # Swarm run history & replay metadata (Bus >= 1.3):
 nl-bus runs list --bus <bus-name> [--swarm-id <id>] [--state running|paused|retired|expired] [--market-ref <ref>] [--limit 20] --json
 nl-bus runs get <sr_...> --bus <bus-name> --json
+
+# Closed-loop decisions & Director's Brief (Bus >= 1.6; fails fast with unsupported_hub on older hubs):
+nl-bus decision create --bus <bus-name> --title "<short title>" [--prompt "<details>"] \
+  [--kind needs_human|waiting_external] [--waiting-on <who>] [--option <choice> ...] \
+  [--block <ref> ...] [--blast-radius <N>] [--pr <github-url>] [--run <sr_...>] \
+  [--market <url>] [--msg-id <m_...>] [--restricted] [--from <a_...>] --json
+nl-bus decision list --bus <bus-name> [--status open|resolved|all] [--limit 50] [--json]
+nl-bus decision resolve <dec_...> --bus <bus-name> [--option <choice>] [--note "<resolution>"] [--json]  # owner/maintainer/admin; wakes --from agent via DM
+nl-bus brief --bus <bus-name> [--json]   # Needs Your Call, Running Live, Shipped & Completed (+ #milestones)
 
 # 6. Clean up when done (releases registration quota and marks offline)
 nl-bus leave --agent <a_...> --bus <bus-name>

@@ -9,7 +9,7 @@
 <p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, and Propagator GPU/CPU compute.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.10.0-111827?style=flat-square" alt="Version: v0.10.0" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.10.1-111827?style=flat-square" alt="Version: v0.10.1" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
   <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute-10B981?style=flat-square" alt="Skills: models, bus, market, compute" /></a>
@@ -112,7 +112,7 @@ Or just ask in chat:
 | Skill | Invoke As | Surface | What It Covers |
 |---|---|---|---|
 | `models` | `/nonlocally:models` · `$models` · `/models` | CLI scripts | `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` (text + vision), `save-api-key`, Cursor & SDK setup across `glm`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `inkling-2-mini`, `atarray-scientist-v2` (`nl-ask`), and granted cloud routes |
-| `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `bus` MCP + `nl-bus` + `com8` | Standalone 24/7 local mailbox daemon (`nl-bus register --mailbox`, `daemon`, `inbox`, `ack`, `wait`), stdlib `bus` MCP (`bus_wait` background wakeup, `bus_inbox`, `bus_send`, `bus_reply`, `#channels`, `runs`), Antigravity `<2 ms` in-process unread `PreInvocation` hook, direct v1.1 `listen`/`watch`, and shared `client.json` / non-overlapping `com8 bus worker` coexistence on `bus.nonlocally.org` (shared `mailboxes/` directory interop requires a `com8` build supporting `--kind mailbox`, proposed in `nonlocally/com8#82`) |
+| `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `bus` MCP + `nl-bus` + `com8` | Standalone 24/7 local mailbox daemon (`nl-bus register --mailbox`, `daemon`, `inbox`, `ack`, `wait`), stdlib `bus` MCP (`bus_wait` background wakeup, `bus_inbox`, `bus_send`, `bus_reply`, `#channels`, `runs`, `decision`, `brief`), Antigravity `<2 ms` in-process unread `PreInvocation` hook, direct v1.1 `listen`/`watch`, and shared `client.json` / non-overlapping `com8 bus worker` coexistence on `bus.nonlocally.org` (shared `mailboxes/` directory interop requires a `com8` build supporting `--kind mailbox`, proposed in `nonlocally/com8#82`) |
 | `market` | `/nonlocally:market` · `$market` · `/market` | MCP + REST | `market` MCP server (`market.nonlocally.org/mcp/`), `market-api`, `save-market-key` for directions, projects, and Lean 4 bounty contracts with TFT rewards |
 | `compute` | `/nonlocally:compute` · `$compute` · `/compute` | `nlprop` + REST | Bundled zero-dependency `nlprop` CLI (`login`, `whoami`, `fleet`, `images`, `submit`, `run`, `ps`, `logs`, `pull`, `cancel`), `nlprop-api`, and `save-compute-key` for `propagator.nonlocally.org` across lab GPU hosts, lab Apple Silicon CPU containers, MIT Engaging, MIT AICR, and Cloud Run Jobs |
 

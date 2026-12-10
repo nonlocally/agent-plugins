@@ -122,7 +122,7 @@ fi
 
 set -- --silent --show-error --fail-with-body --write-out '\n' \
   --request "$method" \
-  --user-agent "nonlocally-plugin/0.10.0" \
+  --user-agent "nonlocally-plugin/0.10.1" \
   --header "Accept: application/json"
 
 if [ -n "$body" ]; then
