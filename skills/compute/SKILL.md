@@ -14,12 +14,12 @@ description: Submit, monitor, stream logs, pull outputs, and cancel ephemeral GP
 
 ## Backends & Trust Zones
 
-When `--backend` is omitted (or `--backend auto`), `nlprop` automatically inspects `/v1/fleet/summary` and routes to the best compatible online worker (preferring low-latency `lab-vetted` workers first, and strictly enforcing `lab-vetted` for `lab_private_nda`). Passing `--backend <kind>` explicitly selects that backend and infers its `--trust-zone`.
+When `--backend` is omitted (or `--backend auto`), `nlprop` automatically inspects `/v1/fleet/summary` and routes to the best compatible online worker (preferring low-latency `lab-vetted` workers for lab group members, and strictly enforcing `lab-vetted` for `lab_private_nda`; pass `--backend` explicitly for non-lab trust zones). Passing `--backend <kind>` explicitly selects that backend and infers its `--trust-zone`.
 
 | Backend (`--backend`) | Hardware / Target | Trust Zone | GPUs per Job | Max Data Classification | Notes |
 |---|---|---|---|---|---|
 | `auto` (default) | Best compatible online worker from `/v1/fleet/summary` | Inferred | Auto (workspace profile or `--gpus`) | Honors `--classification` | Zero-flag default; prefers `lab-vetted` online workers |
-| `podman-local` | Lab Linux GPU hosts (e.g., NVIDIA RTX PRO 6000 Blackwell) | `lab-vetted` | 0–8 (CDI UUID-pinned) | `lab_private_nda` | Rootless Podman 5, `--network=none` |
+| `podman-local` | Lab Linux GPU hosts (e.g., NVIDIA RTX PRO 6000 Blackwell) | `lab-vetted` | 0–1 (CDI UUID-pinned) | `lab_private_nda` | Rootless Podman 5, `--network=none` |
 | `apple-container` | Lab Apple Silicon CPU containers (Linux VM containers) | `lab-vetted` | 0 (CPU-only) | `lab_private_nda` | Fast CPU / large unified-memory ephemeral jobs |
 | `slurm-engaging` | MIT Engaging Slurm cluster | `engaging-federated` | 0–8 (multi-GPU) | `mit_low_risk_research` | Pattern 1 per-UID worker (`--bound-account`); Apptainer batch jobs; supports `--reservation` |
 | `slurm-aicr` | MIT AICR Slurm cluster (`rtx_pro_6000`, `h200`, `b200`) | `engaging-federated` | 0–8 (multi-GPU + IB) | `mit_low_risk_research` | Pattern 1 per-UID worker (`--bound-account`); distributed fabric; supports `--reservation` |
@@ -34,7 +34,7 @@ Only curated image aliases or allowlisted digest-pinned (`@sha256:...`) referenc
 | Alias | Default Profile | Typical Workload |
 |---|---|---|
 | `python-sci-cpu` | 2 CPU · 8 GiB · 0 GPU | General Python scientific computing (NumPy/SciPy/Pandas/Matplotlib) |
-| `photonics` (`photonics-gds`) | 4 CPU · 16 GiB · 0 GPU | Photonics layout & FDTD (`gdsfactory 9.32.1`, `tidy3d 2.12.0`, multi-arch) |
+| `photonics` (`photonics-gds`) | 4 CPU · 16 GiB · 0 GPU | Photonics layout & `tidy3d` simulation setup (`gdsfactory 9.32.1`, `tidy3d 2.12.0`, multi-arch) |
 | `lean-physlib` | 4 CPU · 16 GiB · 0 GPU | Offline Lean 4.36.0 + Mathlib + Physlib + `QuantumInfo` (use `physlib-lean` or pass `Proof.lean` directly) |
 | `pytorch-cu128` | 8 CPU · 32 GiB · 1 GPU | PyTorch GPU training / inference (CUDA 12.8 Blackwell, `amd64`) |
 | `nlop-train` | 8 CPU · 48 GiB · 1 GPU | Nonlocally Operator LoRA training & sampling (`amd64`) |
