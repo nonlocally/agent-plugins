@@ -1621,7 +1621,11 @@ def _is_local_regular_file(raw_path: str) -> Path | None:
         st = os.lstat(candidate)
     except OSError:
         return None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    if stat.S_ISLNK(st.st_mode):
+        if candidate.suffix.lower() in _SHORTHAND_SCRIPT_EXTS:
+            raise BlobArchiveError(f"Input script must not be a symlink: {candidate}")
+        return None
+    if not stat.S_ISREG(st.st_mode):
         return None
     return candidate
 
@@ -1673,6 +1677,16 @@ def _resolve_image_input_and_command(
     return image, input_path, command
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
 def _normalize_gpu_model(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
 
@@ -1683,14 +1697,25 @@ def _worker_matches_gpu_model(gpus: list[Any], wanted: str | None) -> bool:
     needle = _normalize_gpu_model(wanted)
     if not needle:
         return True
+    needle_tokens = needle.split("_")
     for g in gpus:
         if not isinstance(g, dict):
             continue
         if g.get("status") == "held":
             continue
         model = _normalize_gpu_model(str(g.get("gpu_model") or ""))
-        if model and (needle == model or needle in model or model in needle):
+        if not model:
+            continue
+        if model == needle:
             return True
+        model_tokens = model.split("_")
+        # Allow whole-token contiguous match (e.g. "rtx_pro_6000" in "nvidia_rtx_pro_6000"),
+        # while preventing partial-token false matches like "h200" matching "gh200".
+        n_len = len(needle_tokens)
+        if n_len < len(model_tokens):
+            for i in range(len(model_tokens) - n_len + 1):
+                if model_tokens[i : i + n_len] == needle_tokens:
+                    return True
     return False
 
 
@@ -1703,7 +1728,13 @@ def _auto_select_zone_and_backend(
     gpus: int,
     gpu_model: str | None,
 ) -> tuple[str, str, bool]:
-    """Auto-select (trust_zone, backend_kind, routed_from_fleet) using live /v1/fleet/summary."""
+    """Auto-select (trust_zone, backend_kind, routed_from_fleet) using live /v1/fleet/summary.
+
+    When `--trust-zone` is omitted, auto-routing stays strictly within `lab-vetted` so
+    zero-flag submissions never leak into per-UID bound `engaging-federated` Slurm workers
+    that another user cannot claim or access. Pass `--trust-zone engaging-federated` (or
+    `--backend slurm-aicr` / `slurm-engaging`) to target federated Slurm workers.
+    """
     required_zone = trust_zone
     if classification in ("lab_private_nda", "restricted"):
         if required_zone is not None and required_zone != "lab-vetted":
@@ -1712,17 +1743,17 @@ def _auto_select_zone_and_backend(
                 "(podman-local or apple-container); refusing submission."
             )
         required_zone = "lab-vetted"
+    elif required_zone is None:
+        required_zone = "lab-vetted"
 
     try:
         summary = client.fleet_summary()
     except (PropagatorError, OSError):
-        fallback_zone = required_zone or "lab-vetted"
-        return fallback_zone, ZONE_BACKEND_PAIRING[fallback_zone], False
+        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
 
     workers = summary.get("workers")
     if not isinstance(workers, list) or not workers:
-        fallback_zone = required_zone or "lab-vetted"
-        return fallback_zone, ZONE_BACKEND_PAIRING[fallback_zone], False
+        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
 
     amd64_only = image in _AMD64_ONLY_IMAGES
     scored: list[tuple[int, str, str]] = []
@@ -1735,13 +1766,13 @@ def _auto_select_zone_and_backend(
         w_backend = str(w.get("backend_kind") or "")
         if w_zone not in TRUST_ZONES or w_backend not in BACKEND_KINDS:
             continue
-        if required_zone is not None and w_zone != required_zone:
+        if w_zone != required_zone:
             continue
         if amd64_only and w_backend == "apple-container":
             continue
 
-        slots_idle = int(w.get("slots_idle") or 0)
-        slots_busy = int(w.get("slots_busy") or 0)
+        slots_idle = _safe_nonneg_int(w.get("slots_idle"))
+        slots_busy = _safe_nonneg_int(w.get("slots_busy"))
         if slots_idle + slots_busy <= 0:
             continue
 
@@ -1757,7 +1788,10 @@ def _auto_select_zone_and_backend(
             if w_backend in ("apple-container", "cloud-run-job"):
                 continue
             max_gpus_per_job = w.get("max_gpus_per_job")
-            if isinstance(max_gpus_per_job, int) and max_gpus_per_job < gpus:
+            if isinstance(max_gpus_per_job, int) and not isinstance(max_gpus_per_job, bool):
+                if max_gpus_per_job < gpus:
+                    continue
+            elif w_backend == "podman-local" and gpus > 1:
                 continue
             if len(usable_gpus) < gpus:
                 continue
@@ -1775,10 +1809,6 @@ def _auto_select_zone_and_backend(
             score += 500
 
         if gpus > 0:
-            if w_zone == "lab-vetted":
-                score += 400
-            elif w_zone == "engaging-federated":
-                score += 150
             if len(idle_gpus) >= gpus:
                 score += 200
             if slots_idle > 0:
@@ -1790,10 +1820,6 @@ def _auto_select_zone_and_backend(
             }.get(w_backend, 0)
             score += backend_bonus + min(len(idle_gpus), 16)
         else:
-            if w_zone == "lab-vetted":
-                score += 500
-            elif w_zone == "engaging-federated":
-                score += 100
             if slots_idle > 0:
                 score += 200
             backend_bonus = {
@@ -1812,8 +1838,7 @@ def _auto_select_zone_and_backend(
         _, best_zone, best_backend = scored[0]
         return best_zone, best_backend, True
 
-    fallback_zone = required_zone or "lab-vetted"
-    return fallback_zone, ZONE_BACKEND_PAIRING[fallback_zone], False
+    return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
 
 
 def _resolve_zone_and_backend(
