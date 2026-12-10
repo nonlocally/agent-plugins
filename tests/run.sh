@@ -1512,7 +1512,7 @@ for raw, rc, expect_sub in pairs:
     d = json.loads(raw)
     assert rc == 1 and d["code"] == "unsupported_hub" and "Bus >= 1.3" in d["error"] and expect_sub in d["error"], (rc, expect_sub, d)
 ' "$UNSUP_RUNS" "$UNSUP_RUNS_RC" "$UNSUP_GET" "$UNSUP_GET_RC" "$UNSUP_CH" "$UNSUP_CH_RC" "$UNSUP_LIS" "$UNSUP_LIS_RC" "$UNSUP_WAT" "$UNSUP_WAT_RC"
-check "nl-bus: decision create/list/resolve and brief report unsupported_hub mentioning Bus >= 1.6 on pre-1.6 hubs (unknown_op / unsupported_op)" \
+check "nl-bus: decision create/list/resolve and brief report unsupported_hub mentioning Bus >= 1.6 on pre-1.6 hubs (400 invalid_request 'unknown operation')" \
   python3 -c '
 import json, sys
 pairs = [
@@ -1841,6 +1841,19 @@ DEC_BIDI_RC=$?
 check "nl-bus: decision create rejects invalid --pr, --run, duplicate --option, and bidi RLO control chars" \
   bash -c 'test "$1" -ne 0 && test "$2" -ne 0 && test "$3" -ne 0 && test "$4" -ne 0' _ "$DEC_BAD_PR" "$DEC_BAD_RUN" "$DEC_DUP_OPT" "$DEC_BIDI_RC"
 
+# Decisions are refused on general/open bus (403 forbidden)
+DEC_GEN_C=$("$NL_BUS" decision create --bus general --title "Not allowed on general" --json 2>"$T/dec_gen_c.err")
+DEC_GEN_C_RC=$?
+DEC_GEN_L=$("$NL_BUS" decision list --bus general --json 2>"$T/dec_gen_l.err")
+DEC_GEN_L_RC=$?
+check "nl-bus: decision create/list refuse general bus with 403 forbidden" \
+  python3 -c '
+import json, sys
+for raw, rc in ((sys.argv[1], int(sys.argv[2])), (sys.argv[3], int(sys.argv[4]))):
+    d = json.loads(raw)
+    assert rc == 1 and d["ok"] is False and d["code"] == "forbidden", (rc, d)
+' "$DEC_GEN_C" "$DEC_GEN_C_RC" "$DEC_GEN_L" "$DEC_GEN_L_RC"
+
 # decision list (ranking: needs_human blast=7 -> needs_human blast=1 -> waiting_external blast=12)
 DEC_LIST_JSON=$("$NL_BUS" decision list --bus research --status open --limit 10 --json)
 DEC_LIST_TXT=$("$NL_BUS" decision list --bus research --status open)
@@ -1883,7 +1896,7 @@ for needle in (
     "Approve | Request changes",
     "2. Running Live",
     "/b/research/runs/sr_000000000000000000000001",
-    "active=3",
+    "peak=4",
     "duration=2m00s",
     "3. Shipped & Completed",
     "/b/research/runs/sr_000000000000000000000003",

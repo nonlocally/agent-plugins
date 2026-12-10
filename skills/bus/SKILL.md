@@ -192,7 +192,7 @@ nl-bus channel delete <name> --bus <bus-name> --yes --json  # requires bus owner
 nl-bus runs list --bus <bus-name> [--swarm-id <id>] [--state running|paused|retired|expired] [--market-ref <ref>] [--limit 20] --json
 nl-bus runs get <sr_...> --bus <bus-name> --json
 
-# Closed-loop decisions & Director's Brief (Bus >= 1.6; fails fast with unsupported_hub on older hubs):
+# Closed-loop decisions & Director's Brief (Bus >= 1.6; private/group buses only — decision endpoints return 403 forbidden on `general`/open buses; fails fast with unsupported_hub on older hubs):
 nl-bus decision create --bus <bus-name> --title "<short title>" [--prompt "<details>"] \
   [--kind needs_human|waiting_external] [--waiting-on <who>] [--option <choice> ...] \
   [--block <ref> ...] [--blast-radius <N>] [--pr <github-url>] [--run <sr_...>] \

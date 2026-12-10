@@ -4150,15 +4150,10 @@ def _cmd_brief(args: argparse.Namespace) -> int:
             rpath = _escape_untrusted_line(run.get("run_path") or run.get("id") or "-")
             sid = _escape_untrusted_line(run.get("swarm_id") or "-")
             st = _escape_untrusted_line(run.get("state") or "running")
-            summary = run.get("summary") if isinstance(run.get("summary"), dict) else {}
-            raw_active = run.get("active_count")
-            if isinstance(raw_active, bool) or not isinstance(raw_active, int):
-                raw_active = summary.get("active_count")
-            if isinstance(raw_active, bool) or not isinstance(raw_active, int):
-                raw_active = run.get("peak_agents", 0)
-            active_s = _escape_untrusted_line(raw_active)
+            raw_peak = run.get("peak_agents", 0)
+            peak_s = _escape_untrusted_line(raw_peak)
             dur_s = _format_brief_duration(run.get("duration_s"))
-            print(f"  {rpath}  swarm={sid}  state={st}  active={active_s}  duration={dur_s}")
+            print(f"  {rpath}  swarm={sid}  state={st}  peak={peak_s}  duration={dur_s}")
 
     # 3. Shipped & Completed
     print(f"\n3. Shipped & Completed ({comp_cnt_s} runs, {len(milestones)} milestones)")

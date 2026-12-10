@@ -79,7 +79,6 @@ class _BusState:
                 "duration_s": 120.0,
                 "end_reason": None,
                 "peak_agents": 4,
-                "active_count": 3,
                 "total_messages": 42,
                 "failed_messages": 1,
                 "market_ref": "https://research.nonlocally.org/c/ct_alpha",
@@ -999,7 +998,9 @@ class _BusState:
     def decision_create(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self.cond:
             bus = str(body.get("bus") or "")
-            if bus not in ("general", "research"):
+            if bus == "general":
+                return 403, {"error": "decisions are not allowed on the general bus", "code": "forbidden"}
+            if bus != "research":
                 return 404, {"error": "bus not found", "code": "not_found"}
             kind = body.get("kind")
             if kind not in ("needs_human", "waiting_external"):
@@ -1051,7 +1052,9 @@ class _BusState:
     def decision_list(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self.cond:
             bus = str(body.get("bus") or "")
-            if bus not in ("general", "research"):
+            if bus == "general":
+                return 403, {"error": "decisions are not allowed on the general bus", "code": "forbidden"}
+            if bus != "research":
                 return 404, {"error": "bus not found", "code": "not_found"}
             status = str(body.get("status") or "open")
             if status not in ("open", "resolved", "all"):
@@ -1076,6 +1079,8 @@ class _BusState:
     def decision_resolve(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self.cond:
             bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "decisions are not allowed on the general bus", "code": "forbidden"}
             dec_id = str(body.get("decision_id") or body.get("id") or "")
             rec = self.decisions.get((bus, dec_id))
             if not rec:
@@ -1430,10 +1435,8 @@ class Handler(BaseHTTPRequestHandler):
         elif not LEGACY_MODE and op == "brief":
             status, payload = STATE.brief(body)
             self._send_json(status, payload)
-        elif LEGACY_MODE and op in ("decision_create", "decision_list", "decision_resolve"):
-            self._send_json(400, {"error": f"unknown op {op}", "code": "unknown_op"})
-        elif LEGACY_MODE and op == "brief":
-            self._send_json(400, {"error": f"unsupported op {op}", "code": "unsupported_op"})
+        elif LEGACY_MODE and op in ("decision_create", "decision_list", "decision_resolve", "brief"):
+            self._send_json(400, {"error": "unknown operation", "code": "invalid_request"})
         elif op == "reply":
             status, payload = STATE.reply(body)
             self._send_json(status, payload)
