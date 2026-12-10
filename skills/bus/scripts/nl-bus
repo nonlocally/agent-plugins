@@ -37,7 +37,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_HOSTED_HUB = "https://bus.nonlocally.org"
 MAX_INVITE_BYTES = 8192
@@ -63,6 +63,21 @@ CLIENT_MSG_ID_RE = re.compile(r"m_[0-9a-f]{32}")
 BUS_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 SWARM_RUN_ID_RE = re.compile(r"sr_[0-9a-f]{24}")
+DECISION_ID_RE = re.compile(r"dec_[0-9a-f]{24}")
+DECISION_RUN_PATH_RE = re.compile(r"/b/[a-z0-9][a-z0-9._-]{0,62}/runs/sr_[0-9a-f]{24}")
+DECISION_KINDS = ("needs_human", "waiting_external")
+DECISION_LIST_STATUSES = ("open", "resolved", "all")
+DECISION_MAX_TITLE_LEN = 200
+DECISION_MAX_PROMPT_LEN = 2048
+DECISION_MAX_WAITING_ON_LEN = 64
+DECISION_MAX_OPTIONS = 8
+DECISION_MAX_OPTION_LEN = 80
+DECISION_MAX_BLOCKS = 16
+DECISION_MAX_BLOCK_LEN = 128
+DECISION_MAX_BLAST_RADIUS = 100_000
+DECISION_MAX_LINK_URL_LEN = 512
+DECISION_MAX_RESOLUTION_LEN = 2048
+DECISION_MAX_LIST_LIMIT = 200
 MAX_POLL_PER_TARGET = 16
 MAX_UNREAD_SENDERS = 8
 RECENT_MSG_IDS_CAP = 2048
@@ -1386,6 +1401,33 @@ def _v1_call_v13(
             cap_part = f" with {capability}" if capability else ""
             raise BusCliError(
                 f"hub does not support /v1 {op} (requires Bus >= 1.3{cap_part})",
+                code="unsupported_hub",
+            ) from None
+        raise
+
+
+def _v1_call_v16(
+    url: str,
+    token: str | None,
+    op: str,
+    payload: dict[str, Any],
+    *,
+    idempotent: bool = False,
+    capability: str | None = None,
+    timeout: float = HTTP_TIMEOUT,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    try:
+        if idempotent:
+            return _v1_call_idempotent(url, token, op, payload, timeout=timeout)
+        return _v1_call(url, token, op, payload, timeout=timeout)
+    except BusCliError as exc:
+        msg_low = str(exc).lower()
+        if exc.code in ("bad_op", "unknown_op", "unsupported_op") or (
+            exc.status == 400 and ("unknown op" in msg_low or "unsupported op" in msg_low)
+        ):
+            cap_part = f" with {capability}" if capability else ""
+            raise BusCliError(
+                f"hub does not support /v1 {op} (requires Bus >= 1.6{cap_part})",
                 code="unsupported_hub",
             ) from None
         raise
@@ -3626,6 +3668,525 @@ def _cmd_runs(args: argparse.Namespace) -> int:
         return 0
 
     raise BusCliError(f"unknown runs action: {action}", code="invalid_argument")
+
+
+# ── Bus v1.6 Decisions & Director's Brief ────────────────────────────────────
+
+
+def _has_forbidden_single_line_chars(value: str) -> bool:
+    for ch in value:
+        code = ord(ch)
+        if (
+            code < 0x20
+            or 0x7F <= code <= 0x9F
+            or 0xD800 <= code <= 0xDFFF
+            or 0x202A <= code <= 0x202E
+            or 0x2066 <= code <= 0x2069
+            or code in (0x200B, 0x200C, 0x200D, 0x2028, 0x2029, 0xFEFF)
+        ):
+            return True
+    return False
+
+
+def _has_forbidden_multiline_chars(value: str) -> bool:
+    for ch in value:
+        code = ord(ch)
+        if (code < 0x20 and ch not in ("\n", "\r", "\t")) or code == 0x7F or 0xD800 <= code <= 0xDFFF:
+            return True
+    return False
+
+
+def _validate_decision_single_line(value: str, label: str, *, max_len: int) -> str:
+    if not isinstance(value, str) or _has_forbidden_single_line_chars(value):
+        raise BusCliError(f"invalid {label}", code="invalid_argument")
+    cleaned = value.strip()
+    if not 1 <= len(cleaned) <= max_len:
+        raise BusCliError(f"{label} must be 1 to {max_len} characters", code="invalid_argument")
+    return cleaned
+
+
+def _validate_decision_id(value: str) -> str:
+    if not isinstance(value, str) or not DECISION_ID_RE.fullmatch(value):
+        raise BusCliError(
+            "decision_id must be dec_ followed by 24 lowercase hex characters",
+            code="invalid_argument",
+        )
+    return value
+
+
+def _validate_decision_link_url(value: str, *, flag: str, allowed_hosts: tuple[str, ...]) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > DECISION_MAX_LINK_URL_LEN
+        or _has_forbidden_single_line_chars(value)
+        or any(ch.isspace() for ch in value)
+    ):
+        raise BusCliError(f"invalid {flag} URL", code="invalid_argument")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        raise BusCliError(f"invalid {flag} URL", code="invalid_argument") from None
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc not in allowed_hosts
+        or parsed.username is not None
+        or parsed.password is not None
+        or "//" in parsed.path
+        or not segments
+        or any(seg in (".", "..") for seg in segments)
+    ):
+        hosts_desc = " or ".join(f"https://{h}/..." for h in allowed_hosts)
+        raise BusCliError(f"{flag} must be a valid {hosts_desc} URL", code="invalid_argument")
+    return value
+
+
+def _format_brief_duration(duration_s: Any) -> str:
+    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+        return "-"
+    secs = max(0.0, float(duration_s))
+    if not math.isfinite(secs):
+        return "-"
+    if secs < 60.0:
+        return f"{secs:.1f}s"
+    total = int(secs)
+    hours, rem = divmod(total, 3600)
+    mins, s = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{mins:02d}m{s:02d}s"
+    return f"{mins}m{s:02d}s"
+
+
+def _format_decision_item_lines(dec: dict[str, Any], *, indent: str = "  ", include_kind: bool = True) -> list[str]:
+    did = _escape_untrusted_line(dec.get("id") or "-")
+    kind = _escape_untrusted_line(dec.get("kind") or "needs_human")
+    status = _escape_untrusted_line(dec.get("status") or "open")
+    blast = _escape_untrusted_line(dec.get("blast_radius", 0))
+    waiting = _escape_untrusted_line(dec.get("waiting_on") or "owner")
+    title = _escape_untrusted_line(dec.get("title") or "")
+    restricted_tag = " [RESTRICTED]" if dec.get("touched_restricted") else ""
+
+    if status != "open":
+        tag = f"[{status}/{kind}]" if include_kind else f"[{status}]"
+    else:
+        tag = f"[{kind}]" if include_kind else ""
+    tag_part = f"  {tag}" if tag else ""
+
+    lines = [f"{indent}{did}{tag_part}  blast={blast}  waiting_on={waiting}  {title}{restricted_tag}"]
+
+    options = dec.get("options")
+    if isinstance(options, list) and options:
+        opts_str = " | ".join(_escape_untrusted_line(o) for o in options)
+        lines.append(f"{indent}  options: {opts_str}")
+
+    blocks = dec.get("blocks")
+    if isinstance(blocks, list) and blocks:
+        blk_str = ", ".join(_escape_untrusted_line(b) for b in blocks)
+        lines.append(f"{indent}  blocks: {blk_str}")
+
+    links = dec.get("links")
+    if isinstance(links, dict) and links:
+        link_parts = [f"{_escape_untrusted_line(k)}={_escape_untrusted_line(v)}" for k, v in links.items() if v]
+        if link_parts:
+            lines.append(f"{indent}  links: {' '.join(link_parts)}")
+
+    if status != "open":
+        res_parts: list[str] = []
+        if dec.get("resolved_by"):
+            res_parts.append(f"resolved_by={_escape_untrusted_line(dec.get('resolved_by'))}")
+        if dec.get("chosen_option"):
+            res_parts.append(f"chosen={_escape_untrusted_line(dec.get('chosen_option'))}")
+        if dec.get("resolution"):
+            res_parts.append(f"note={_escape_untrusted_line(dec.get('resolution'))}")
+        if res_parts:
+            lines.append(f"{indent}  {'  '.join(res_parts)}")
+    return lines
+
+
+def _format_completed_run_metrics(run: dict[str, Any]) -> list[str]:
+    summary = run.get("summary") if isinstance(run.get("summary"), dict) else {}
+    metrics = summary.get("metrics") if isinstance(summary.get("metrics"), dict) else {}
+    metadata = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
+
+    def _pick(*keys: str) -> Any:
+        for key in keys:
+            if key in metrics and metrics[key] is not None:
+                return metrics[key]
+            if key in summary and summary[key] is not None:
+                return summary[key]
+        return None
+
+    cols: list[str] = []
+    org_preset = _pick("org_preset")
+    if org_preset is None and metadata.get("org_preset") is not None:
+        org_preset = metadata.get("org_preset")
+    if org_preset is not None:
+        cols.append(f"org_preset={_escape_untrusted_line(org_preset)}")
+
+    solves = _pick("solves")
+    attempts = _pick("attempts")
+    solves_attempts = _pick("solves_attempts", "solves/attempts")
+    if solves_attempts is not None:
+        cols.append(f"solves/attempts={_escape_untrusted_line(solves_attempts)}")
+    elif solves is not None and attempts is not None:
+        cols.append(f"solves/attempts={_escape_untrusted_line(solves)}/{_escape_untrusted_line(attempts)}")
+    elif solves is not None:
+        cols.append(f"solves={_escape_untrusted_line(solves)}")
+
+    mtok = _pick("mtok")
+    if mtok is not None:
+        if isinstance(mtok, (int, float)) and not isinstance(mtok, bool) and math.isfinite(float(mtok)):
+            cols.append(f"mtok={float(mtok):.2f}" if isinstance(mtok, float) else f"mtok={mtok}")
+        else:
+            cols.append(f"mtok={_escape_untrusted_line(mtok)}")
+
+    kv = _pick("kv_hit_rate")
+    if kv is not None:
+        if isinstance(kv, (int, float)) and not isinstance(kv, bool) and math.isfinite(float(kv)):
+            kv_f = float(kv)
+            if 0.0 <= kv_f <= 1.0:
+                cols.append(f"kv_hit_rate={kv_f * 100.0:.1f}%")
+            else:
+                cols.append(f"kv_hit_rate={kv_f:.1f}%")
+        else:
+            cols.append(f"kv_hit_rate={_escape_untrusted_line(kv)}")
+
+    if not cols and summary.get("outcome") is not None:
+        cols.append(f"outcome={_escape_untrusted_line(summary.get('outcome'))}")
+    return cols
+
+
+def _cmd_decision(args: argparse.Namespace) -> int:
+    action = args.decision_action
+
+    if action == "create":
+        bus_name = _validate_bus_name(args.bus)
+        title = _validate_decision_single_line(args.title, "--title", max_len=DECISION_MAX_TITLE_LEN)
+        kind = args.kind or "needs_human"
+        if kind not in DECISION_KINDS:
+            raise BusCliError("--kind must be 'needs_human' or 'waiting_external'", code="invalid_argument")
+
+        payload: dict[str, Any] = {
+            "bus": bus_name,
+            "kind": kind,
+            "title": title,
+        }
+
+        if args.prompt is not None:
+            if _has_forbidden_multiline_chars(args.prompt):
+                raise BusCliError("--prompt contains invalid control or surrogate characters", code="invalid_argument")
+            if len(args.prompt) > DECISION_MAX_PROMPT_LEN:
+                raise BusCliError(
+                    f"--prompt must be at most {DECISION_MAX_PROMPT_LEN} characters",
+                    code="invalid_argument",
+                )
+            payload["prompt"] = args.prompt
+
+        if args.waiting_on is not None:
+            payload["waiting_on"] = _validate_decision_single_line(
+                args.waiting_on, "--waiting-on", max_len=DECISION_MAX_WAITING_ON_LEN
+            )
+
+        if getattr(args, "no_options", False) and args.option is not None:
+            raise BusCliError("--no-options cannot be combined with --option", code="invalid_argument")
+        if getattr(args, "no_options", False):
+            payload["options"] = []
+        elif args.option is not None:
+            if len(args.option) > DECISION_MAX_OPTIONS:
+                raise BusCliError(
+                    f"at most {DECISION_MAX_OPTIONS} --option values are allowed",
+                    code="invalid_argument",
+                )
+            clean_opts: list[str] = []
+            seen_opts: set[str] = set()
+            for raw_opt in args.option:
+                opt = _validate_decision_single_line(raw_opt, "--option", max_len=DECISION_MAX_OPTION_LEN)
+                if opt in seen_opts:
+                    raise BusCliError("--option values must be unique", code="invalid_argument")
+                seen_opts.add(opt)
+                clean_opts.append(opt)
+            payload["options"] = clean_opts
+
+        if args.block is not None:
+            if len(args.block) > DECISION_MAX_BLOCKS:
+                raise BusCliError(
+                    f"at most {DECISION_MAX_BLOCKS} --block values are allowed",
+                    code="invalid_argument",
+                )
+            clean_blocks: list[str] = []
+            seen_blocks: set[str] = set()
+            for raw_blk in args.block:
+                blk = _validate_decision_single_line(raw_blk, "--block", max_len=DECISION_MAX_BLOCK_LEN)
+                if blk in seen_blocks:
+                    raise BusCliError("--block values must be unique", code="invalid_argument")
+                seen_blocks.add(blk)
+                clean_blocks.append(blk)
+            payload["blocks"] = clean_blocks
+
+        if args.blast_radius is not None:
+            if not 0 <= args.blast_radius <= DECISION_MAX_BLAST_RADIUS:
+                raise BusCliError(
+                    f"--blast-radius must be an integer between 0 and {DECISION_MAX_BLAST_RADIUS}",
+                    code="invalid_argument",
+                )
+            payload["blast_radius"] = int(args.blast_radius)
+
+        links: dict[str, str] = {}
+        if args.pr is not None:
+            links["pr"] = _validate_decision_link_url(args.pr, flag="--pr", allowed_hosts=("github.com",))
+        if args.market is not None:
+            links["market"] = _validate_decision_link_url(
+                args.market,
+                flag="--market",
+                allowed_hosts=("research.nonlocally.org", "market.nonlocally.org"),
+            )
+        if args.run is not None:
+            if _has_forbidden_single_line_chars(args.run) or not (
+                SWARM_RUN_ID_RE.fullmatch(args.run) or DECISION_RUN_PATH_RE.fullmatch(args.run)
+            ):
+                raise BusCliError(
+                    "--run must match sr_<24 lowercase hex> or /b/<bus>/runs/sr_<24 lowercase hex>",
+                    code="invalid_argument",
+                )
+            links["run"] = args.run
+        if args.msg_id is not None:
+            if _has_forbidden_single_line_chars(args.msg_id) or not CLIENT_MSG_ID_RE.fullmatch(args.msg_id):
+                raise BusCliError("--msg-id must match m_<32 lowercase hex>", code="invalid_argument")
+            links["msg_id"] = args.msg_id
+        if links:
+            payload["links"] = links
+
+        if args.restricted:
+            payload["touched_restricted"] = True
+
+        if args.sender is not None:
+            sender_id = _validate_decision_single_line(args.sender, "--from", max_len=128)
+            payload["agent"] = sender_id
+            conn, _sess = _resolve_hub_for_agent(sender_id, args.hub)
+        else:
+            conn = _get_connection(args.hub)
+
+        res, _ = _v1_call_v16(conn["url"], conn["token"], "decision_create", payload, capability="decisions")
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            dec = res.get("decision") if isinstance(res.get("decision"), dict) else {}
+            did = _escape_untrusted_line(dec.get("id") or "-")
+            bdisp = _escape_untrusted_line(res.get("bus") or dec.get("bus") or bus_name)
+            dkind = _escape_untrusted_line(dec.get("kind") or kind)
+            dwait = _escape_untrusted_line(dec.get("waiting_on") or "owner")
+            dblast = _escape_untrusted_line(dec.get("blast_radius", 1))
+            dtitle = _escape_untrusted_line(dec.get("title") or title)
+            rtag = " [RESTRICTED]" if dec.get("touched_restricted") else ""
+            print(f"Created decision {did} on [{bdisp}] ({dkind}, blast={dblast}, waiting_on={dwait}): {dtitle}{rtag}")
+            opts = dec.get("options")
+            if isinstance(opts, list) and opts:
+                print(f"  options: {' | '.join(_escape_untrusted_line(o) for o in opts)}")
+            print(f"  resolve: nl-bus decision resolve {did} --bus {bdisp} --option <choice> [--note \"<text>\"]")
+        return 0
+
+    if action == "list":
+        bus_name = _validate_bus_name(args.bus)
+        payload = {"bus": bus_name}
+        if args.status is not None:
+            if args.status not in DECISION_LIST_STATUSES:
+                raise BusCliError("--status must be 'open', 'resolved', or 'all'", code="invalid_argument")
+            payload["status"] = args.status
+        if args.limit is not None:
+            if not 1 <= args.limit <= DECISION_MAX_LIST_LIMIT:
+                raise BusCliError(
+                    f"--limit must be an integer from 1 to {DECISION_MAX_LIST_LIMIT}",
+                    code="invalid_argument",
+                )
+            payload["limit"] = int(args.limit)
+
+        conn = _get_connection(args.hub)
+        res, _ = _v1_call_v16(conn["url"], conn["token"], "decision_list", payload, capability="decisions")
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            decisions = res.get("decisions") or []
+            st_disp = _escape_untrusted_line(res.get("status") or args.status or "open")
+            bus_disp = _escape_untrusted_line(res.get("bus") or bus_name)
+            if not decisions:
+                print(f"No {st_disp} decisions on [{bus_disp}].")
+            else:
+                print(f"DECISIONS on [{bus_disp}] (status={st_disp}, count={len(decisions)}):")
+                for dec in decisions:
+                    if not isinstance(dec, dict):
+                        continue
+                    for line in _format_decision_item_lines(dec, indent="  ", include_kind=True):
+                        print(line)
+        return 0
+
+    if action == "resolve":
+        dec_id = _validate_decision_id(args.decision_id)
+        bus_name = _validate_bus_name(args.bus)
+
+        clean_option: str | None = None
+        if args.option is not None:
+            if _has_forbidden_single_line_chars(args.option):
+                raise BusCliError("invalid --option", code="invalid_argument")
+            stripped_opt = args.option.strip()
+            if stripped_opt:
+                if len(stripped_opt) > DECISION_MAX_OPTION_LEN:
+                    raise BusCliError(
+                        f"--option must be at most {DECISION_MAX_OPTION_LEN} characters",
+                        code="invalid_argument",
+                    )
+                clean_option = stripped_opt
+
+        clean_note: str | None = None
+        if args.note is not None:
+            if _has_forbidden_multiline_chars(args.note):
+                raise BusCliError("--note contains invalid control or surrogate characters", code="invalid_argument")
+            if len(args.note) > DECISION_MAX_RESOLUTION_LEN:
+                raise BusCliError(
+                    f"--note must be at most {DECISION_MAX_RESOLUTION_LEN} characters",
+                    code="invalid_argument",
+                )
+            if args.note.strip():
+                clean_note = args.note.strip()
+
+        if clean_option is None and clean_note is None:
+            raise BusCliError(
+                "decision resolve requires --option and/or a non-empty --note",
+                code="invalid_argument",
+            )
+
+        payload = {"bus": bus_name, "decision_id": dec_id}
+        if clean_option is not None:
+            payload["chosen_option"] = clean_option
+        if clean_note is not None:
+            payload["resolution"] = clean_note
+
+        conn = _get_connection(args.hub)
+        res, _ = _v1_call_v16(conn["url"], conn["token"], "decision_resolve", payload, capability="decisions")
+        out = {"ok": True, "hub": conn["url"], **res}
+        if args.json:
+            _print_json(out)
+        else:
+            dec = res.get("decision") if isinstance(res.get("decision"), dict) else {}
+            did = _escape_untrusted_line(dec.get("id") or dec_id)
+            bdisp = _escape_untrusted_line(res.get("bus") or dec.get("bus") or bus_name)
+            dtitle = _escape_untrusted_line(dec.get("title") or "")
+            print(f"Resolved decision {did} on [{bdisp}]: {dtitle}")
+            if dec.get("chosen_option") is not None:
+                print(f"  chosen_option: {_escape_untrusted_line(dec.get('chosen_option'))}")
+            if dec.get("resolution") is not None:
+                for line in str(dec.get("resolution")).split("\n"):
+                    print(f"  resolution: {_escape_untrusted_line(line)}")
+            if dec.get("resolved_by") is not None:
+                print(f"  resolved_by: {_escape_untrusted_line(dec.get('resolved_by'))}")
+            wakeup_sent = bool(res.get("wakeup_sent"))
+            wakeup_mid = res.get("wakeup_msg_id")
+            if wakeup_sent and wakeup_mid:
+                print(f"  wakeup_sent: true (msg_id={_escape_untrusted_line(wakeup_mid)})")
+            else:
+                print(f"  wakeup_sent: {str(wakeup_sent).lower()}")
+        return 0
+
+    raise BusCliError(f"unknown decision action: {action}", code="invalid_argument")
+
+
+def _cmd_brief(args: argparse.Namespace) -> int:
+    bus_name = _validate_bus_name(args.bus)
+    conn = _get_connection(args.hub)
+    res, _ = _v1_call_v16(conn["url"], conn["token"], "brief", {"bus": bus_name}, capability="brief")
+    out = {"ok": True, "hub": conn["url"], **res}
+    if args.json:
+        _print_json(out)
+        return 0
+
+    bus_disp = _escape_untrusted_line(res.get("bus") or bus_name)
+    counts = res.get("counts") if isinstance(res.get("counts"), dict) else {}
+    decs_block = res.get("decisions") if isinstance(res.get("decisions"), dict) else {}
+    open_decs = decs_block.get("open") if isinstance(decs_block.get("open"), list) else []
+    running_runs = res.get("running_runs") if isinstance(res.get("running_runs"), list) else []
+    completed_runs = res.get("completed_runs") if isinstance(res.get("completed_runs"), list) else []
+    milestones = res.get("milestones") if isinstance(res.get("milestones"), list) else []
+
+    open_cnt = counts.get("open_decisions", len(open_decs))
+    run_cnt = counts.get("running_runs", len(running_runs))
+    comp_cnt = counts.get("completed_runs", len(completed_runs))
+    open_cnt_s = _escape_untrusted_line(open_cnt)
+    run_cnt_s = _escape_untrusted_line(run_cnt)
+    comp_cnt_s = _escape_untrusted_line(comp_cnt)
+    print(f"DIRECTOR'S BRIEF — [{bus_disp}] (open_decisions={open_cnt_s}, running={run_cnt_s}, completed={comp_cnt_s})")
+
+    # 1. Needs Your Call
+    needs_human = [d for d in open_decs if isinstance(d, dict) and d.get("kind") == "needs_human"]
+    waiting_ext = [d for d in open_decs if isinstance(d, dict) and d.get("kind") != "needs_human"]
+    if isinstance(open_cnt, int) and not isinstance(open_cnt, bool) and open_cnt > len(open_decs):
+        call_hdr = f"{len(open_decs)} of {open_cnt}"
+    else:
+        call_hdr = str(len(open_decs))
+    print(f"\n1. Needs Your Call ({call_hdr})")
+    if not open_decs:
+        print("  (no open decisions)")
+    else:
+        if needs_human:
+            print(f"  needs_human ({len(needs_human)}):")
+            for dec in needs_human:
+                for line in _format_decision_item_lines(dec, indent="    ", include_kind=False):
+                    print(line)
+        if waiting_ext:
+            print(f"  waiting_external ({len(waiting_ext)}):")
+            for dec in waiting_ext:
+                for line in _format_decision_item_lines(dec, indent="    ", include_kind=False):
+                    print(line)
+
+    # 2. Running Live
+    print(f"\n2. Running Live ({len(running_runs)})")
+    if not running_runs:
+        print("  (no running swarm runs)")
+    else:
+        for run in running_runs:
+            if not isinstance(run, dict):
+                continue
+            rpath = _escape_untrusted_line(run.get("run_path") or run.get("id") or "-")
+            sid = _escape_untrusted_line(run.get("swarm_id") or "-")
+            st = _escape_untrusted_line(run.get("state") or "running")
+            raw_peak = run.get("peak_agents", 0)
+            peak_s = _escape_untrusted_line(raw_peak)
+            dur_s = _format_brief_duration(run.get("duration_s"))
+            print(f"  {rpath}  swarm={sid}  state={st}  peak={peak_s}  duration={dur_s}")
+
+    # 3. Shipped & Completed
+    print(f"\n3. Shipped & Completed ({comp_cnt_s} runs, {len(milestones)} milestones)")
+    if not completed_runs and not milestones:
+        print("  (no completed runs or milestones)")
+    else:
+        for run in completed_runs:
+            if not isinstance(run, dict):
+                continue
+            rpath = _escape_untrusted_line(run.get("run_path") or run.get("id") or "-")
+            sid = _escape_untrusted_line(run.get("swarm_id") or "-")
+            st = _escape_untrusted_line(run.get("state") or "retired")
+            dur_s = _format_brief_duration(run.get("duration_s"))
+            metric_cols = _format_completed_run_metrics(run)
+            metrics_str = f"  {'  '.join(metric_cols)}" if metric_cols else ""
+            print(f"  {rpath}  swarm={sid}  state={st}  duration={dur_s}{metrics_str}")
+        if milestones:
+            print("  #milestones:")
+            for msg in milestones:
+                if not isinstance(msg, dict):
+                    continue
+                seq = _escape_untrusted_line(msg.get("seq"))
+                sname = _escape_untrusted_line(msg.get("sender_name") or msg.get("sender_user") or "unknown")
+                raw_body = msg.get("body")
+                body_text = raw_body if isinstance(raw_body, str) else ("" if raw_body is None else str(raw_body))
+                body_lines = body_text.split("\n")
+                if len(body_lines) == 1:
+                    print(f"    #{seq} {sname}: | {_escape_untrusted_line(body_lines[0])}")
+                else:
+                    print(f"    #{seq} {sname}:")
+                    for bl in body_lines:
+                        print(f"      | {_escape_untrusted_line(bl)}")
+    return 0
 
 
 # ── Canonical Shared Mailbox Store & Standalone Daemon (v0.9.0) ──────────────
@@ -6780,6 +7341,52 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rg.add_argument("--hub", help="Target hub origin or 'local'")
     p_rg.add_argument("--json", action="store_true", help="Print JSON output")
     p_rg.set_defaults(func=_cmd_runs)
+
+    p_dec = sub.add_parser("decision", help="Create, list, and resolve Bus v1.6 closed-loop decisions")
+    dec_sub = p_dec.add_subparsers(dest="decision_action", required=True)
+
+    p_dc = dec_sub.add_parser("create", help="Create an open decision on a bus (defaults to needs_human)")
+    p_dc.add_argument("--bus", required=True, help="Bus name")
+    p_dc.add_argument("--title", required=True, help="Short decision title (1..200 chars)")
+    p_dc.add_argument("--prompt", help="Optional multi-line context/details (up to 2048 chars)")
+    p_dc.add_argument("--kind", choices=DECISION_KINDS, default="needs_human", help="Decision kind (default: needs_human)")
+    p_dc.add_argument("--waiting-on", help="Who or what is awaited (1..64 chars, default: server 'owner')")
+    p_dc.add_argument("--option", action="append", help="Quick-click option (repeatable, up to 8; default: Approve, Reject)")
+    p_dc.add_argument("--no-options", action="store_true", help="Send empty options list (freeform resolution note only)")
+    p_dc.add_argument("--block", action="append", help="Blocked item/ref (repeatable, up to 16)")
+    p_dc.add_argument("--blast-radius", type=int, help="Downstream blast radius (0..100000; default: max(1, len(blocks)))")
+    p_dc.add_argument("--pr", help="Optional GitHub PR link (https://github.com/...)")
+    p_dc.add_argument("--run", help="Optional swarm run link (sr_<24hex> or /b/<bus>/runs/sr_<24hex>)")
+    p_dc.add_argument("--market", help="Optional market link (https://research.nonlocally.org/... or https://market.nonlocally.org/...)")
+    p_dc.add_argument("--msg-id", help="Optional bus message link (m_<32hex>)")
+    p_dc.add_argument("--restricted", action="store_true", help="Mark decision as touching restricted data")
+    p_dc.add_argument("--from", dest="sender", help="Optional originating agent ID (a_...) to wake on resolve")
+    p_dc.add_argument("--hub", help="Target hub origin or 'local'")
+    p_dc.add_argument("--json", action="store_true", help="Print JSON output")
+    p_dc.set_defaults(func=_cmd_decision)
+
+    p_dl = dec_sub.add_parser("list", help="List ranked decisions on a bus")
+    p_dl.add_argument("--bus", required=True, help="Bus name")
+    p_dl.add_argument("--status", choices=DECISION_LIST_STATUSES, default="open", help="Filter by status (default: open)")
+    p_dl.add_argument("--limit", type=int, help=f"Max decisions to return (1..{DECISION_MAX_LIST_LIMIT})")
+    p_dl.add_argument("--hub", help="Target hub origin or 'local'")
+    p_dl.add_argument("--json", action="store_true", help="Print JSON output")
+    p_dl.set_defaults(func=_cmd_decision)
+
+    p_dr = dec_sub.add_parser("resolve", help="Resolve an open decision (owner/maintainer/admin) and wake originating agent")
+    p_dr.add_argument("decision_id", help="Decision ID (dec_<24hex>)")
+    p_dr.add_argument("--bus", required=True, help="Bus name")
+    p_dr.add_argument("--option", help="Chosen option from the decision's options")
+    p_dr.add_argument("--note", help="Resolution note (up to 2048 chars)")
+    p_dr.add_argument("--hub", help="Target hub origin or 'local'")
+    p_dr.add_argument("--json", action="store_true", help="Print JSON output")
+    p_dr.set_defaults(func=_cmd_decision)
+
+    p_br = sub.add_parser("brief", help="Fetch the Bus v1.6 Director's Brief (Needs Your Call, Running Live, Shipped & Completed)")
+    p_br.add_argument("--bus", required=True, help="Bus name")
+    p_br.add_argument("--hub", help="Target hub origin or 'local'")
+    p_br.add_argument("--json", action="store_true", help="Print JSON output")
+    p_br.set_defaults(func=_cmd_brief)
 
     p_lv = sub.add_parser("leave", help="Leave one bus while keeping the agent registration")
     p_lv.add_argument("--agent", required=True, help="Agent ID")

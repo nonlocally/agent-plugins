@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 NL_BUS_PATH = Path(__file__).resolve().parent.parent / "skills" / "bus" / "scripts" / "nl-bus"
 
@@ -162,6 +162,35 @@ def _opt_str_list(args: dict[str, Any], name: str) -> list[str]:
     if isinstance(val, list) and all(isinstance(x, str) for x in val):
         return [_ensure_valid_utf8(x, name) for x in val if x]
     raise ValueError(f"argument '{name}' must be an array of strings")
+
+
+def _opt_strict_str_list(args: dict[str, Any], name: str) -> list[str] | None:
+    if name not in args or args[name] is None:
+        return None
+    val = args[name]
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ValueError(f"argument '{name}' must be an array of strings")
+    out: list[str] = []
+    for item in val:
+        _ensure_valid_utf8(item, name)
+        if "\x00" in item:
+            raise ValueError(f"argument '{name}' must not contain NUL bytes")
+        if not item.strip():
+            raise ValueError(f"argument '{name}' entries must not be empty")
+        out.append(item)
+    return out
+
+
+def _check_no_nul(val: str | None, name: str) -> str | None:
+    if val is not None and "\x00" in val:
+        raise ValueError(f"argument '{name}' must not contain NUL bytes")
+    return val
+
+
+def _reject_unknown_args(args: dict[str, Any], allowed: frozenset[str], tool_name: str) -> None:
+    unknown = sorted(k for k in args.keys() if k not in allowed)
+    if unknown:
+        raise ValueError(f"{tool_name} received unexpected argument(s): {', '.join(unknown)}")
 
 
 def _run_nl_bus(
@@ -587,6 +616,161 @@ def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dic
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
 
+    if name == "bus_decision_create":
+        _reject_unknown_args(
+            args,
+            frozenset((
+                "bus",
+                "title",
+                "prompt",
+                "kind",
+                "waiting_on",
+                "options",
+                "blocks",
+                "blast_radius",
+                "pr",
+                "run",
+                "market",
+                "msg_id",
+                "restricted",
+                "touched_restricted",
+                "from",
+                "from_agent",
+                "agent",
+                "hub",
+            )),
+            name,
+        )
+        bus = _check_no_nul(_req_str(args, "bus", required=True, allow_dash=False), "bus")
+        assert bus is not None
+        title = _check_no_nul(_req_str(args, "title", required=True), "title")
+        assert title is not None
+        prompt = _check_no_nul(_req_str(args, "prompt", required=False), "prompt")
+        kind = _check_no_nul(_req_str(args, "kind", required=False), "kind")
+        if kind is not None and kind not in ("needs_human", "waiting_external"):
+            raise ValueError("argument 'kind' must be 'needs_human' or 'waiting_external'")
+        waiting_on = _check_no_nul(_req_str(args, "waiting_on", required=False), "waiting_on")
+        options = _opt_strict_str_list(args, "options")
+        blocks = _opt_strict_str_list(args, "blocks")
+        blast_radius = _opt_int(args, "blast_radius")
+        if blast_radius is not None and not 0 <= blast_radius <= 100_000:
+            raise ValueError("argument 'blast_radius' must be an integer between 0 and 100000")
+        pr = _check_no_nul(_req_str(args, "pr", required=False), "pr")
+        run = _check_no_nul(_req_str(args, "run", required=False), "run")
+        market = _check_no_nul(_req_str(args, "market", required=False), "market")
+        msg_id = _check_no_nul(_req_str(args, "msg_id", required=False), "msg_id")
+        if "restricted" in args and args["restricted"] is not None:
+            restricted = _opt_bool(args, "restricted", default=False)
+        else:
+            restricted = _opt_bool(args, "touched_restricted", default=False)
+        sender = _check_no_nul(_req_str(args, "from", "from_agent", "agent", required=False), "from")
+        if sender is not None and not sender.strip():
+            raise ValueError("argument 'from' must not be empty")
+        hub = _check_no_nul(_req_str(args, "hub", required=False), "hub")
+        if hub is not None and not hub.strip():
+            raise ValueError("argument 'hub' must not be empty")
+
+        argv = ["decision", "create", f"--bus={bus}", f"--title={title}", "--json"]
+        if prompt is not None:
+            argv.append(f"--prompt={prompt}")
+        if kind is not None:
+            argv.append(f"--kind={kind}")
+        if waiting_on is not None:
+            argv.append(f"--waiting-on={waiting_on}")
+        if options is not None:
+            if not options:
+                argv.append("--no-options")
+            else:
+                for opt in options:
+                    argv.append(f"--option={opt}")
+        if blocks:
+            for blk in blocks:
+                argv.append(f"--block={blk}")
+        if blast_radius is not None:
+            argv.append(f"--blast-radius={blast_radius}")
+        if pr is not None:
+            argv.append(f"--pr={pr}")
+        if run is not None:
+            argv.append(f"--run={run}")
+        if market is not None:
+            argv.append(f"--market={market}")
+        if msg_id is not None:
+            argv.append(f"--msg-id={msg_id}")
+        if restricted:
+            argv.append("--restricted")
+        if sender:
+            argv.append(f"--from={sender}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_decision_list":
+        _reject_unknown_args(args, frozenset(("bus", "status", "limit", "hub")), name)
+        bus = _check_no_nul(_req_str(args, "bus", required=True, allow_dash=False), "bus")
+        assert bus is not None
+        status = _check_no_nul(_req_str(args, "status", required=False), "status")
+        if status is not None and status not in ("open", "resolved", "all"):
+            raise ValueError("argument 'status' must be 'open', 'resolved', or 'all'")
+        limit = _opt_int(args, "limit")
+        if limit is not None and not 1 <= limit <= 200:
+            raise ValueError("argument 'limit' must be an integer between 1 and 200")
+        hub = _check_no_nul(_req_str(args, "hub", required=False), "hub")
+        if hub is not None and not hub.strip():
+            raise ValueError("argument 'hub' must not be empty")
+
+        argv = ["decision", "list", f"--bus={bus}", "--json"]
+        if status is not None:
+            argv.append(f"--status={status}")
+        if limit is not None:
+            argv.append(f"--limit={limit}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_decision_resolve":
+        _reject_unknown_args(
+            args,
+            frozenset(("decision_id", "id", "bus", "option", "chosen_option", "note", "resolution", "hub")),
+            name,
+        )
+        decision_id = _check_no_nul(_req_str(args, "decision_id", "id", required=True, allow_dash=False), "decision_id")
+        assert decision_id is not None
+        bus = _check_no_nul(_req_str(args, "bus", required=True, allow_dash=False), "bus")
+        assert bus is not None
+        option = _check_no_nul(_req_str(args, "option", "chosen_option", required=False), "option")
+        note = _check_no_nul(_req_str(args, "note", "resolution", required=False), "note")
+        if (not option or not option.strip()) and (not note or not note.strip()):
+            raise ValueError("bus_decision_resolve requires 'option' and/or a non-empty 'note'")
+        hub = _check_no_nul(_req_str(args, "hub", required=False), "hub")
+        if hub is not None and not hub.strip():
+            raise ValueError("argument 'hub' must not be empty")
+
+        argv = ["decision", "resolve", decision_id, f"--bus={bus}", "--json"]
+        if option is not None and option.strip():
+            argv.append(f"--option={option}")
+        if note is not None and note.strip():
+            argv.append(f"--note={note}")
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
+    if name == "bus_brief":
+        _reject_unknown_args(args, frozenset(("bus", "hub")), name)
+        bus = _check_no_nul(_req_str(args, "bus", required=True, allow_dash=False), "bus")
+        assert bus is not None
+        hub = _check_no_nul(_req_str(args, "hub", required=False), "hub")
+        if hub is not None and not hub.strip():
+            raise ValueError("argument 'hub' must not be empty")
+
+        argv = ["brief", f"--bus={bus}", "--json"]
+        if hub:
+            argv.append(f"--hub={hub}")
+        rc, out, err = _run_nl_bus(argv, state)
+        return _format_cli_result(rc, out, err)
+
     if name == "bus_retire":
         agent = _req_str(args, "agent", "agent_id", required=True)
         assert agent is not None
@@ -817,6 +1001,101 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
             },
             "required": ["run_id", "bus"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_decision_create",
+        "description": "Create an open Bus v1.6 closed-loop decision on a bus (defaults to kind='needs_human', options=['Approve', 'Reject']).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bus": {"type": "string", "description": "Bus name."},
+                "title": {"type": "string", "description": "Short decision title (1..200 chars)."},
+                "prompt": {"type": "string", "description": "Optional multi-line decision context (up to 2048 chars)."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["needs_human", "waiting_external"],
+                    "description": "Decision kind (default: needs_human).",
+                    "default": "needs_human",
+                },
+                "waiting_on": {"type": "string", "description": "Who or what is awaited (1..64 chars, default: owner)."},
+                "options": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 8,
+                    "description": "Optional quick-click choices (0..8 unique strings; omit for ['Approve', 'Reject']).",
+                },
+                "blocks": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 16,
+                    "description": "Optional blocked item/ref labels (0..16 unique strings).",
+                },
+                "blast_radius": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100000,
+                    "description": "Downstream blast radius (default: max(1, len(blocks))).",
+                },
+                "pr": {"type": "string", "description": "Optional GitHub PR URL (https://github.com/...)."},
+                "run": {"type": "string", "description": "Optional swarm run ID (sr_<24hex>) or /b/<bus>/runs/sr_<24hex>."},
+                "market": {"type": "string", "description": "Optional research/market URL (https://research.nonlocally.org/... or https://market.nonlocally.org/...)."},
+                "msg_id": {"type": "string", "description": "Optional bus message ID (m_<32hex>)."},
+                "restricted": {"type": "boolean", "description": "Mark decision as touching restricted data (default: false)."},
+                "from": {"type": "string", "description": "Optional originating agent ID (a_...) to wake via DM when resolved."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["bus", "title"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_decision_list",
+        "description": "List ranked Bus v1.6 decisions on a bus (needs_human before waiting_external, then blast_radius DESC).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bus": {"type": "string", "description": "Bus name."},
+                "status": {
+                    "type": "string",
+                    "enum": ["open", "resolved", "all"],
+                    "description": "Filter by status (default: open).",
+                    "default": "open",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max decisions to return (1..200)."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["bus"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_decision_resolve",
+        "description": "Resolve an open Bus v1.6 decision (bus owner/maintainer/admin) and wake the originating agent via DM. Requires 'option' and/or a non-empty 'note'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "decision_id": {"type": "string", "description": "Decision ID (dec_<24hex>)."},
+                "bus": {"type": "string", "description": "Bus name."},
+                "option": {"type": "string", "description": "Chosen option from the decision's options."},
+                "note": {"type": "string", "description": "Optional freeform resolution note (up to 2048 chars)."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["decision_id", "bus"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_brief",
+        "description": "Fetch the Bus v1.6 Director's Brief for a bus (open decisions, running swarm runs, completed runs, and #milestones).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bus": {"type": "string", "description": "Bus name."},
+                "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
+            },
+            "required": ["bus"],
             "additionalProperties": False,
         },
     },

@@ -60,6 +60,8 @@ class _BusState:
         self.next_channel = 1
         self.next_q = 1
         self.next_qi = 1
+        self.decisions: dict[tuple[str, str], dict[str, Any]] = {}
+        self.next_decision = 1
         now = time.time()
         self.swarm_runs: dict[tuple[str, str], dict[str, Any]] = {
             ("research", "sr_000000000000000000000001"): {
@@ -156,8 +158,18 @@ class _BusState:
                 "total_messages": 99,
                 "failed_messages": 0,
                 "market_ref": "https://research.nonlocally.org/c/ct_beta",
-                "metadata": {},
-                "summary": {"outcome": "completed", "kernels_verified": 4},
+                "metadata": {"org_preset": "hierarchical-8"},
+                "summary": {
+                    "outcome": "completed",
+                    "kernels_verified": 4,
+                    "metrics": {
+                        "org_preset": "hierarchical-8",
+                        "solves": 14,
+                        "attempts": 18,
+                        "mtok": 1.25,
+                        "kv_hit_rate": 0.875,
+                    },
+                },
                 "dag_summary": {"total": 4, "verified": 4, "running": 0, "failed": 0, "pending": 0},
                 "frame_count": 4,
                 "frame_interval_s": 15.0,
@@ -973,6 +985,213 @@ class _BusState:
                 return 404, {"error": "unknown swarm run", "code": "not_found"}
             return 200, {"ok": True, "bus": bus, "run": dict(rec)}
 
+    def _ranked_open_decisions_locked(self, bus: str) -> list[dict[str, Any]]:
+        items = [dict(d) for (b, _did), d in self.decisions.items() if b == bus and d["status"] == "open"]
+        items.sort(key=lambda d: (0 if d["kind"] == "needs_human" else 1, -int(d["blast_radius"]), float(d["created_at"]), d["id"]))
+        return items
+
+    def _ranked_resolved_decisions_locked(self, bus: str) -> list[dict[str, Any]]:
+        items = [dict(d) for (b, _did), d in self.decisions.items() if b == bus and d["status"] == "resolved"]
+        items.sort(key=lambda d: (-float(d["resolved_at"] or 0.0), d["id"]))
+        return items
+
+    def decision_create(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "decisions are not allowed on the general bus", "code": "forbidden"}
+            if bus != "research":
+                return 404, {"error": "bus not found", "code": "not_found"}
+            kind = body.get("kind")
+            if kind not in ("needs_human", "waiting_external"):
+                return 400, {"error": "kind must be 'needs_human' or 'waiting_external'", "code": "invalid_request"}
+            title = body.get("title")
+            if not isinstance(title, str) or not title.strip():
+                return 400, {"error": "title is required", "code": "invalid_request"}
+            agent_id = body.get("agent")
+            agent_name = None
+            if agent_id is not None:
+                ag = self.agents.get(str(agent_id))
+                if ag is None or bus not in ag["buses"]:
+                    return 404, {"error": "unknown or unavailable agent", "code": "not_found"}
+                agent_id = ag["id"]
+                agent_name = ag["name"]
+            blocks = list(body.get("blocks") or [])
+            raw_opts = body.get("options")
+            options = ["Approve", "Reject"] if raw_opts is None else list(raw_opts)
+            raw_br = body.get("blast_radius")
+            blast_radius = max(1, len(blocks)) if raw_br is None else int(raw_br)
+            dec_id = f"dec_{self.next_decision:024x}"
+            self.next_decision += 1
+            now = time.time()
+            rec = {
+                "id": dec_id,
+                "bus": bus,
+                "kind": kind,
+                "waiting_on": str(body.get("waiting_on") or "owner"),
+                "title": title.strip(),
+                "prompt": str(body.get("prompt") or ""),
+                "options": options,
+                "blocks": blocks,
+                "blast_radius": blast_radius,
+                "links": dict(body.get("links") or {}),
+                "touched_restricted": bool(body.get("touched_restricted", False)),
+                "status": "open",
+                "chosen_option": None,
+                "resolution": None,
+                "resolved_by": None,
+                "created_by_agent_id": agent_id,
+                "created_by_agent_name": agent_name,
+                "created_by_user": "ada",
+                "created_at": now,
+                "resolved_at": None,
+            }
+            self.decisions[(bus, dec_id)] = rec
+            return 200, {"ok": True, "bus": bus, "decision": dict(rec)}
+
+    def decision_list(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "decisions are not allowed on the general bus", "code": "forbidden"}
+            if bus != "research":
+                return 404, {"error": "bus not found", "code": "not_found"}
+            status = str(body.get("status") or "open")
+            if status not in ("open", "resolved", "all"):
+                return 400, {"error": "status must be 'open', 'resolved', or 'all'", "code": "invalid_request"}
+            limit = int(body.get("limit") or 50)
+            if status == "open":
+                items = self._ranked_open_decisions_locked(bus)[:limit]
+            elif status == "resolved":
+                items = self._ranked_resolved_decisions_locked(bus)[:limit]
+            else:
+                open_items = self._ranked_open_decisions_locked(bus)[:limit]
+                rem = max(0, limit - len(open_items))
+                items = open_items + self._ranked_resolved_decisions_locked(bus)[:rem]
+            return 200, {
+                "ok": True,
+                "bus": bus,
+                "status": status,
+                "can_resolve": bus == "research",
+                "decisions": items,
+            }
+
+    def decision_resolve(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus == "general":
+                return 403, {"error": "decisions are not allowed on the general bus", "code": "forbidden"}
+            dec_id = str(body.get("decision_id") or body.get("id") or "")
+            rec = self.decisions.get((bus, dec_id))
+            if not rec:
+                return 404, {"error": "decision not found", "code": "not_found"}
+            if rec["status"] != "open":
+                return 409, {"error": "decision is already resolved", "code": "already_resolved"}
+            chosen_option = body.get("chosen_option")
+            resolution = body.get("resolution")
+            if chosen_option is not None:
+                chosen_option = str(chosen_option).strip() or None
+            if resolution is not None:
+                resolution = str(resolution).strip() or None
+            if chosen_option is None and resolution is None:
+                return 400, {"error": "provide chosen_option or resolution", "code": "invalid_request"}
+            if chosen_option is not None and rec["options"] and chosen_option not in rec["options"]:
+                return 400, {"error": "chosen_option must match one of the decision options", "code": "invalid_request"}
+            now = time.time()
+            rec["status"] = "resolved"
+            rec["chosen_option"] = chosen_option
+            rec["resolution"] = resolution
+            rec["resolved_by"] = "ada"
+            rec["resolved_at"] = now
+
+            wakeup_sent = False
+            wakeup_msg_id = None
+            creator_id = rec.get("created_by_agent_id")
+            if isinstance(creator_id, str) and creator_id in self.agents and bus in self.agents[creator_id]["buses"]:
+                mid = f"hm_{self.next_msg:032x}"
+                self.next_msg += 1
+                cid = f"c_{self.next_conv:032x}"
+                self.next_conv += 1
+                lines = [
+                    f"[decision resolved] {dec_id}: {rec['title']}",
+                    "status: resolved",
+                    "resolved_by: ada",
+                ]
+                if chosen_option is not None:
+                    lines.append(f"chosen_option: {chosen_option}")
+                if resolution is not None:
+                    lines.append(f"resolution: {resolution}")
+                env = {
+                    "id": mid,
+                    "lease": f"lease_{mid}",
+                    "bus": bus,
+                    "conversation_id": cid,
+                    "target": creator_id,
+                    "message": "\n".join(lines),
+                    "sender": {"id": "human:ada", "name": "ada", "user": "ada", "device": "web"},
+                }
+                self.messages[mid] = env
+                self.queues.setdefault(creator_id, []).append(env)
+                self.cond.notify_all()
+                wakeup_sent = True
+                wakeup_msg_id = mid
+
+            return 200, {
+                "ok": True,
+                "bus": bus,
+                "decision": dict(rec),
+                "wakeup_sent": wakeup_sent,
+                "wakeup_msg_id": wakeup_msg_id,
+            }
+
+    def brief(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with self.cond:
+            bus = str(body.get("bus") or "")
+            if bus not in ("general", "research"):
+                return 404, {"error": "bus not found", "code": "not_found"}
+            open_decs = self._ranked_open_decisions_locked(bus)
+            recent_resolved = self._ranked_resolved_decisions_locked(bus)[:20]
+            running_runs = []
+            completed_runs = []
+            for (rbus, _rid), r in self.swarm_runs.items():
+                if rbus != bus:
+                    continue
+                summary = {
+                    k: v
+                    for k, v in r.items()
+                    if k not in ("roster", "dag_state", "topology", "queues", "frames", "linked_runs", "can_toggle_showcase", "public_url")
+                }
+                if r["state"] in ("running", "paused"):
+                    running_runs.append(summary)
+                else:
+                    completed_runs.append(summary)
+            running_runs.sort(key=lambda x: (x["started_at"], x["id"]), reverse=True)
+            completed_runs.sort(key=lambda x: (x.get("ended_at") or x["started_at"], x["id"]), reverse=True)
+            ms_ch = self.channels.get((bus, "milestones"))
+            milestones = [dict(m) for m in reversed(ms_ch["messages"][-20:])] if ms_ch else []
+            needs_human_cnt = sum(1 for d in open_decs if d["kind"] == "needs_human")
+            waiting_ext_cnt = sum(1 for d in open_decs if d["kind"] == "waiting_external")
+            return 200, {
+                "ok": True,
+                "bus": bus,
+                "generated_at": time.time(),
+                "can_resolve_decisions": bus == "research",
+                "decisions": {
+                    "open": open_decs,
+                    "recent_resolved": recent_resolved,
+                },
+                "running_runs": running_runs,
+                "completed_runs": completed_runs[:30],
+                "milestones": milestones,
+                "counts": {
+                    "open_decisions": len(open_decs),
+                    "needs_human": needs_human_cnt,
+                    "waiting_external": waiting_ext_cnt,
+                    "running_runs": len(running_runs),
+                    "completed_runs": len(completed_runs),
+                },
+            }
+
     def device_auth_start(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.cond:
             device = str(body.get("device") or "login-box")
@@ -1204,6 +1423,20 @@ class Handler(BaseHTTPRequestHandler):
         elif not LEGACY_MODE and op == "swarm_run_get":
             status, payload = STATE.swarm_run_get(body)
             self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "decision_create":
+            status, payload = STATE.decision_create(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "decision_list":
+            status, payload = STATE.decision_list(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "decision_resolve":
+            status, payload = STATE.decision_resolve(body)
+            self._send_json(status, payload)
+        elif not LEGACY_MODE and op == "brief":
+            status, payload = STATE.brief(body)
+            self._send_json(status, payload)
+        elif LEGACY_MODE and op in ("decision_create", "decision_list", "decision_resolve", "brief"):
+            self._send_json(400, {"error": "unknown operation", "code": "invalid_request"})
         elif op == "reply":
             status, payload = STATE.reply(body)
             self._send_json(status, payload)

@@ -22,7 +22,7 @@ MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 MARKET_URL="${MARKET_URL%/}"
 PROPAGATOR_URL="${PROPAGATOR_URL:-${NLPROP_URL:-https://propagator.nonlocally.org}}"
 PROPAGATOR_URL="${PROPAGATOR_URL%/}"
-VERSION="0.10.0"
+VERSION="0.10.1"
 
 want_claude=0
 want_codex=0
