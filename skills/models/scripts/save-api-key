@@ -11,6 +11,10 @@ set -eu
 replace=0
 case "${1:-}" in
   --replace) replace=1 ;;
+  -h | --help)
+    echo "usage: save-api-key [--replace] [< key]"
+    exit 0
+    ;;
   "") ;;
   *)
     echo "usage: save-api-key [--replace] [< key]" >&2

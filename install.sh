@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the nonlocally agent plugin for Claude Code, Codex, and Antigravity (agy),
-# optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status, nl-bus, nlprop,
-# nlprop-api, save-compute-key), and guide setup for your model API key (nlm_), research
+# optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status, save-api-key,
+# nl-bus, nlprop, nlprop-api, save-compute-key), and guide setup for your model API key (nlm_), research
 # market key (bnty_), and optional Propagator compute key (nlprop_).
 #
 #   curl -fsSL https://market.nonlocally.org/install.sh | sh
@@ -22,7 +22,7 @@ MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 MARKET_URL="${MARKET_URL%/}"
 PROPAGATOR_URL="${PROPAGATOR_URL:-${NLPROP_URL:-https://propagator.nonlocally.org}}"
 PROPAGATOR_URL="${PROPAGATOR_URL%/}"
-VERSION="0.11.0"
+VERSION="0.11.1"
 
 want_claude=0
 want_codex=0
@@ -196,7 +196,7 @@ install_agy() {
 [ "$want_codex" -eq 1 ] && install_codex
 [ "$want_agy" -eq 1 ] && install_agy
 
-# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, nl-bus, nlprop, nlprop-api, save-compute-key) ──
+# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, save-api-key, nl-bus, nlprop, nlprop-api, save-compute-key) ──
 
 sh_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -208,7 +208,7 @@ install_shims() {
   pinned_literal=$(sh_quote "$from_dir")
   installed_bins=""
 
-  for name in nl-claude nl-codex nl-ask nl-status nl-bus nlprop nlprop-api save-compute-key; do
+  for name in nl-claude nl-codex nl-ask nl-status save-api-key nl-bus nlprop nlprop-api save-compute-key; do
     dest="$bin_dir/$name"
     if [ -e "$dest" ] && ! grep -q '^# managed by nonlocally/agent-plugins$' "$dest" 2>/dev/null; then
       echo "Note: leaving existing unmanaged command $dest untouched."

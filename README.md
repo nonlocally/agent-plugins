@@ -9,7 +9,7 @@
 <p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, and Propagator GPU/CPU compute.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.0-111827?style=flat-square" alt="Version: v0.11.0" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.1-111827?style=flat-square" alt="Version: v0.11.1" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
   <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute-10B981?style=flat-square" alt="Skills: models, bus, market, compute" /></a>
@@ -40,7 +40,7 @@
 
 ## Install
 
-Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `nl-bus`, `nlprop`, `nlprop-api`, and `save-compute-key` wrappers to `~/.local/bin/`, and walks you through saving your keys:
+Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `save-api-key`, `nl-bus`, `nlprop`, `nlprop-api`, and `save-compute-key` wrappers to `~/.local/bin/`, and walks you through saving your keys:
 
 ```bash
 curl -fsSL https://market.nonlocally.org/install.sh | sh
