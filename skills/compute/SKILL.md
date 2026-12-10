@@ -14,29 +14,30 @@ description: Submit, monitor, stream logs, pull outputs, and cancel ephemeral GP
 
 ## Backends & Trust Zones
 
-Passing `--backend <kind>` on `nlprop submit` or `nlprop run` automatically selects the matching `--trust-zone`.
+When `--backend` is omitted (or `--backend auto`), `nlprop` automatically inspects `/v1/fleet/summary` and routes to the best compatible online worker (preferring low-latency `lab-vetted` workers first, and strictly enforcing `lab-vetted` for `lab_private_nda`). Passing `--backend <kind>` explicitly selects that backend and infers its `--trust-zone`.
 
 | Backend (`--backend`) | Hardware / Target | Trust Zone | GPUs per Job | Max Data Classification | Notes |
 |---|---|---|---|---|---|
-| `podman-local` | Lab Linux GPU hosts (e.g., NVIDIA RTX PRO 6000 Blackwell) | `lab-vetted` | 0–1 (CDI UUID-pinned) | `lab_private_nda` | Rootless Podman 5, `--network=none`, default backend |
+| `auto` (default) | Best compatible online worker from `/v1/fleet/summary` | Inferred | Auto (workspace profile or `--gpus`) | Honors `--classification` | Zero-flag default; prefers `lab-vetted` online workers |
+| `podman-local` | Lab Linux GPU hosts (e.g., NVIDIA RTX PRO 6000 Blackwell) | `lab-vetted` | 0–8 (CDI UUID-pinned) | `lab_private_nda` | Rootless Podman 5, `--network=none` |
 | `apple-container` | Lab Apple Silicon CPU containers (Linux VM containers) | `lab-vetted` | 0 (CPU-only) | `lab_private_nda` | Fast CPU / large unified-memory ephemeral jobs |
 | `slurm-engaging` | MIT Engaging Slurm cluster | `engaging-federated` | 0–8 (multi-GPU) | `mit_low_risk_research` | Pattern 1 per-UID worker (`--bound-account`); Apptainer batch jobs; supports `--reservation` |
-| `slurm-aicr` | MIT AICR Slurm cluster (`h200`, `b200`) | `engaging-federated` | 0–8 (multi-GPU + IB) | `mit_low_risk_research` | Pattern 1 per-UID worker (`--bound-account`); distributed fabric; supports `--reservation` |
+| `slurm-aicr` | MIT AICR Slurm cluster (`rtx_pro_6000`, `h200`, `b200`) | `engaging-federated` | 0–8 (multi-GPU + IB) | `mit_low_risk_research` | Pattern 1 per-UID worker (`--bound-account`); distributed fabric; supports `--reservation` |
 | `cloud-run-job` | GCP Cloud Run Jobs (`us-east1`) | `cloud-isolated` | 0–1 | `mit_low_risk_research` | External collaborators & isolated cloud burst |
 
 Common `--gpu-model` values: `rtx_pro_6000`, `h200`, `b200`.
 
-## Curated Container Images
+## Curated Container Images & Workspace Profiles
 
-Only curated image aliases or allowlisted digest-pinned (`@sha256:...`) references are accepted. List current aliases and digests with `nlprop images` (or `nlprop images --json`):
+Only curated image aliases or allowlisted digest-pinned (`@sha256:...`) references are accepted. List live aliases and pinned digests with `nlprop images` (or `nlprop images --json`). Omitting `--cpus`, `--memory-gib`, `--gpus`, or `--walltime` automatically applies each workspace's default resource profile (override any flag explicitly when needed):
 
-| Alias | Typical Workload |
-|---|---|
-| `python-sci-cpu` | General Python scientific computing (CPU default) |
-| `pytorch-cu128` | PyTorch GPU training / inference (CUDA 12.8) |
-| `photonics-gds` | Photonics layout / GDS / simulation workflows |
-| `nlop-train` | Nonlocally ML / training workloads |
-| `lean-4.35` | Lean 4 theorem proving / verification jobs |
+| Alias | Default Profile | Typical Workload |
+|---|---|---|
+| `python-sci-cpu` | 2 CPU · 8 GiB · 0 GPU | General Python scientific computing (NumPy/SciPy/Pandas/Matplotlib) |
+| `photonics` (`photonics-gds`) | 4 CPU · 16 GiB · 0 GPU | Photonics layout & FDTD (`gdsfactory 9.32.1`, `tidy3d 2.12.0`, multi-arch) |
+| `lean-physlib` | 4 CPU · 16 GiB · 0 GPU | Offline Lean 4.36.0 + Mathlib + Physlib + `QuantumInfo` (use `physlib-lean` or pass `Proof.lean` directly) |
+| `pytorch-cu128` | 8 CPU · 32 GiB · 1 GPU | PyTorch GPU training / inference (CUDA 12.8 Blackwell, `amd64`) |
+| `nlop-train` | 8 CPU · 48 GiB · 1 GPU | Nonlocally Operator LoRA training & sampling (`amd64`) |
 
 ## Data Classification Guardrails
 
@@ -92,38 +93,35 @@ nlprop fleet --json
 nlprop images
 ```
 
-### Run a job synchronously (stream SSE logs & pull outputs)
+### Run a script or project synchronously (auto-routed, stream SSE logs & pull outputs)
 
-Pressing `Ctrl+C` while following logs detaches cleanly without cancelling the remote job.
+Pressing `Ctrl+C` while following logs detaches cleanly without cancelling the remote job. Passing a local `.py`, `.lean`, or `.sh` file directly automatically uploads that file, picks the right workspace & runner (`.lean` → `lean-physlib` + `physlib-lean`), applies workspace resource defaults, and auto-routes to an online compatible worker (`--input` also accepts either a single file or a directory):
 
 ```sh
-# Lab GPU job on RTX PRO 6000
+# Zero-flag Lean 4 + Mathlib + Physlib proof check (auto-selects lean-physlib + studio2)
+nlprop run Proof.lean
+
+# Photonics layout / simulation script + pull generated /output/*.gds into ./results
+nlprop run --image photonics --out-dir ./results simulate.py
+
+# PyTorch GPU script (auto-requests 1 GPU / 8 CPU / 32 GiB and routes to an online GPU backend)
+nlprop run --image pytorch-cu128 --out-dir ./outputs train.py
+
+# Full project directory + explicit overrides when you need custom hardware
 nlprop run \
-  --backend podman-local \
   --image pytorch-cu128 \
-  --gpus 1 \
-  --gpu-model rtx_pro_6000 \
+  --gpus 1 --gpu-model rtx_pro_6000 \
   --cpus 8 --memory-gib 32 --walltime 3600 \
   --input ./experiment \
   --out-dir ./outputs \
   -- python train.py --epochs 5
 
-# CPU-only job on lab Apple Silicon CPU containers (Apple Container)
-nlprop run \
-  --backend apple-container \
-  --image python-sci-cpu \
-  --cpus 8 --memory-gib 32 \
-  --input ./analysis \
-  --out-dir ./results \
-  -- python analyze.py
-
-# NDA / lab-private job (stays strictly on lab hosts)
+# NDA / lab-private job (stays strictly on lab-vetted hosts)
 nlprop submit \
-  --backend podman-local \
   --classification lab_private_nda \
-  --image photonics-gds \
+  --image photonics \
   --input ./private_design \
-  -- python run_sim.py
+  -- python3 run_sim.py
 ```
 
 ### Engaging / AICR multi-GPU jobs with Advance Rental reservations

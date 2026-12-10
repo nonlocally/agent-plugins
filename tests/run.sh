@@ -3554,7 +3554,7 @@ d = json.loads(sys.argv[1])
 txt = sys.argv[2]
 assert d["source"] == "fallback" and d["curated_images"] == {}, d
 aliases = {i["alias"] for i in d["images"]}
-assert {"python-sci-cpu", "pytorch-cu128", "photonics-gds", "nlop-train", "lean-4.35"} == aliases, aliases
+assert {"python-sci-cpu", "pytorch-cu128", "photonics", "photonics-gds", "nlop-train", "lean-physlib", "lean-4.35"} == aliases, aliases
 assert all(i["ref"] is None and i["digest"] is None and i["status"] == "server-resolved" for i in d["images"]), d
 assert "(digest resolved by server)" in txt and "nlprop login" in txt and "nlprop whoami" in txt, txt
 for fake in ("11111111", "22222222", "33333333", "44444444", "55555555"):
@@ -3748,6 +3748,83 @@ except mod.PropagatorApiError as exc:
 ' "$NLPROP" "$MOCK_COMPUTE_URL" "$COMPUTE_KEY"
 check "nlprop: refuses 302 HTTP redirects without contacting redirect target" \
   bash -c 'test "$1" -eq 0 && test ! -s "$2"' _ "$?" "$MOCK_BLOB_LOG"
+
+# SOTA UX: auto-backend routing, per-workspace resource profiles, single-file --input, and script shorthand
+cat >"$T/Proof.lean" <<'EOF'
+import Mathlib.Data.Nat.Basic
+theorem ok : 1 + 1 = 2 := rfl
+EOF
+cat >"$T/simulate.py" <<'EOF'
+print("photonics")
+EOF
+cat >"$T/train.py" <<'EOF'
+print("gpu train")
+EOF
+ln -s "$T/simulate.py" "$T/evil_link.py"
+
+: >"$MOCK_COMPUTE_LOG"
+LEAN_AUTO_OUT=$("$NLPROP" submit "$T/Proof.lean" --json 2>"$T/lean_auto.err")
+LEAN_AUTO_RC=$?
+check "nlprop: zero-flag Proof.lean auto-selects lean-physlib, physlib-lean, 4 CPU/16 GiB, single-file upload, and auto-routes to apple-container" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0, rc
+assert spec["image"] == "lean-physlib", spec
+assert spec["command"] == ["physlib-lean", "Proof.lean"], spec
+assert spec["backend_kind"] == "apple-container" and spec["trust_zone"] == "lab-vetted", spec
+assert spec["resources"]["cpu_cores"] == 4 and spec["resources"]["memory_gib"] == 16 and spec["resources"]["gpu_count"] == 0, spec
+assert spec["input_blob"]["file_count"] == 1 and spec["input_blob"]["files"][0]["path"] == "Proof.lean", spec["input_blob"]
+' "$LEAN_AUTO_RC" "$LEAN_AUTO_OUT"
+
+PHOT_AUTO_OUT=$("$NLPROP" submit --image photonics "$T/simulate.py" --json 2>"$T/phot_auto.err")
+PHOT_AUTO_RC=$?
+check "nlprop: photonics simulate.py uses python3 runner, 4 CPU/16 GiB profile, single-file upload, and auto-routes to apple-container" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0, rc
+assert spec["image"] == "photonics", spec
+assert spec["command"] == ["python3", "simulate.py"], spec
+assert spec["backend_kind"] == "apple-container" and spec["trust_zone"] == "lab-vetted", spec
+assert spec["resources"]["cpu_cores"] == 4 and spec["resources"]["memory_gib"] == 16 and spec["resources"]["gpu_count"] == 0, spec
+assert spec["input_blob"]["file_count"] == 1 and spec["input_blob"]["files"][0]["path"] == "simulate.py", spec["input_blob"]
+' "$PHOT_AUTO_RC" "$PHOT_AUTO_OUT"
+
+GPU_AUTO_OUT=$("$NLPROP" submit --image pytorch-cu128 "$T/train.py" --json 2>"$T/gpu_auto.err")
+GPU_AUTO_RC=$?
+check "nlprop: pytorch-cu128 train.py auto-requests 1 GPU / 8 CPU / 32 GiB and auto-routes to podman-local GPU worker" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0, rc
+assert spec["image"] == "pytorch-cu128", spec
+assert spec["command"] == ["python3", "train.py"], spec
+assert spec["backend_kind"] == "podman-local" and spec["trust_zone"] == "lab-vetted", spec
+assert spec["resources"]["cpu_cores"] == 8 and spec["resources"]["memory_gib"] == 32 and spec["resources"]["gpu_count"] == 1, spec
+assert spec["input_blob"]["file_count"] == 1 and spec["input_blob"]["files"][0]["path"] == "train.py", spec["input_blob"]
+' "$GPU_AUTO_RC" "$GPU_AUTO_OUT"
+
+SINGLE_INPUT_OUT=$("$NLPROP" submit --input "$T/Proof.lean" --json 2>"$T/single_in.err")
+SINGLE_INPUT_RC=$?
+check "nlprop: --input single file without command infers image and runner" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0 and spec["image"] == "lean-physlib" and spec["command"] == ["physlib-lean", "Proof.lean"], spec
+' "$SINGLE_INPUT_RC" "$SINGLE_INPUT_OUT"
+
+"$NLPROP" submit --input "$T/evil_link.py" >/dev/null 2>"$T/err"
+check "nlprop: single-file --input rejects symlinks" \
+  bash -c 'test "$1" -ne 0 && grep -qi "symlink" "$2"' _ "$?" "$T/err"
 
 # 5. install.sh compute integration tests (non-blocking default, shims, --compute-key-stdin, --no-compute-key)
 fresh_home
