@@ -396,7 +396,7 @@ check "nl-status: never prints the key" bash -c '! grep -q "$1" <<<"$2" && ! gre
 
 jout=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_STATUS" --json)
 check "nl-status: --json emits structured status and key_models" \
-  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status_ok"] is True and "inkling-2-mini" in d["key_models"] and len(d["models"]) == 7' "$jout"
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["status_ok"] is True and "inkling-2-mini" in d["key_models"] and len(d["models"]) == 8 and any(m["id"] == "ergo" for m in d["models"])' "$jout"
 
 jout_nokey=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_STATUS" --no-key --json)
 check "nl-status: --no-key skips /v1/models even when key exists" \
@@ -469,7 +469,34 @@ assert helper and key not in helper
 helper_out = subprocess.check_output(["sh", "-c", helper], text=True)
 assert helper_out == key, repr(helper_out)
 assert picker["modelPicker"]["options"][0]["model"] == "glm"
+assert picker["modelPicker"]["replaceBuiltInOptions"] is True
+assert picker["effortLevel"] == "medium"
+assert senv["CLAUDE_CODE_AUTO_MODE_SERVER"] == "0"
+assert senv["CLAUDE_CODE_USE_MANTLE"] == ""
+assert senv["CLAUDE_CODE_USE_ANTHROPIC_AWS"] == ""
 ' "$out" "$API_KEY"
+
+out=$("$NL_CLAUDE" --dry-run claude-opus-5-5)
+check "nl-claude: claude-opus-5-5 caps max_output_tokens at 32000 and omits Sonnet behavesAs" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+s = json.load(open(d["settings_path"]))
+assert d["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
+assert s["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
+assert "behavesAs" not in s["modelPicker"]["options"][0]
+' "$out"
+
+out=$("$NL_CLAUDE" --dry-run --effort low ergo)
+check "nl-claude: supports --effort override and ergo alias" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+s = json.load(open(d["settings_path"]))
+assert d["env"]["ANTHROPIC_MODEL"] == "ergo"
+assert d["effort_level"] == "low" and s["effortLevel"] == "low"
+assert s["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
+' "$out"
 
 out=$("$NL_CLAUDE" --dry-run deepseek-v4.1-flash)
 check "nl-claude: deepseek-v4.1-flash enables 114000 auto-compact window in env and --settings" \
@@ -547,8 +574,39 @@ assert "model_providers.nonlocally.supports_websockets=false" in cmd
 assert "web_search=\"disabled\"" in cmd
 assert "model=\"deepseek-v4.1-flash\"" in cmd
 assert "model_context_window=131072" in cmd
+assert "project_doc_max_bytes=131072" in cmd
+assert "model_auto_compact_token_limit=100000" in cmd
+assert "model_reasoning_effort=\"medium\"" in cmd
+assert "features.apps=false" in cmd
 assert cmd[-2:] == ["exec", "Reply PONG"]
 ' "$out" "$API_KEY"
+
+out=$("$NL_CODEX" pixcuit-1 2>&1)
+status=$?
+check "nl-codex: refuses Chat-only pixcuit-1 and points to nl-ask" \
+  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+
+out=$("$NL_CLAUDE" pixcuit-1 2>&1)
+status=$?
+check "nl-claude: refuses Chat-only pixcuit-1 and points to nl-ask" \
+  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+
+out=$("$NL_CODEX" --dry-run --effort low --keep-apps ergo fork)
+check "nl-codex: supports --effort, --keep-apps, ergo alias, and new Codex subcommands" \
+  python3 -c '
+import json, sys
+cmd = json.loads(sys.argv[1])["command"]
+assert "model=\"ergo\"" in cmd
+assert "model_context_window=262144" in cmd
+assert "model_auto_compact_token_limit=210000" in cmd
+assert "model_reasoning_effort=\"low\"" in cmd
+assert "features.apps=false" not in cmd
+assert cmd[-1] == "fork"
+' "$out"
+
+out=$("$NL_CODEX" --dry-run gpt-6.1-sol exec "ping")
+check "nl-codex: gpt-6.1-sol preserves 500k context window" \
+  python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model_context_window=500000" in cmd' "$out"
 
 out=$("$NL_CODEX" --dry-run exec "default model")
 check "nl-codex: bare subcommand defaults to glm (262144 ctx)" \
@@ -3286,6 +3344,10 @@ check "install: installs working ~/.local/bin/nl-claude shim" \
   bash -c 'test -x "$HOME/.local/bin/nl-claude" && "$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\""'
 check "install: installs working ~/.local/bin/nl-bus shim" \
   bash -c 'test -x "$HOME/.local/bin/nl-bus" && "$HOME/.local/bin/nl-bus" --version | grep -q "nl-bus $1"' _ "$version"
+check "install: installs working ~/.local/bin/save-api-key shim" \
+  bash -c 'test -x "$HOME/.local/bin/save-api-key" && "$HOME/.local/bin/save-api-key" --help >/dev/null'
+check "manifest: openai defaultPrompt count <= 3 (Codex CLI limit)" \
+  python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); prompts=p["extensions"]["com.openai"]["interface"]["defaultPrompt"]; assert 1 <= len(prompts) <= 3, len(prompts)' "$PLUGIN/plugin.json"
 
 # Re-running keeps existing API key unless --replace-api-key is passed
 printf '%s\n' "$API_KEY_2" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --api-key-stdin --no-bin >"$T/out" 2>&1

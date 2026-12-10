@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 TIMEOUT_SECONDS = 15
@@ -56,12 +56,21 @@ CATALOGUE: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "atarray-scientist-v2",
-        "name": "AtArray Scientist v2",
+        "name": "AtArray 3",
         "status_id": "atarray-scientist-v2",
         "routing": "Self-hosted (AICR)",
         "vision": True,
         "context": 65536,
         "best_for": "Neutral-atom array physics specialist + vision (Chat Completions / nl-ask)",
+    },
+    {
+        "id": "ergo",
+        "name": "Amazon Ergo",
+        "status_id": "ergo",
+        "routing": "Self-hosted (Engaging)",
+        "vision": False,
+        "context": 262144,
+        "best_for": "Fast self-hosted 8xB200 coding & reasoning (text-only)",
     },
     {
         "id": "claude-opus-5-5",

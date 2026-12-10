@@ -17,9 +17,10 @@ https://docs.nonlocally.org/models/ and https://docs.nonlocally.org/connect-codi
 | `deepseek-v4.1-flash` | DeepSeek V4.1 Flash | OpenRouter ZDR | Yes | 131k | Fast reasoning, coding, plot/screenshot inspection |
 | `kimi-k3.1-pro` | Kimi K3.1 Pro | OpenRouter ZDR | No | 262k | Heavy coding & long-context architecture (text-only) |
 | `inkling-2-mini` | Inkling 2 Mini | OpenRouter ZDR | Yes | 131k | Lightweight reasoning, tool calling, vision |
-| `atarray-scientist-v2` | AtArray Scientist v2 | Self-hosted (AICR) | Yes | 65k | Neutral-atom array physics specialist + vision (Chat Completions only — use `nl-ask`) |
+| `atarray-scientist-v2` | AtArray 3 | Self-hosted (AICR) | Yes | 65k | Neutral-atom array physics specialist + vision (Chat Completions only — use `nl-ask`) |
+| `ergo` | Amazon Ergo | Self-hosted (Engaging) | No | 262k | Fast self-hosted 8xB200 coding & reasoning (text-only) |
 | `claude-opus-5-5` | Claude Opus 5.5 | Direct (Anthropic) | Yes | 200k | Frontier coding & writing (when granted on key) |
-| `gpt-6.1-sol` | ChatGPT Sol 6.1 | Direct (OpenAI) | Yes | 200k | Frontier reasoning & vision (when granted on key) |
+| `gpt-6.1-sol` | ChatGPT Sol 6.1 | Direct (OpenAI) | Yes | 500k | Frontier reasoning & vision (when granted on key) |
 
 OpenRouter ZDR routes enforce zero data retention and carry per-user ($7/day) and site-wide
 ($50/day) caps that reset at 00:00 UTC. Every account may run up to 8 concurrent requests.
@@ -75,10 +76,14 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 - Writes a non-secret `--settings` file to `~/.cache/nonlocally/claude-picker-<model>.json`
   (flag settings outrank `~/.claude/settings.json` and project `.claude/settings*.json`) setting
   `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, default Opus/Sonnet/Haiku/subagent models,
-  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW=114000` for 131k
-  models (`deepseek-v4.1-flash`, `inkling-2-mini`), and `modelPicker`, while blanking
-  `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Bedrock/Vertex/Foundry flags so personal
-  settings never override the Nonlocally endpoint or leak personal credentials.
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `CLAUDE_CODE_AUTO_MODE_SERVER=0`,
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=114000` for 131k models (`deepseek-v4.1-flash`,
+  `inkling-2-mini`), `CLAUDE_CODE_MAX_OUTPUT_TOKENS` for 32k-capped models (`kimi-k3.1-pro`,
+  `inkling-2-mini`, `ergo`, `claude-opus-5-5`, `gpt-6.1-sol`), `effortLevel` (default `"medium"`,
+  overridable via `--effort` or `CLAUDE_CODE_EFFORT_LEVEL`), and `modelPicker`
+  (`replaceBuiltInOptions: true`), while blanking `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and
+  Bedrock/Vertex/Foundry/Mantle/AWS flags so personal settings never override the Nonlocally
+  endpoint or leak personal credentials.
 - Loads the `nlm_` key on demand via `apiKeyHelper` from `~/.config/nonlocally/api-key` (never
   written into the settings file, CLI arguments, or child environment).
 - `atarray-scientist-v2` is served on Chat Completions only (`nl-claude` and `nl-codex` refuse it
@@ -101,12 +106,17 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 ```
 
 - Configures the `nonlocally` Responses provider via `-c` overrides (`wire_api="responses"`,
-  `requires_openai_auth=false`, `supports_websockets=false`, `web_search="disabled"`, and the
-  model's exact `model_context_window`) without modifying `~/.codex/config.toml`.
+  `requires_openai_auth=false`, `supports_websockets=false`, `web_search="disabled"`,
+  `features.apps=false` so ChatGPT cloud connectors are not serialized inline on non-catalog models,
+  `model_reasoning_effort="medium"` unless overridden via `--effort` / `NONLOCALLY_CODEX_EFFORT` /
+  `-c`, `model_auto_compact_token_limit`, and the model's exact `model_context_window`) without
+  modifying `~/.codex/config.toml`.
 - Keeping `web_search="disabled"` is required because the gateway refuses OpenAI's hosted search tool.
+- Pass `--keep-apps` (or `NONLOCALLY_CODEX_KEEP_APPS=1`) only if you intentionally want ChatGPT app
+  connectors enabled.
 
-If the user ran `install.sh` without `--no-bin`, `nl-claude`, `nl-codex`, `nl-ask`, and `nl-status`
-are also available directly on `PATH` in `~/.local/bin/`.
+If the user ran `install.sh` without `--no-bin`, `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`,
+and `save-api-key` are also available directly on `PATH` in `~/.local/bin/`.
 
 ## Inline consults (`nl-ask`)
 

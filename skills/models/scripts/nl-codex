@@ -25,21 +25,88 @@ SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 DEFAULT_MODEL = "glm"
 
 MODELS: dict[str, dict[str, Any]] = {
-    "glm": {"label": "GLM-5.3-Flash", "context_window": 262144},
-    "deepseek-v4.1-flash": {"label": "DeepSeek V4.1 Flash", "context_window": 131072},
-    "kimi-k3.1-pro": {"label": "Kimi K3.1 Pro", "context_window": 262144},
-    "inkling-2-mini": {"label": "Inkling 2 Mini", "context_window": 131072},
-    "claude-opus-5-5": {"label": "Claude Opus 5.5", "context_window": 200000},
-    "gpt-6.1-sol": {"label": "ChatGPT Sol 6.1", "context_window": 200000},
+    "glm": {
+        "label": "GLM-5.3-Flash",
+        "context_window": 262144,
+        "auto_compact_limit": 210000,
+        "default_effort": "medium",
+    },
+    "deepseek-v4.1-flash": {
+        "label": "DeepSeek V4.1 Flash",
+        "context_window": 131072,
+        "auto_compact_limit": 100000,
+        "default_effort": "medium",
+    },
+    "kimi-k3.1-pro": {
+        "label": "Kimi K3.1 Pro",
+        "context_window": 262144,
+        "auto_compact_limit": 210000,
+        "default_effort": "medium",
+    },
+    "inkling-2-mini": {
+        "label": "Inkling 2 Mini",
+        "context_window": 131072,
+        "auto_compact_limit": 100000,
+        "default_effort": "medium",
+    },
+    "ergo": {
+        "label": "Amazon Ergo",
+        "context_window": 262144,
+        "auto_compact_limit": 210000,
+        "default_effort": "medium",
+    },
+    "claude-opus-5-5": {
+        "label": "Claude Opus 5.5",
+        "context_window": 200000,
+        "auto_compact_limit": 165000,
+        "default_effort": "medium",
+    },
+    "gpt-6.1-sol": {
+        "label": "ChatGPT Sol 6.1",
+        "context_window": 500000,
+        "auto_compact_limit": None,
+        "default_effort": "medium",
+    },
 }
 
-CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2"})
+CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2", "pixcuit-1"})
+VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+CODEX_SUBCOMMANDS = frozenset(
+    {
+        "exec",
+        "e",
+        "resume",
+        "fork",
+        "review",
+        "apply",
+        "agents",
+        "queue",
+        "doctor",
+        "features",
+        "plugin",
+        "debug",
+        "archive",
+        "unarchive",
+        "delete",
+        "login",
+        "logout",
+        "mcp",
+        "sandbox",
+        "completion",
+        "app",
+        "app-server",
+        "exec-server",
+        "remote-control",
+        "update",
+        "help",
+    }
+)
 
 
 def _usage() -> str:
     names = ", ".join(MODELS)
     return (
-        "usage: nl-codex [<model>] [--model <id>] [--list] [--dry-run] [--] [codex args...]\n"
+        "usage: nl-codex [<model>] [--model <id>] [--effort <low|medium|high>] [--keep-apps] [--list] [--dry-run] [--] [codex args...]\n"
         f"canonical models (default: {DEFAULT_MODEL}): {names}"
     )
 
@@ -76,8 +143,10 @@ def _load_key() -> str:
     return key
 
 
-def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
+def _parse_args(argv: list[str]) -> tuple[str, str | None, bool, bool, bool, list[str]]:
     model: str | None = None
+    effort: str | None = None
+    keep_apps = os.environ.get("NONLOCALLY_CODEX_KEEP_APPS", "").strip() == "1"
     dry_run = False
     list_models = False
     rest: list[str] = []
@@ -99,6 +168,17 @@ def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
             dry_run = True
             i += 1
             continue
+        if arg == "--keep-apps" and not rest:
+            keep_apps = True
+            i += 1
+            continue
+        if arg == "--effort" and not rest:
+            if i + 1 >= len(argv):
+                sys.stderr.write("nl-codex: --effort requires a level (minimal, low, medium, high, xhigh)\n")
+                raise SystemExit(2)
+            effort = argv[i + 1].strip().lower()
+            i += 2
+            continue
         if arg in ("-m", "--model") and not rest:
             if i + 1 >= len(argv):
                 sys.stderr.write("nl-codex: --model requires a model ID\n")
@@ -117,7 +197,7 @@ def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
                 model = arg
                 i += 1
                 continue
-            if arg in ("exec", "e", "resume", "review", "apply", "login", "logout", "mcp", "sandbox", "completion"):
+            if arg in CODEX_SUBCOMMANDS:
                 rest.extend(argv[i:])
                 break
             sys.stderr.write(
@@ -138,11 +218,22 @@ def _parse_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
     if not SAFE_MODEL_RE.match(chosen):
         sys.stderr.write(f"nl-codex: invalid model ID '{chosen}'.\n")
         raise SystemExit(2)
-    return chosen, dry_run, list_models, rest
+    if effort is None:
+        env_effort = os.environ.get("NONLOCALLY_CODEX_EFFORT", "").strip().lower()
+        if env_effort:
+            effort = env_effort
+    if effort is not None and effort not in VALID_EFFORTS:
+        sys.stderr.write(
+            f"nl-codex: invalid effort '{effort}'. Choose one of: {', '.join(sorted(VALID_EFFORTS))}.\n"
+        )
+        raise SystemExit(2)
+    return chosen, effort, keep_apps, dry_run, list_models, rest
 
 
 def main(argv: list[str] | None = None) -> int:
-    model, dry_run, list_models, codex_args = _parse_args(sys.argv[1:] if argv is None else argv)
+    model, effort, keep_apps, dry_run, list_models, codex_args = _parse_args(
+        sys.argv[1:] if argv is None else argv
+    )
 
     if list_models:
         for mid, info in MODELS.items():
@@ -157,7 +248,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(127)
     codex_bin = codex_bin or "codex"
 
-    ctx = (MODELS.get(model) or {}).get("context_window", 131072)
+    meta = MODELS.get(model) or {}
+    ctx = meta.get("context_window", 131072)
+    compact_limit = meta.get("auto_compact_limit")
+    resolved_effort = effort or meta.get("default_effort") or "medium"
     overrides = [
         'model_provider="nonlocally"',
         'model_providers.nonlocally.name="Nonlocally"',
@@ -168,8 +262,16 @@ def main(argv: list[str] | None = None) -> int:
         "model_providers.nonlocally.supports_websockets=false",
         f"model={json.dumps(model)}",
         f"model_context_window={ctx}",
+        "project_doc_max_bytes=131072",
+        f"model_reasoning_effort={json.dumps(resolved_effort)}",
         'web_search="disabled"',
     ]
+    if compact_limit:
+        overrides.append(f"model_auto_compact_token_limit={compact_limit}")
+    if not keep_apps:
+        # Prevent ChatGPT codex_apps connectors (~1,000+ schemas / ~1.9 MB) from being
+        # serialized inline on non-catalog models where supports_search_tool is false.
+        overrides.append("features.apps=false")
 
     cmd = [codex_bin]
     for item in overrides:
