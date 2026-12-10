@@ -3554,7 +3554,7 @@ d = json.loads(sys.argv[1])
 txt = sys.argv[2]
 assert d["source"] == "fallback" and d["curated_images"] == {}, d
 aliases = {i["alias"] for i in d["images"]}
-assert {"python-sci-cpu", "pytorch-cu128", "photonics-gds", "nlop-train", "lean-4.35"} == aliases, aliases
+assert {"python-sci-cpu", "pytorch-cu128", "photonics", "photonics-gds", "nlop-train", "lean-physlib", "lean-4.35"} == aliases, aliases
 assert all(i["ref"] is None and i["digest"] is None and i["status"] == "server-resolved" for i in d["images"]), d
 assert "(digest resolved by server)" in txt and "nlprop login" in txt and "nlprop whoami" in txt, txt
 for fake in ("11111111", "22222222", "33333333", "44444444", "55555555"):
@@ -3748,6 +3748,535 @@ except mod.PropagatorApiError as exc:
 ' "$NLPROP" "$MOCK_COMPUTE_URL" "$COMPUTE_KEY"
 check "nlprop: refuses 302 HTTP redirects without contacting redirect target" \
   bash -c 'test "$1" -eq 0 && test ! -s "$2"' _ "$?" "$MOCK_BLOB_LOG"
+
+# SOTA UX: auto-backend routing, per-workspace resource profiles, single-file --input, and script shorthand
+cat >"$T/Proof.lean" <<'EOF'
+import Mathlib.Data.Nat.Basic
+theorem ok : 1 + 1 = 2 := rfl
+EOF
+cat >"$T/simulate.py" <<'EOF'
+print("photonics")
+EOF
+cat >"$T/train.py" <<'EOF'
+print("gpu train")
+EOF
+ln -s "$T/simulate.py" "$T/evil_link.py"
+
+: >"$MOCK_COMPUTE_LOG"
+LEAN_AUTO_OUT=$("$NLPROP" submit "$T/Proof.lean" --json 2>"$T/lean_auto.err")
+LEAN_AUTO_RC=$?
+check "nlprop: zero-flag Proof.lean auto-selects lean-physlib, physlib-lean, 4 CPU/16 GiB, single-file upload, and auto-routes to apple-container" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0, rc
+assert spec["image"] == "lean-physlib", spec
+assert spec["command"] == ["physlib-lean", "Proof.lean"], spec
+assert spec["backend_kind"] == "apple-container" and spec["trust_zone"] == "lab-vetted", spec
+assert spec["resources"]["cpu_cores"] == 4 and spec["resources"]["memory_gib"] == 16 and spec["resources"]["gpu_count"] == 0, spec
+assert spec["input_blob"]["file_count"] == 1 and spec["input_blob"]["files"][0]["path"] == "Proof.lean", spec["input_blob"]
+' "$LEAN_AUTO_RC" "$LEAN_AUTO_OUT"
+
+PHOT_AUTO_OUT=$("$NLPROP" submit --image photonics "$T/simulate.py" --json 2>"$T/phot_auto.err")
+PHOT_AUTO_RC=$?
+check "nlprop: photonics simulate.py uses python3 runner, 4 CPU/16 GiB profile, single-file upload, and auto-routes to apple-container" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0, rc
+assert spec["image"] == "photonics", spec
+assert spec["command"] == ["python3", "simulate.py"], spec
+assert spec["backend_kind"] == "apple-container" and spec["trust_zone"] == "lab-vetted", spec
+assert spec["resources"]["cpu_cores"] == 4 and spec["resources"]["memory_gib"] == 16 and spec["resources"]["gpu_count"] == 0, spec
+assert spec["input_blob"]["file_count"] == 1 and spec["input_blob"]["files"][0]["path"] == "simulate.py", spec["input_blob"]
+' "$PHOT_AUTO_RC" "$PHOT_AUTO_OUT"
+
+GPU_AUTO_OUT=$("$NLPROP" submit --image pytorch-cu128 "$T/train.py" --json 2>"$T/gpu_auto.err")
+GPU_AUTO_RC=$?
+check "nlprop: pytorch-cu128 train.py auto-requests 1 GPU / 8 CPU / 32 GiB and auto-routes to podman-local GPU worker" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0, rc
+assert spec["image"] == "pytorch-cu128", spec
+assert spec["command"] == ["python3", "train.py"], spec
+assert spec["backend_kind"] == "podman-local" and spec["trust_zone"] == "lab-vetted", spec
+assert spec["resources"]["cpu_cores"] == 8 and spec["resources"]["memory_gib"] == 32 and spec["resources"]["gpu_count"] == 1, spec
+assert spec["input_blob"]["file_count"] == 1 and spec["input_blob"]["files"][0]["path"] == "train.py", spec["input_blob"]
+' "$GPU_AUTO_RC" "$GPU_AUTO_OUT"
+
+SINGLE_INPUT_OUT=$("$NLPROP" submit --input "$T/Proof.lean" --json 2>"$T/single_in.err")
+SINGLE_INPUT_RC=$?
+check "nlprop: --input single file without command infers image and runner" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0 and spec["image"] == "lean-physlib" and spec["command"] == ["physlib-lean", "Proof.lean"], spec
+' "$SINGLE_INPUT_RC" "$SINGLE_INPUT_OUT"
+
+"$NLPROP" submit --input "$T/evil_link.py" >/dev/null 2>"$T/err"
+check "nlprop: single-file --input rejects symlinks" \
+  bash -c 'test "$1" -ne 0 && grep -qi "symlink" "$2"' _ "$?" "$T/err"
+
+"$NLPROP" submit "$T/evil_link.py" >/dev/null 2>"$T/err"
+check "nlprop: shorthand script argument rejects symlinks" \
+  bash -c 'test "$1" -ne 0 && grep -qi "symlink" "$2"' _ "$?" "$T/err"
+
+ln "$T/simulate.py" "$T/hardlink_sim.py"
+"$NLPROP" submit --input "$T/hardlink_sim.py" >/dev/null 2>"$T/err"
+check "nlprop: single-file --input rejects hardlinks" \
+  bash -c 'test "$1" -ne 0 && grep -qi "hardlink" "$2"' _ "$?" "$T/err"
+
+OVERRIDE_OUT=$("$NLPROP" submit --backend podman-local --image nlop-train --cpus 3 --memory-gib 12 --gpus 0 --walltime 600 --json -- python3 check.py 2>"$T/ov.err")
+OVERRIDE_RC=$?
+check "nlprop: explicit --cpus/--memory-gib/--gpus/--walltime override workspace profile" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+res = json.loads(sys.argv[2])["spec"]["resources"]
+assert rc == 0 and res["cpu_cores"] == 3 and res["memory_gib"] == 12 and res["gpu_count"] == 0 and res["walltime_s"] == 600, res
+' "$OVERRIDE_RC" "$OVERRIDE_OUT"
+
+GPUMODEL_OUT=$("$NLPROP" submit --backend slurm-aicr --gpu-model h200 --json -- python3 check.py 2>"$T/gm.err")
+GPUMODEL_RC=$?
+check "nlprop: --gpu-model without --gpus implies gpu_count=1" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+res = json.loads(sys.argv[2])["spec"]["resources"]
+assert rc == 0 and res["gpu_count"] == 1 and res["gpu_model"] == "h200", res
+' "$GPUMODEL_RC" "$GPUMODEL_OUT"
+
+python3 -B - "$NLPROP" <<'PY'
+import importlib.machinery, importlib.util, sys
+
+loader = importlib.machinery.SourceFileLoader("nlprop_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("nlprop_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+
+class _FakeClient:
+    def __init__(self, summary=None, err=None):
+        self._summary = summary
+        self._err = err
+        self.calls = 0
+
+    def fleet_summary(self):
+        self.calls += 1
+        if self._err is not None:
+            raise self._err
+        return self._summary
+
+
+# Blocker 1: default auto-router stays strictly inside lab-vetted (never leaks into bound slurm-* workers)
+only_slurm = {
+    "workers": [
+        {
+            "trust_zone": "engaging-federated",
+            "backend_kind": "slurm-aicr",
+            "status": "online",
+            "slots_idle": 2,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "RTX_PRO_6000", "status": "idle"}],
+        }
+    ]
+}
+zone, backend, routed = mod._auto_select_zone_and_backend(
+    _FakeClient(only_slurm),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=1,
+    gpu_model=None,
+)
+assert (zone, backend, routed) == ("lab-vetted", "podman-local", False), (zone, backend, routed)
+
+# Blocker 1 (round 2): --trust-zone engaging-federated keeps base pairing (slurm-engaging, routed=False)
+# and NEVER cross-picks another account's slurm-aicr worker even when both are online.
+two_slurm = {
+    "workers": [
+        {
+            "trust_zone": "engaging-federated",
+            "backend_kind": "slurm-aicr",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "NVIDIA H200", "status": "idle"}] * 4,
+        },
+        {
+            "trust_zone": "engaging-federated",
+            "backend_kind": "slurm-engaging",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "NVIDIA H200", "status": "idle"}] * 4,
+        },
+    ]
+}
+eng_client = _FakeClient(two_slurm)
+zone, backend, routed = mod._auto_select_zone_and_backend(
+    eng_client,
+    trust_zone="engaging-federated",
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=1,
+    gpu_model=None,
+)
+assert (zone, backend, routed) == ("engaging-federated", "slurm-engaging", False), (zone, backend, routed)
+assert eng_client.calls == 0, eng_client.calls
+
+# M3: offline worker skipped even with more slots
+offline_vs_online = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "apple-container",
+            "status": "offline",
+            "slots_idle": 16,
+            "slots_busy": 0,
+            "gpus": [],
+        },
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 1,
+            "slots_busy": 0,
+            "gpus": [],
+        },
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(offline_vs_online),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="python-sci-cpu",
+    gpus=0,
+    gpu_model=None,
+) == ("lab-vetted", "podman-local", True)
+
+# M4: amd64-only image skips apple-container even when gpus=0
+amd64_fleet = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "apple-container",
+            "status": "online",
+            "slots_idle": 8,
+            "slots_busy": 0,
+            "gpus": [],
+        },
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 1,
+            "slots_busy": 0,
+            "gpus": [],
+        },
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(amd64_fleet),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=0,
+    gpu_model=None,
+) == ("lab-vetted", "podman-local", True)
+
+# M5: non-lab explicit --trust-zone cloud-isolated keeps base pairing without picking lab-vetted
+multi_zone = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "apple-container",
+            "status": "online",
+            "slots_idle": 8,
+            "slots_busy": 0,
+            "gpus": [],
+        },
+        {
+            "trust_zone": "cloud-isolated",
+            "backend_kind": "cloud-run-job",
+            "status": "online",
+            "slots_idle": 1,
+            "slots_busy": 0,
+            "gpus": [],
+        },
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(multi_zone),
+    trust_zone="cloud-isolated",
+    classification="public",
+    image="python-sci-cpu",
+    gpus=0,
+    gpu_model=None,
+) == ("cloud-isolated", "cloud-run-job", False)
+
+# M6: GPU job skips apple-container even if worker falsely reports GPUs
+apple_fake_gpu = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "apple-container",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "RTX_PRO_6000", "status": "idle"}],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(apple_fake_gpu),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="python-sci-cpu",
+    gpus=1,
+    gpu_model=None,
+) == ("lab-vetted", "podman-local", False)
+
+# M7 + M8: held GPUs unusable; usable_gpus < gpus skipped; podman-local capped at 1 when max_gpus_per_job absent
+held_and_count = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 2,
+            "slots_busy": 0,
+            "gpus": [
+                {"gpu_model": "RTX_PRO_6000", "status": "held"},
+                {"gpu_model": "RTX_PRO_6000", "status": "held"},
+            ],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(held_and_count),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=1,
+    gpu_model=None,
+)[2] is False
+
+two_gpu_podman_no_cap = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 2,
+            "slots_busy": 0,
+            "gpus": [
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+            ],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(two_gpu_podman_no_cap),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=2,
+    gpu_model=None,
+)[2] is False
+
+# M8: usable_gpus < gpus skipped even when max_gpus_per_job permits more
+one_usable_gpu_high_cap = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 2,
+            "slots_busy": 0,
+            "max_gpus_per_job": 4,
+            "gpus": [{"gpu_model": "RTX_PRO_6000", "status": "idle"}],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(one_usable_gpu_high_cap),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=2,
+    gpu_model=None,
+)[2] is False
+
+# M9 + N3: --gpu-model matches whole tokens only (h200 rejects GH200, accepts NVIDIA H200)
+gh200_only = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "GH200", "status": "idle"}],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(gh200_only),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=1,
+    gpu_model="h200",
+)[2] is False
+
+h200_lab = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 1,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "NVIDIA H200", "status": "idle"}],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(h200_lab),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=1,
+    gpu_model="h200",
+) == ("lab-vetted", "podman-local", True)
+
+# M10: max_gpus_per_job < gpus rejects an otherwise matching worker (same supported_images, 2 idle GPUs)
+capped_podman = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "max_gpus_per_job": 1,
+            "supported_images": ["pytorch-cu128"],
+            "gpus": [
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+            ],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(capped_podman),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=2,
+    gpu_model=None,
+)[2] is False
+
+uncapped_podman = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "max_gpus_per_job": 2,
+            "supported_images": ["pytorch-cu128"],
+            "gpus": [
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+            ],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(uncapped_podman),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=2,
+    gpu_model=None,
+) == ("lab-vetted", "podman-local", True)
+
+img_pref_fleet = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "apple-container",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "supported_images": ["python-sci-cpu"],
+            "gpus": [],
+        },
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 1,
+            "slots_busy": 0,
+            "supported_images": ["photonics"],
+            "gpus": [],
+        },
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(img_pref_fleet),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="photonics",
+    gpus=0,
+    gpu_model=None,
+) == ("lab-vetted", "podman-local", True)
+
+# M12 + non-numeric slots_idle safety: fleet error falls back cleanly without crashing
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(err=mod.PropagatorNetworkError("offline")),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="python-sci-cpu",
+    gpus=0,
+    gpu_model=None,
+) == ("lab-vetted", "podman-local", False)
+
+broken_slots = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "apple-container",
+            "status": "online",
+            "slots_idle": "not-an-int",
+            "slots_busy": float("inf"),
+            "gpus": [],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(broken_slots),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="python-sci-cpu",
+    gpus=0,
+    gpu_model=None,
+) == ("lab-vetted", "podman-local", False)
+PY
+check "nlprop: auto-router enforces lab-vetted scope, online/zone/arch/GPU-model/held/max-GPU/image-support filters, and safe fleet fallback" test $? -eq 0
 
 # 5. install.sh compute integration tests (non-blocking default, shims, --compute-key-stdin, --no-compute-key)
 fresh_home

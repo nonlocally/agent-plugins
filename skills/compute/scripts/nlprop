@@ -32,7 +32,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_URL = "https://propagator.nonlocally.org"
 
@@ -91,10 +91,29 @@ BACKEND_DEFAULT_ZONE: dict[str, str] = {
 KNOWN_IMAGE_ALIASES: tuple[str, ...] = (
     "python-sci-cpu",
     "pytorch-cu128",
+    "photonics",
     "photonics-gds",
     "nlop-train",
+    "lean-physlib",
     "lean-4.35",
 )
+_AMD64_ONLY_IMAGES: frozenset[str] = frozenset(("pytorch-cu128", "nlop-train"))
+_DEFAULT_WORKSPACE_PROFILE: dict[str, int] = {
+    "cpus": 4,
+    "memory_gib": 16,
+    "gpus": 0,
+    "walltime": 3600,
+}
+WORKSPACE_PROFILES: dict[str, dict[str, int]] = {
+    "python-sci-cpu": {"cpus": 2, "memory_gib": 8, "gpus": 0, "walltime": 3600},
+    "photonics": {"cpus": 4, "memory_gib": 16, "gpus": 0, "walltime": 3600},
+    "photonics-gds": {"cpus": 4, "memory_gib": 16, "gpus": 0, "walltime": 3600},
+    "lean-physlib": {"cpus": 4, "memory_gib": 16, "gpus": 0, "walltime": 3600},
+    "lean-4.35": {"cpus": 4, "memory_gib": 16, "gpus": 0, "walltime": 3600},
+    "pytorch-cu128": {"cpus": 8, "memory_gib": 32, "gpus": 1, "walltime": 3600},
+    "nlop-train": {"cpus": 8, "memory_gib": 48, "gpus": 1, "walltime": 14400},
+}
+_SHORTHAND_SCRIPT_EXTS: frozenset[str] = frozenset((".py", ".lean", ".sh"))
 DEFAULT_ALLOWED_IMAGE_PREFIXES: tuple[str, ...] = (
     "us-east1-docker.pkg.dev/nonlocally-platform/propagator/",
     "ghcr.io/nonlocally/",
@@ -635,6 +654,93 @@ def pack_directory_tar_gz(source_dir: Path) -> tuple[bytes, dict[str, Any]]:
         "files": file_entries,
     }
     return archive_bytes, manifest
+
+
+def pack_file_tar_gz(source_file: Path) -> tuple[bytes, dict[str, Any]]:
+    """Preflight-check and deterministically pack a single regular file into a tar.gz blob."""
+    if source_file.is_symlink():
+        raise BlobArchiveError(f"Input file must not be a symlink: {source_file}")
+    name = source_file.name
+    if not name or name in (".", "..") or "\x00" in name or "/" in name or "\\" in name:
+        raise BlobArchiveError(f"Unsafe input filename: {name!r}")
+    flags = os.O_RDONLY | _O_NOFOLLOW
+    try:
+        fd = os.open(source_file, flags)
+    except OSError as exc:
+        raise BlobArchiveError(f"Input path is not a readable file: {source_file}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BlobArchiveError(f"Non-regular file rejected: {source_file}")
+        if st.st_nlink > 1:
+            raise BlobArchiveError(f"Hardlinks are not allowed as input file: {source_file}")
+        if st.st_size > MAX_BLOB_BYTES:
+            raise BlobArchiveError(f"Input exceeds max uncompressed size ({MAX_BLOB_BYTES} bytes)")
+        mode = st.st_mode
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while True:
+                chunk = fh.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BLOB_BYTES:
+                    raise BlobArchiveError(
+                        f"Input exceeds max uncompressed size ({MAX_BLOB_BYTES} bytes)"
+                    )
+                chunks.append(chunk)
+        data = b"".join(chunks)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", dereference=False) as tf:
+            info = tarfile.TarInfo(name=name)
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.type = tarfile.REGTYPE
+            info.size = len(data)
+            info.mode = 0o755 if (mode & 0o111) else 0o644
+            tf.addfile(info, io.BytesIO(data))
+
+    archive_bytes = buf.getvalue()
+    if len(archive_bytes) > MAX_BLOB_BYTES:
+        raise BlobArchiveError(
+            f"Compressed input archive ({len(archive_bytes)} bytes) exceeds {MAX_BLOB_BYTES} bytes"
+        )
+    digest = f"sha256:{hashlib.sha256(archive_bytes).hexdigest()}"
+    file_sha = hashlib.sha256(data).hexdigest()
+    manifest: dict[str, Any] = {
+        "digest": digest,
+        "total_bytes": len(data),
+        "file_count": 1,
+        "archive_format": "tar.gz",
+        "files": [{"path": name, "size_bytes": len(data), "sha256": file_sha}],
+    }
+    return archive_bytes, manifest
+
+
+def pack_input_tar_gz(source_path: Path) -> tuple[bytes, dict[str, Any]]:
+    """Pack a local input directory OR single regular file into a deterministic tar.gz blob."""
+    if source_path.is_symlink():
+        raise BlobArchiveError(f"Input path must not be a symlink: {source_path}")
+    try:
+        st = os.lstat(source_path)
+    except OSError as exc:
+        raise BlobArchiveError(f"Input path does not exist or is unreadable: {source_path}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        return pack_directory_tar_gz(source_path)
+    if stat.S_ISREG(st.st_mode):
+        return pack_file_tar_gz(source_path)
+    raise BlobArchiveError(f"Input path must be a regular file or directory: {source_path}")
 
 
 def unpack_tar_gz_safe(
@@ -1494,11 +1600,257 @@ def _parse_env_pairs(pairs: list[str] | None) -> dict[str, str]:
     return env
 
 
+def _infer_runner_for_file(filename: str, image: str) -> list[str] | None:
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".py":
+        return ["python3", filename]
+    if suffix == ".lean":
+        if "physlib" in image.lower():
+            return ["physlib-lean", filename]
+        return ["lean", filename]
+    if suffix == ".sh":
+        return ["sh", filename]
+    return None
+
+
+def _is_local_regular_file(raw_path: str) -> Path | None:
+    if not raw_path or "\x00" in raw_path:
+        return None
+    candidate = Path(raw_path)
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        if candidate.suffix.lower() in _SHORTHAND_SCRIPT_EXTS:
+            raise BlobArchiveError(f"Input script must not be a symlink: {candidate}")
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return candidate
+
+
+def _resolve_image_input_and_command(
+    args: argparse.Namespace,
+) -> tuple[str, Path | None, list[str]]:
+    """Resolve image alias, optional input path (dir or file), and container command."""
+    command: list[str] = list(args.command or [])
+    if command and command[0] == "--":
+        command = command[1:]
+
+    explicit_image: str | None = args.image
+    input_path: Path | None = Path(args.input) if args.input else None
+
+    if input_path is None and command:
+        local_file = _is_local_regular_file(command[0])
+        if local_file is not None and local_file.suffix.lower() in _SHORTHAND_SCRIPT_EXTS:
+            image = explicit_image
+            if not image:
+                image = "lean-physlib" if local_file.suffix.lower() == ".lean" else "python-sci-cpu"
+            runner = _infer_runner_for_file(local_file.name, image)
+            if runner is not None:
+                input_path = local_file
+                command = runner + command[1:]
+                return image, input_path, command
+
+    if input_path is not None:
+        if input_path.is_symlink():
+            raise BlobArchiveError(f"Input path must not be a symlink: {input_path}")
+        if not command:
+            local_file = _is_local_regular_file(str(input_path))
+            if local_file is not None:
+                image = explicit_image
+                if not image:
+                    image = (
+                        "lean-physlib" if local_file.suffix.lower() == ".lean" else "python-sci-cpu"
+                    )
+                runner = _infer_runner_for_file(local_file.name, image)
+                if runner is not None:
+                    return image, input_path, runner
+                raise PropagatorApiError(
+                    f"Cannot infer runner for input file {local_file.name!r}; pass an explicit command after --.",
+                    code="invalid_request",
+                    http_status=400,
+                )
+
+    image = explicit_image or "python-sci-cpu"
+    return image, input_path, command
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    try:
+        n = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _normalize_gpu_model(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+
+
+def _worker_matches_gpu_model(gpus: list[Any], wanted: str | None) -> bool:
+    if not wanted:
+        return True
+    needle = _normalize_gpu_model(wanted)
+    if not needle:
+        return True
+    needle_tokens = needle.split("_")
+    for g in gpus:
+        if not isinstance(g, dict):
+            continue
+        if g.get("status") == "held":
+            continue
+        model = _normalize_gpu_model(str(g.get("gpu_model") or ""))
+        if not model:
+            continue
+        if model == needle:
+            return True
+        model_tokens = model.split("_")
+        # Allow whole-token contiguous match (e.g. "rtx_pro_6000" in "nvidia_rtx_pro_6000"),
+        # while preventing partial-token false matches like "h200" matching "gh200".
+        n_len = len(needle_tokens)
+        if n_len < len(model_tokens):
+            for i in range(len(model_tokens) - n_len + 1):
+                if model_tokens[i : i + n_len] == needle_tokens:
+                    return True
+    return False
+
+
+def _auto_select_zone_and_backend(
+    client: PropagatorClient,
+    *,
+    trust_zone: str | None,
+    classification: str,
+    image: str,
+    gpus: int,
+    gpu_model: str | None,
+) -> tuple[str, str, bool]:
+    """Auto-select (trust_zone, backend_kind, routed_from_fleet) using live /v1/fleet/summary.
+
+    Auto-routing only selects among shared `lab-vetted` backends (`podman-local` and
+    `apple-container`). Non-lab trust zones (`engaging-federated`, `cloud-isolated`) keep
+    `ZONE_BACKEND_PAIRING[required_zone]` without cross-backend picking so a caller bound
+    to one per-UID Slurm worker is never routed onto another account's Slurm backend; pass
+    `--backend slurm-aicr`, `--backend slurm-engaging`, or `--backend cloud-run-job`
+    explicitly to target those backends.
+    """
+    required_zone = trust_zone
+    if classification in ("lab_private_nda", "restricted"):
+        if required_zone is not None and required_zone != "lab-vetted":
+            raise PolicyViolationError(
+                f"{classification} jobs require trust_zone='lab-vetted' and a lab backend "
+                "(podman-local or apple-container); refusing submission."
+            )
+        required_zone = "lab-vetted"
+    elif required_zone is None:
+        required_zone = "lab-vetted"
+
+    if required_zone != "lab-vetted":
+        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+
+    try:
+        summary = client.fleet_summary()
+    except (PropagatorError, OSError):
+        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+
+    workers = summary.get("workers")
+    if not isinstance(workers, list) or not workers:
+        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+
+    amd64_only = image in _AMD64_ONLY_IMAGES
+    scored: list[tuple[int, str, str]] = []
+    for w in workers:
+        if not isinstance(w, dict):
+            continue
+        if w.get("status") != "online":
+            continue
+        w_zone = str(w.get("trust_zone") or "")
+        w_backend = str(w.get("backend_kind") or "")
+        if w_zone not in TRUST_ZONES or w_backend not in BACKEND_KINDS:
+            continue
+        if w_zone != required_zone:
+            continue
+        if amd64_only and w_backend == "apple-container":
+            continue
+
+        slots_idle = _safe_nonneg_int(w.get("slots_idle"))
+        slots_busy = _safe_nonneg_int(w.get("slots_busy"))
+        if slots_idle + slots_busy <= 0:
+            continue
+
+        raw_gpus = w.get("gpus") if isinstance(w.get("gpus"), list) else []
+        usable_gpus = [
+            g for g in raw_gpus if isinstance(g, dict) and g.get("status") != "held"
+        ]
+        idle_gpus = [
+            g for g in usable_gpus if g.get("status") == "idle"
+        ]
+
+        if gpus > 0:
+            if w_backend in ("apple-container", "cloud-run-job"):
+                continue
+            max_gpus_per_job = w.get("max_gpus_per_job")
+            if isinstance(max_gpus_per_job, int) and not isinstance(max_gpus_per_job, bool):
+                if max_gpus_per_job < gpus:
+                    continue
+            elif w_backend == "podman-local" and gpus > 1:
+                continue
+            if len(usable_gpus) < gpus:
+                continue
+            if not _worker_matches_gpu_model(usable_gpus, gpu_model):
+                continue
+
+        score = 0
+        supported = w.get("supported_images")
+        if isinstance(supported, list) and supported:
+            if image in supported:
+                score += 1000
+            else:
+                score -= 250
+        else:
+            score += 500
+
+        if gpus > 0:
+            if len(idle_gpus) >= gpus:
+                score += 200
+            if slots_idle > 0:
+                score += 100
+            backend_bonus = {
+                "podman-local": 30,
+                "slurm-aicr": 20,
+                "slurm-engaging": 10,
+            }.get(w_backend, 0)
+            score += backend_bonus + min(len(idle_gpus), 16)
+        else:
+            if slots_idle > 0:
+                score += 200
+            backend_bonus = {
+                "apple-container": 30,
+                "podman-local": 20,
+                "slurm-aicr": 10,
+                "slurm-engaging": 5,
+                "cloud-run-job": 1,
+            }.get(w_backend, 0)
+            score += backend_bonus + min(slots_idle, 20)
+
+        scored.append((score, w_zone, w_backend))
+
+    if scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        _, best_zone, best_backend = scored[0]
+        return best_zone, best_backend, True
+
+    return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+
+
 def _resolve_zone_and_backend(
     trust_zone: str | None,
     backend: str | None,
 ) -> tuple[str, str]:
-    if backend is None:
+    if backend is None or backend == "auto":
         resolved_zone = trust_zone if trust_zone is not None else "lab-vetted"
         return resolved_zone, ZONE_BACKEND_PAIRING[resolved_zone]
     if trust_zone is None:
@@ -1512,13 +1864,15 @@ def _resolve_zone_and_backend(
     return trust_zone, backend
 
 
-def _build_job_spec(args: argparse.Namespace) -> dict[str, Any]:
-    command: list[str] = list(args.command)
-    if command and command[0] == "--":
-        command = command[1:]
+def _build_job_spec(
+    args: argparse.Namespace,
+    *,
+    client: PropagatorClient | None = None,
+) -> tuple[dict[str, Any], Path | None, bool]:
+    image, input_path, command = _resolve_image_input_and_command(args)
     if not command:
         raise PropagatorApiError(
-            "Missing command to run (pass command after --).",
+            "Missing command or script to run (pass a script like simulate.py, --input file, or command after --).",
             code="invalid_request",
             http_status=400,
         )
@@ -1529,7 +1883,6 @@ def _build_job_spec(args: argparse.Namespace) -> dict[str, Any]:
             http_status=422,
         )
 
-    image = args.image
     if not image or "\x00" in image or any(ch.isspace() for ch in image):
         raise PropagatorApiError(
             "Image must not be empty or contain whitespace.",
@@ -1537,12 +1890,18 @@ def _build_job_spec(args: argparse.Namespace) -> dict[str, Any]:
             http_status=422,
         )
 
-    cpus: int = args.cpus
-    memory_gib: int = args.memory_gib
+    profile = WORKSPACE_PROFILES.get(image, _DEFAULT_WORKSPACE_PROFILE)
+    cpus: int = args.cpus if args.cpus is not None else profile["cpus"]
+    memory_gib: int = args.memory_gib if args.memory_gib is not None else profile["memory_gib"]
     shm_size_gib: int = args.shm_size_gib if args.shm_size_gib is not None else min(8, memory_gib)
-    gpus: int = args.gpus
     gpu_model: str | None = args.gpu_model
-    walltime: int = args.walltime
+    if args.gpus is not None:
+        gpus = args.gpus
+    elif gpu_model is not None:
+        gpus = max(profile["gpus"], 1)
+    else:
+        gpus = profile["gpus"]
+    walltime: int = args.walltime if args.walltime is not None else profile["walltime"]
 
     if not (1 <= cpus <= 64):
         raise PropagatorApiError("--cpus must be between 1 and 64.", code="validation_error", http_status=422)
@@ -1577,7 +1936,18 @@ def _build_job_spec(args: argparse.Namespace) -> dict[str, Any]:
             http_status=422,
         )
 
-    resolved_zone, resolved_backend = _resolve_zone_and_backend(args.trust_zone, args.backend)
+    auto_routed = False
+    if args.backend in (None, "auto") and client is not None:
+        resolved_zone, resolved_backend, auto_routed = _auto_select_zone_and_backend(
+            client,
+            trust_zone=args.trust_zone,
+            classification=args.classification,
+            image=image,
+            gpus=gpus,
+            gpu_model=gpu_model,
+        )
+    else:
+        resolved_zone, resolved_backend = _resolve_zone_and_backend(args.trust_zone, args.backend)
 
     # Client-side fail-closed guard so NDA/restricted inputs never leave lab-vetted hosts.
     if args.classification in ("lab_private_nda", "restricted") and resolved_zone != "lab-vetted":
@@ -1586,7 +1956,7 @@ def _build_job_spec(args: argparse.Namespace) -> dict[str, Any]:
             "(podman-local or apple-container); refusing submission."
         )
 
-    return {
+    spec: dict[str, Any] = {
         "image": image,
         "command": command,
         "env": _parse_env_pairs(args.env),
@@ -1610,15 +1980,16 @@ def _build_job_spec(args: argparse.Namespace) -> dict[str, Any]:
         "max_attempts": 2,
         "idempotency_key": args.idempotency_key or str(uuid.uuid4()),
     }
+    return spec, input_path, auto_routed
 
 
 def _submit_job_impl(
     client: PropagatorClient,
     spec: dict[str, Any],
-    input_dir: Path | None,
+    input_path: Path | None,
 ) -> dict[str, Any]:
-    if input_dir is not None:
-        archive_bytes, manifest = pack_directory_tar_gz(input_dir)
+    if input_path is not None:
+        archive_bytes, manifest = pack_input_tar_gz(input_path)
         spec = dict(spec)
         spec["input_blob"] = manifest
         target = client.request_upload_url(
@@ -2006,12 +2377,25 @@ def _cmd_images(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_routing_note(spec: Mapping[str, Any]) -> str:
+    res = spec.get("resources") if isinstance(spec.get("resources"), dict) else {}
+    cpus = res.get("cpu_cores", 4)
+    mem = res.get("memory_gib", 16)
+    gpus = int(res.get("gpu_count", 0) or 0)
+    gpu_part = f", {gpus} GPU" if gpus > 0 else ""
+    return (
+        f"Auto-routed: backend={spec.get('backend_kind')} ({spec.get('trust_zone')}) | "
+        f"image={spec.get('image')} | {cpus} CPU, {mem} GiB RAM{gpu_part}"
+    )
+
+
 def _cmd_submit(args: argparse.Namespace) -> int:
-    spec = _build_job_spec(args)
     url, key = resolve_connection(url=args.url, require_auth=True)
     client = PropagatorClient(url, key)
-    input_dir = Path(args.input) if args.input else None
-    job = _submit_job_impl(client, spec, input_dir)
+    spec, input_path, auto_routed = _build_job_spec(args, client=client)
+    if auto_routed and not args.json:
+        print(_format_routing_note(spec), file=sys.stderr)
+    job = _submit_job_impl(client, spec, input_path)
     if args.json:
         print(json.dumps(job, indent=2))
     else:
@@ -2020,13 +2404,14 @@ def _cmd_submit(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    spec = _build_job_spec(args)
     url, key = resolve_connection(url=args.url, require_auth=True)
     client = PropagatorClient(url, key)
-    input_dir = Path(args.input) if args.input else None
+    spec, input_path, auto_routed = _build_job_spec(args, client=client)
     out_dir = Path(args.out_dir) if args.out_dir else None
 
-    job = _submit_job_impl(client, spec, input_dir)
+    if auto_routed and not args.json:
+        print(_format_routing_note(spec), file=sys.stderr)
+    job = _submit_job_impl(client, spec, input_path)
     job_id = str(job["job_id"])
     print(f"Submitted {job_id}", file=sys.stderr)
 
@@ -2179,29 +2564,34 @@ def _add_job_options(parser: argparse.ArgumentParser, *, include_out_dir: bool) 
     _add_url_option(parser)
     parser.add_argument(
         "--backend",
-        choices=BACKEND_KINDS,
+        choices=("auto", *BACKEND_KINDS),
         default=None,
-        help="Execution backend (infers --trust-zone when omitted).",
+        help="Execution backend (default: auto-select online compatible worker from fleet).",
     )
     parser.add_argument(
         "--trust-zone",
         choices=TRUST_ZONES,
         default=None,
-        help="Execution trust zone (inferred from --backend; default lab-vetted).",
+        help="Execution trust zone (inferred from --backend or auto-selected worker).",
     )
     parser.add_argument(
         "--image",
-        default="python-sci-cpu",
-        help="Curated image alias or allowlisted @sha256 ref (default: python-sci-cpu).",
+        default=None,
+        help="Curated image alias or allowlisted @sha256 ref (auto: lean-physlib for .lean, else python-sci-cpu).",
     )
-    parser.add_argument("--cpus", type=int, default=4, help="CPU cores requested (default: 4).")
+    parser.add_argument(
+        "--cpus",
+        type=int,
+        default=None,
+        help="CPU cores requested (default: workspace profile, e.g. 2 for python-sci-cpu, 4 for photonics/lean-physlib, 8 for pytorch-cu128).",
+    )
     parser.add_argument(
         "--memory-gib",
         "--memory",
         dest="memory_gib",
         type=int,
-        default=16,
-        help="Memory in GiB (default: 16).",
+        default=None,
+        help="Memory in GiB (default: workspace profile, e.g. 8–48 GiB).",
     )
     parser.add_argument(
         "--shm-size-gib",
@@ -2209,7 +2599,12 @@ def _add_job_options(parser: argparse.ArgumentParser, *, include_out_dir: bool) 
         default=None,
         help="/dev/shm size in GiB (default: min(8, --memory-gib)).",
     )
-    parser.add_argument("--gpus", type=int, default=0, help="Number of GPUs (default: 0).")
+    parser.add_argument(
+        "--gpus",
+        type=int,
+        default=None,
+        help="Number of GPUs (default: 1 for pytorch-cu128/nlop-train or when --gpu-model is set, else 0).",
+    )
     parser.add_argument(
         "--gpu-model",
         default=None,
@@ -2218,8 +2613,8 @@ def _add_job_options(parser: argparse.ArgumentParser, *, include_out_dir: bool) 
     parser.add_argument(
         "--walltime",
         type=int,
-        default=3600,
-        help="Walltime limit in seconds (default: 3600).",
+        default=None,
+        help="Walltime limit in seconds (default: workspace profile, 3600s; 14400s for nlop-train).",
     )
     parser.add_argument(
         "--classification",
@@ -2262,8 +2657,8 @@ def _add_job_options(parser: argparse.ArgumentParser, *, include_out_dir: bool) 
     parser.add_argument(
         "--input",
         default=None,
-        metavar="DIR",
-        help="Local input directory to pack and upload.",
+        metavar="PATH",
+        help="Local input directory or single file to pack and upload.",
     )
     if include_out_dir:
         parser.add_argument(
@@ -2287,8 +2682,8 @@ def _add_job_options(parser: argparse.ArgumentParser, *, include_out_dir: bool) 
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     parser.add_argument(
         "command",
-        nargs="+",
-        help="Command to execute inside the container (pass after --).",
+        nargs="*",
+        help="Local script file (e.g. simulate.py, Proof.lean) or container command (pass after --).",
     )
 
 
