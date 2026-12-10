@@ -1682,7 +1682,7 @@ def _safe_nonneg_int(val: Any) -> int:
         return 0
     try:
         n = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return n if n > 0 else 0
 
@@ -1730,10 +1730,12 @@ def _auto_select_zone_and_backend(
 ) -> tuple[str, str, bool]:
     """Auto-select (trust_zone, backend_kind, routed_from_fleet) using live /v1/fleet/summary.
 
-    When `--trust-zone` is omitted, auto-routing stays strictly within `lab-vetted` so
-    zero-flag submissions never leak into per-UID bound `engaging-federated` Slurm workers
-    that another user cannot claim or access. Pass `--trust-zone engaging-federated` (or
-    `--backend slurm-aicr` / `slurm-engaging`) to target federated Slurm workers.
+    Auto-routing only selects among shared `lab-vetted` backends (`podman-local` and
+    `apple-container`). Non-lab trust zones (`engaging-federated`, `cloud-isolated`) keep
+    `ZONE_BACKEND_PAIRING[required_zone]` without cross-backend picking so a caller bound
+    to one per-UID Slurm worker is never routed onto another account's Slurm backend; pass
+    `--backend slurm-aicr`, `--backend slurm-engaging`, or `--backend cloud-run-job`
+    explicitly to target those backends.
     """
     required_zone = trust_zone
     if classification in ("lab_private_nda", "restricted"):
@@ -1745,6 +1747,9 @@ def _auto_select_zone_and_backend(
         required_zone = "lab-vetted"
     elif required_zone is None:
         required_zone = "lab-vetted"
+
+    if required_zone != "lab-vetted":
+        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
 
     try:
         summary = client.fleet_summary()

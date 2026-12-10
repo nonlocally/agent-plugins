@@ -14,11 +14,11 @@ description: Submit, monitor, stream logs, pull outputs, and cancel ephemeral GP
 
 ## Backends & Trust Zones
 
-When `--backend` is omitted (or `--backend auto`), `nlprop` automatically inspects `/v1/fleet/summary` and routes within `lab-vetted` (or within `--trust-zone` when specified — e.g. `--trust-zone engaging-federated` to auto-select between your bound `slurm-aicr` and `slurm-engaging` workers). Zero-flag auto-routing never crosses into per-UID bound Slurm workers unless `--trust-zone engaging-federated` or `--backend slurm-*` is explicitly passed, and strictly enforces `lab-vetted` for `lab_private_nda`. Passing `--backend <kind>` explicitly selects that backend and infers its `--trust-zone`. To pass flags to a shorthand script, separate them with `--` (e.g. `nlprop run --image photonics -- simulate.py --width 0.5`).
+When `--backend` is omitted (or `--backend auto`), `nlprop` inspects `/v1/fleet/summary` and routes among shared `lab-vetted` backends (`apple-container` and `podman-local`) for callers with lab group membership, and strictly enforces `lab-vetted` for `lab_private_nda`. Auto-routing never cross-picks across per-UID bound Slurm workers: pass an explicit `--backend` (`slurm-aicr`, `slurm-engaging`, or `cloud-run-job`) to target federated Slurm or `cloud-isolated` (passing `--backend <kind>` also infers the matching `--trust-zone`). To pass flags to a shorthand script, separate them with `--` (e.g. `nlprop run --image photonics -- simulate.py --width 0.5`).
 
 | Backend (`--backend`) | Hardware / Target | Trust Zone | GPUs per Job | Max Data Classification | Notes |
 |---|---|---|---|---|---|
-| `auto` (default) | Best compatible online worker from `/v1/fleet/summary` | `lab-vetted` (or `--trust-zone`) | Auto (workspace profile or `--gpus`) | Honors `--classification` | Zero-flag default; stays in `lab-vetted` unless `--trust-zone` is passed |
+| `auto` (default) | Best compatible online `lab-vetted` worker from `/v1/fleet/summary` | `lab-vetted` (or `--trust-zone` default pairing) | Auto (workspace profile or `--gpus`) | Honors `--classification` | Zero-flag default for lab group members; pass explicit `--backend` for Slurm / Cloud Run |
 | `podman-local` | Lab Linux GPU hosts (e.g., NVIDIA RTX PRO 6000 Blackwell) | `lab-vetted` | 0–1 (CDI UUID-pinned) | `lab_private_nda` | Rootless Podman 5, `--network=none` |
 | `apple-container` | Lab Apple Silicon CPU containers (Linux VM containers) | `lab-vetted` | 0 (CPU-only) | `lab_private_nda` | Fast CPU / large unified-memory ephemeral jobs |
 | `slurm-engaging` | MIT Engaging Slurm cluster | `engaging-federated` | 0–8 (multi-GPU) | `mit_low_risk_research` | Pattern 1 per-UID worker (`--bound-account`); Apptainer batch jobs; supports `--reservation` |
@@ -104,7 +104,7 @@ nlprop run Proof.lean
 # Photonics layout / simulation script + pull generated /output/*.gds into ./results
 nlprop run --image photonics --out-dir ./results simulate.py
 
-# PyTorch GPU script on lab-vetted (add --trust-zone engaging-federated or --backend slurm-aicr for MIT Slurm)
+# PyTorch GPU script on lab-vetted (pass --backend slurm-aicr or --backend slurm-engaging for your bound MIT Slurm worker)
 nlprop run --image pytorch-cu128 --out-dir ./outputs train.py
 
 # Full project directory + explicit overrides when you need custom hardware

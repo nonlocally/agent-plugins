@@ -3900,16 +3900,39 @@ zone, backend, routed = mod._auto_select_zone_and_backend(
 )
 assert (zone, backend, routed) == ("lab-vetted", "podman-local", False), (zone, backend, routed)
 
-# Explicit --trust-zone engaging-federated auto-routes across slurm workers
+# Blocker 1 (round 2): --trust-zone engaging-federated keeps base pairing (slurm-engaging, routed=False)
+# and NEVER cross-picks another account's slurm-aicr worker even when both are online.
+two_slurm = {
+    "workers": [
+        {
+            "trust_zone": "engaging-federated",
+            "backend_kind": "slurm-aicr",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "NVIDIA H200", "status": "idle"}] * 4,
+        },
+        {
+            "trust_zone": "engaging-federated",
+            "backend_kind": "slurm-engaging",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "NVIDIA H200", "status": "idle"}] * 4,
+        },
+    ]
+}
+eng_client = _FakeClient(two_slurm)
 zone, backend, routed = mod._auto_select_zone_and_backend(
-    _FakeClient(only_slurm),
+    eng_client,
     trust_zone="engaging-federated",
     classification="mit_low_risk_research",
     image="pytorch-cu128",
     gpus=1,
     gpu_model=None,
 )
-assert (zone, backend, routed) == ("engaging-federated", "slurm-aicr", True), (zone, backend, routed)
+assert (zone, backend, routed) == ("engaging-federated", "slurm-engaging", False), (zone, backend, routed)
+assert eng_client.calls == 0, eng_client.calls
 
 # M3: offline worker skipped even with more slots
 offline_vs_online = {
@@ -3971,7 +3994,7 @@ assert mod._auto_select_zone_and_backend(
     gpu_model=None,
 ) == ("lab-vetted", "podman-local", True)
 
-# M5: explicit --trust-zone filter excludes other zones
+# M5: non-lab explicit --trust-zone cloud-isolated keeps base pairing without picking lab-vetted
 multi_zone = {
     "workers": [
         {
@@ -3999,29 +4022,29 @@ assert mod._auto_select_zone_and_backend(
     image="python-sci-cpu",
     gpus=0,
     gpu_model=None,
-) == ("cloud-isolated", "cloud-run-job", True)
+) == ("cloud-isolated", "cloud-run-job", False)
 
-# M6: GPU job skips cloud-run-job even if cloud row lists GPUs
-cloud_gpu = {
+# M6: GPU job skips apple-container even if worker falsely reports GPUs
+apple_fake_gpu = {
     "workers": [
         {
-            "trust_zone": "cloud-isolated",
-            "backend_kind": "cloud-run-job",
+            "trust_zone": "lab-vetted",
+            "backend_kind": "apple-container",
             "status": "online",
             "slots_idle": 4,
             "slots_busy": 0,
-            "gpus": [{"gpu_model": "L4", "status": "idle"}],
+            "gpus": [{"gpu_model": "RTX_PRO_6000", "status": "idle"}],
         }
     ]
 }
 assert mod._auto_select_zone_and_backend(
-    _FakeClient(cloud_gpu),
-    trust_zone="cloud-isolated",
-    classification="public",
-    image="pytorch-cu128",
+    _FakeClient(apple_fake_gpu),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="python-sci-cpu",
     gpus=1,
     gpu_model=None,
-) == ("cloud-isolated", "cloud-run-job", False)
+) == ("lab-vetted", "podman-local", False)
 
 # M7 + M8: held GPUs unusable; usable_gpus < gpus skipped; podman-local capped at 1 when max_gpus_per_job absent
 held_and_count = {
@@ -4072,75 +4095,124 @@ assert mod._auto_select_zone_and_backend(
     gpu_model=None,
 )[2] is False
 
-# M9: --gpu-model matches whole tokens only (h200 must NOT match GH200; selects slurm-engaging with H200)
-gpu_models_fleet = {
+# M8: usable_gpus < gpus skipped even when max_gpus_per_job permits more
+one_usable_gpu_high_cap = {
     "workers": [
         {
-            "trust_zone": "engaging-federated",
-            "backend_kind": "slurm-aicr",
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
             "status": "online",
-            "slots_idle": 4,
-            "slots_busy": 0,
-            "gpus": [{"gpu_model": "GH200", "status": "idle"}],
-        },
-        {
-            "trust_zone": "engaging-federated",
-            "backend_kind": "slurm-engaging",
-            "status": "online",
-            "slots_idle": 1,
-            "slots_busy": 0,
-            "gpus": [{"gpu_model": "NVIDIA H200", "status": "idle"}],
-        },
-    ]
-}
-assert mod._auto_select_zone_and_backend(
-    _FakeClient(gpu_models_fleet),
-    trust_zone="engaging-federated",
-    classification="mit_low_risk_research",
-    image="pytorch-cu128",
-    gpus=1,
-    gpu_model="h200",
-) == ("engaging-federated", "slurm-engaging", True)
-
-# M10 + M11: max_gpus_per_job and supported_images preferences
-caps_fleet = {
-    "workers": [
-        {
-            "trust_zone": "engaging-federated",
-            "backend_kind": "slurm-aicr",
-            "status": "online",
-            "slots_idle": 4,
-            "slots_busy": 0,
-            "max_gpus_per_job": 1,
-            "supported_images": ["python-sci-cpu"],
-            "gpus": [
-                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
-                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
-            ],
-        },
-        {
-            "trust_zone": "engaging-federated",
-            "backend_kind": "slurm-engaging",
-            "status": "online",
-            "slots_idle": 1,
+            "slots_idle": 2,
             "slots_busy": 0,
             "max_gpus_per_job": 4,
-            "supported_images": ["pytorch-cu128"],
-            "gpus": [
-                {"gpu_model": "A100", "status": "idle"},
-                {"gpu_model": "A100", "status": "idle"},
-            ],
-        },
+            "gpus": [{"gpu_model": "RTX_PRO_6000", "status": "idle"}],
+        }
     ]
 }
 assert mod._auto_select_zone_and_backend(
-    _FakeClient(caps_fleet),
-    trust_zone="engaging-federated",
+    _FakeClient(one_usable_gpu_high_cap),
+    trust_zone=None,
     classification="mit_low_risk_research",
     image="pytorch-cu128",
     gpus=2,
     gpu_model=None,
-) == ("engaging-federated", "slurm-engaging", True)
+)[2] is False
+
+# M9 + N3: --gpu-model matches whole tokens only (h200 rejects GH200, accepts NVIDIA H200)
+gh200_only = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "GH200", "status": "idle"}],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(gh200_only),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=1,
+    gpu_model="h200",
+)[2] is False
+
+h200_lab = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 1,
+            "slots_busy": 0,
+            "gpus": [{"gpu_model": "NVIDIA H200", "status": "idle"}],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(h200_lab),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=1,
+    gpu_model="h200",
+) == ("lab-vetted", "podman-local", True)
+
+# M10: max_gpus_per_job < gpus rejects an otherwise matching worker (same supported_images, 2 idle GPUs)
+capped_podman = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "max_gpus_per_job": 1,
+            "supported_images": ["pytorch-cu128"],
+            "gpus": [
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+            ],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(capped_podman),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=2,
+    gpu_model=None,
+)[2] is False
+
+uncapped_podman = {
+    "workers": [
+        {
+            "trust_zone": "lab-vetted",
+            "backend_kind": "podman-local",
+            "status": "online",
+            "slots_idle": 4,
+            "slots_busy": 0,
+            "max_gpus_per_job": 2,
+            "supported_images": ["pytorch-cu128"],
+            "gpus": [
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+                {"gpu_model": "RTX_PRO_6000", "status": "idle"},
+            ],
+        }
+    ]
+}
+assert mod._auto_select_zone_and_backend(
+    _FakeClient(uncapped_podman),
+    trust_zone=None,
+    classification="mit_low_risk_research",
+    image="pytorch-cu128",
+    gpus=2,
+    gpu_model=None,
+) == ("lab-vetted", "podman-local", True)
 
 img_pref_fleet = {
     "workers": [
@@ -4190,7 +4262,7 @@ broken_slots = {
             "backend_kind": "apple-container",
             "status": "online",
             "slots_idle": "not-an-int",
-            "slots_busy": 0,
+            "slots_busy": float("inf"),
             "gpus": [],
         }
     ]
