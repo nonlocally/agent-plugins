@@ -128,6 +128,51 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual(result, rc)
         return json.loads(output.getvalue()), ack
 
+    def receipt(self, targets, reply, managed=None, wait=False):
+        output = io.StringIO()
+        post, poll, ack = Mock(return_value=(reply, {})), Mock(return_value=([ANSWER], False, [])), Mock()
+        with patch.dict(
+            CLI, _resolve_hub_for_agent=lambda *_: ({"url": HUB, "token": None}, None),
+            _is_any_managed_mailbox=lambda *_: managed, _v1_call_idempotent=post,
+            _v1_call=lambda *_: ({}, {}), _poll_once=poll, _ack_after_print=ack,
+        ), redirect_stdout(output):
+            rc = MAIN(["send", targets, "--from", LOCAL, "--bus", "lab", "--json",
+                       "--wait", "0.025" if wait else "0", "-m", "fixture"])
+        post.assert_called_once()
+        poll.assert_not_called()
+        ack.assert_not_called()
+        return rc, json.loads(output.getvalue())
+
+    def test_explicit_id_is_bound_before_reading_any_reply(self):
+        mdir, _ = self.append([ANSWER])
+        for owner, wait in [(None, False), (None, True), ("nl-bus", True)]:
+            for record in [SENT, without(SENT, "target"), dict(SENT, target=None)]:
+                with self.subTest(owner=owner, wait=wait, reported=record.get("target")):
+                    rc, result = self.receipt(OTHER, record, owner, wait)
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(result.get("code"), "target_mismatch")
+                    self.assertTrue(result["delivery_uncertain"])
+                    self.assertNotIn("reply", result)
+                    self.assertEqual(CLI["_read_cursor"](mdir), 0)
+
+    def test_exact_and_named_recipients_keep_duplicate_signal(self):
+        for target in [PEER, "peer"]:
+            rc, result = self.receipt(target, dict(SENT, duplicate=True))
+            self.assertEqual(rc, 0)
+            self.assertEqual(result["target"], PEER)
+            self.assertIs(result["duplicate"], True)
+
+    def test_batch_reports_only_unconfirmed_explicit_ids_as_uncertain(self):
+        done = dict(SENT, ok=True)
+        refused = {"ok": False, "code": "absent"}
+        rc, result = self.receipt(f"peer,{OTHER},{PEER},absent", {"results": [done, done, done, refused]})
+        self.assertEqual(rc, 1)
+        self.assertEqual((result["sent"], result["failed"]), (2, 2))
+        self.assertEqual(result["results"][0], done)
+        self.assertEqual(result["results"][1]["code"], "target_mismatch")
+        self.assertTrue(result["results"][1]["delivery_uncertain"])
+        self.assertEqual(result["results"][2:], [done, refused])
+
     def test_only_printed_messages_advance_the_cursor_or_receive_delivery_acks(self):
         first = dict(ANSWER, id="m_" + "3"*32, sender={"id": OTHER}, message="unrelated")
         last = dict(ANSWER, id="m_" + "4"*32, message="later")

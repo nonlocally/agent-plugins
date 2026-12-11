@@ -2810,6 +2810,16 @@ def _resolve_send_bus(explicit_bus: str | None, sess: dict[str, Any] | None) -> 
     )
 
 
+def _check_send_target(requested: str, receipt: dict[str, Any]) -> None:
+    """A caller-specified agent ID must survive broker resolution unchanged."""
+    if AGENT_ID_RE.fullmatch(requested) and receipt.get("target") != requested:
+        raise BusCliError(
+            "hub did not confirm the requested agent ID; delivery is uncertain, check before resending",
+            code="target_mismatch",
+            extra={"delivery_uncertain": True},
+        )
+
+
 def _matches_reply(
     sent: dict[str, Any],
     env: dict[str, Any],
@@ -2951,6 +2961,13 @@ def _cmd_send(args: argparse.Namespace) -> int:
                 ) from None
             raise
         results = res.get("results") if isinstance(res.get("results"), list) else []
+        for index, (requested, entry) in enumerate(zip(targets, results)):
+            if not isinstance(entry, dict) or not entry.get("ok"):
+                continue
+            try:
+                _check_send_target(requested, entry)
+            except BusCliError as exc:
+                results[index] = {"ok": False, "error": str(exc), "code": exc.code, **exc.extra}
         sent_cnt = sum(1 for item in results if isinstance(item, dict) and item.get("ok"))
         fail_cnt = len(targets) - sent_cnt
         all_ok = fail_cnt == 0 and len(results) == len(targets)
@@ -2997,6 +3014,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
             "send",
             {"id": client_msg_id, "sender": args.sender, "target": target, "bus": bus_name, "message": message},
         )
+        _check_send_target(target, sent)
         out = {"ok": True, "hub": conn["url"], **sent}
         if args.json:
             _print_json(out)
@@ -3045,6 +3063,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
             "send",
             {"id": client_msg_id, "sender": args.sender, "target": target, "bus": bus_name, "message": message},
         )
+        _check_send_target(target, sent)
         sent_id = sent.get("id")
         use_v11 = _supports_v11(hdrs) or bool(sess.get("protocol_1_1") if sess else False)
         deadline = time.monotonic() + wait_sec
@@ -5417,6 +5436,7 @@ def _send_wait_via_mailbox(
             "send",
             {"id": client_msg_id, "sender": sender_id, "target": target, "bus": bus_name, "message": message},
         )
+        _check_send_target(target, sent)
         sent_id = sent.get("id")
         deadline = time.monotonic() + wait_sec
         last_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None

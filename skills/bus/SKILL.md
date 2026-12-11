@@ -171,6 +171,18 @@ on-disk mailbox store (`~/.local/state/communicate/bus/mailboxes/`), a stdlib **
    directory interoperability with `com8` requires a `com8` build supporting `--kind mailbox`
    (proposed in `nonlocally/com8#82`, not yet in a published release).
 
+### Exact recipients and retries
+
+For a handoff, confirm the destination on the intended bus with `nl-bus agents` and send to its
+exact agent ID. The CLI compares that ID with the hub receipt before waiting for a reply. A
+`target_mismatch` result means delivery is uncertain. Check with the hub owner before resending.
+This is a receipt check after submission. Only the hub can enforce routing before enqueue.
+
+When a hub supports client message IDs, reuse `--id m_<32 lowercase hex digits>` only for
+the original sender, target, bus and exact message bytes. Save the payload digest with the ID
+before sending. A duplicate receipt can refer to an earlier delivery even after its message
+body has expired. A changed assignment needs a new ID.
+
 ### Direct `/v1` long-poll (`nl-bus listen` / `nl-bus watch`, without daemon)
 
 When you prefer a single-process foreground/background consumer without `nl-bus daemon`, register
