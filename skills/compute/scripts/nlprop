@@ -1736,6 +1736,35 @@ def _worker_matches_gpu_model(gpus: list[Any], wanted: str | None) -> bool:
     return False
 
 
+def _routing_hints(
+    client: PropagatorClient, workers: list[dict[str, Any]], image: str, *, match_pins: bool
+) -> tuple[set[str], str | None]:
+    """Match the submitted image against live worker hints without rewriting the job."""
+    names = {image}
+    claims = (w.get("supported_images") for w in workers)
+    needs_pin = match_pins and (
+        "@sha256:" in image
+        or any(isinstance(items, list) and items and image not in items for items in claims)
+    )
+    # Ordinary fleet responses are already filtered. Admin responses can include
+    # workers whose leases are restricted to a different set of accounts.
+    if not needs_pin and all(w.get("allowed_account_ids") is None for w in workers):
+        return names, None
+    try:
+        who = client.whoami(timeout=5.0)
+    except (PropagatorError, OSError):
+        return names, None
+
+    account = who.get("account_id")
+    if needs_pin:
+        registry = _server_images(who.get("curated_images"))
+        ref = registry.get(image, image)
+        if re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", ref) and not _is_placeholder_digest(ref):
+            names.add(ref)
+            names.update(alias for alias, pin in registry.items() if pin == ref)
+    return names, account if isinstance(account, str) and account else None
+
+
 def _auto_select_zone_and_backend(
     client: PropagatorClient,
     *,
@@ -1777,19 +1806,27 @@ def _auto_select_zone_and_backend(
     if not isinstance(workers, list) or not workers:
         return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
 
-    amd64_only = image in _AMD64_ONLY_IMAGES
+    candidates = [
+        w for w in workers
+        if isinstance(w, dict) and w.get("status") == "online"
+        and w.get("trust_zone") == required_zone
+        and str(w.get("backend_kind")) in ZONE_ALLOWED_BACKENDS[required_zone]
+    ]
+    if not candidates:
+        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+
+    # Preserve literal image scoring for GPU jobs and sensitive classifications.
+    names, account = _routing_hints(
+        client, candidates, image,
+        match_pins=gpus == 0 and classification in ("public", "mit_low_risk_research"),
+    )
+    amd64_only = not names.isdisjoint(_AMD64_ONLY_IMAGES)
     scored: list[tuple[int, str, str]] = []
-    for w in workers:
-        if not isinstance(w, dict):
+    for w in candidates:
+        allowed = w.get("allowed_account_ids")
+        if allowed is not None and (not isinstance(allowed, list) or not account or account not in allowed):
             continue
-        if w.get("status") != "online":
-            continue
-        w_zone = str(w.get("trust_zone") or "")
-        w_backend = str(w.get("backend_kind") or "")
-        if w_zone not in TRUST_ZONES or w_backend not in BACKEND_KINDS:
-            continue
-        if w_zone != required_zone:
-            continue
+        w_backend = w["backend_kind"]
         if amd64_only and w_backend == "apple-container":
             continue
 
@@ -1823,7 +1860,7 @@ def _auto_select_zone_and_backend(
         score = 0
         supported = w.get("supported_images")
         if isinstance(supported, list) and supported:
-            if image in supported:
+            if any(name in supported for name in names):
                 score += 1000
             else:
                 score -= 250
@@ -1853,7 +1890,7 @@ def _auto_select_zone_and_backend(
             }.get(w_backend, 0)
             score += backend_bonus + min(slots_idle, 20)
 
-        scored.append((score, w_zone, w_backend))
+        scored.append((score, required_zone, w_backend))
 
     if scored:
         scored.sort(key=lambda item: item[0], reverse=True)
@@ -2251,6 +2288,20 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
     return 0
 
 
+def _server_images(images: Any) -> dict[str, str]:
+    if isinstance(images, dict):
+        pairs = images.items()
+    elif isinstance(images, list):
+        pairs = ((i.get("alias"), i.get("ref")) for i in images if isinstance(i, dict))
+    else:
+        return {}
+    return {
+        alias.strip(): ref.strip()
+        for alias, ref in pairs
+        if isinstance(alias, str) and isinstance(ref, str) and alias.strip() and ref.strip()
+    }
+
+
 def _cmd_images(args: argparse.Namespace) -> int:
     registry: dict[str, str] = {}
     allowed_prefixes = list(DEFAULT_ALLOWED_IMAGE_PREFIXES)
@@ -2269,22 +2320,7 @@ def _cmd_images(args: argparse.Namespace) -> int:
         except (PropagatorError, OSError):
             fallback_reason = "could not reach /v1/whoami"
         else:
-            srv_images = who.get("curated_images")
-            parsed_srv: dict[str, str] = {}
-            if isinstance(srv_images, dict):
-                for k, v in srv_images.items():
-                    if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
-                        parsed_srv[k.strip()] = v.strip()
-            elif isinstance(srv_images, list):
-                for item in srv_images:
-                    if (
-                        isinstance(item, dict)
-                        and isinstance(item.get("alias"), str)
-                        and isinstance(item.get("ref"), str)
-                        and item["alias"].strip()
-                        and item["ref"].strip()
-                    ):
-                        parsed_srv[item["alias"].strip()] = item["ref"].strip()
+            parsed_srv = _server_images(who.get("curated_images"))
             if parsed_srv:
                 registry.update(parsed_srv)
                 source = "server"

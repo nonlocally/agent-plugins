@@ -16,6 +16,10 @@ description: Submit, monitor, stream logs, pull outputs, and cancel ephemeral GP
 
 When `--backend` is omitted (or `--backend auto`), `nlprop` inspects `/v1/fleet/summary` and routes among shared `lab-vetted` backends (`apple-container` and `podman-local`) for callers with lab group membership, and strictly enforces `lab-vetted` for `lab_private_nda`. Auto-routing never cross-picks across per-UID bound Slurm workers: pass an explicit `--backend` (`slurm-aicr`, `slurm-engaging`, or `cloud-run-job`) to target federated Slurm or `cloud-isolated` (passing `--backend <kind>` also infers the matching `--trust-zone`). To pass flags to a shorthand script, separate them with `--` (e.g. `nlprop run --image photonics -- simulate.py --width 0.5`).
 
+For CPU jobs classified `public` or `mit_low_risk_research`, auto-routing treats aliases as equivalent when `/v1/whoami` maps them to the same full digest-pinned image reference. The submitted image stays unchanged. If that lookup fails, the CLI scores literal image names. GPU jobs and sensitive classifications keep literal matching. When the fleet exposes a worker’s account allowlist, only confirmed members count that worker toward routing.
+
+The fleet provides scheduling hints. If no eligible worker is visible, the default lab backend remains `podman-local` and a submitted job may queue. Use an explicit backend for a known execution target. Check `nlprop images --json` for server-provided pins before relying on an alias listed by a worker.
+
 | Backend (`--backend`) | Hardware / Target | Trust Zone | GPUs per Job | Max Data Classification | Notes |
 |---|---|---|---|---|---|
 | `auto` (default) | Best compatible online `lab-vetted` worker from `/v1/fleet/summary` | `lab-vetted` (or `--trust-zone` default pairing) | Auto (workspace profile or `--gpus`) | Honors `--classification` | Zero-flag default for lab group members; pass explicit `--backend` for Slurm / Cloud Run |
