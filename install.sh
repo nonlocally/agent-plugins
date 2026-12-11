@@ -1,11 +1,11 @@
 #!/bin/sh
 # Install the nonlocally agent plugin for Claude Code, Codex, and Antigravity (agy),
 # optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status, save-api-key,
-# nl-bus, nlprop, nlprop-api, save-compute-key), and guide setup for your model API key (nlm_), research
+# nl-bus, nlprop, nlprop-api, save-compute-key, nl-update), and guide setup for your model API key (nlm_), research
 # market key (bnty_), and optional Propagator compute key (nlprop_).
 #
 #   curl -fsSL https://market.nonlocally.org/install.sh | sh
-#   ./install.sh [--claude] [--codex] [--agy] [--no-key] [--no-bin] [--from <path>]
+#   ./install.sh [--claude] [--codex] [--agy] [--no-key] [--no-bin] [--shims-only] [--from <path>]
 set -eu
 
 REPO="nonlocally/agent-plugins"
@@ -22,7 +22,7 @@ MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 MARKET_URL="${MARKET_URL%/}"
 PROPAGATOR_URL="${PROPAGATOR_URL:-${NLPROP_URL:-https://propagator.nonlocally.org}}"
 PROPAGATOR_URL="${PROPAGATOR_URL%/}"
-VERSION="0.11.3"
+VERSION="0.11.4"
 
 want_claude=0
 want_codex=0
@@ -39,6 +39,7 @@ market_key_stdin=0
 api_key_stdin=0
 compute_key_stdin=0
 install_bin=1
+shims_only=0
 from_dir=""
 
 usage() {
@@ -62,6 +63,7 @@ Usage: install.sh [options]
   --key-stdin             Read the market key (bnty_) non-interactively from stdin
   --compute-key-stdin     Read the compute key (nlprop_) non-interactively from stdin
   --no-bin                Skip installing nl-*/nlprop*/save-compute-key shims in ~/.local/bin
+  --shims-only            Only install/refresh ~/.local/bin shims (skip client installs and keys)
   --from <path>           Install from a local repository checkout instead of GitHub
   -h, --help              Show this help
 EOF
@@ -85,6 +87,7 @@ while [ $# -gt 0 ]; do
     --api-key-stdin) api_key_stdin=1 ;;
     --compute-key-stdin) compute_key_stdin=1 ;;
     --no-bin) install_bin=0 ;;
+    --shims-only) shims_only=1; skip_market_key=1; skip_api_key=1; skip_compute_key=1; install_bin=1 ;;
     --from)
       shift
       if [ $# -eq 0 ]; then
@@ -139,16 +142,18 @@ else
   agy_source="$REPO_URL"
 fi
 
-if [ "$any_explicit" -eq 0 ]; then
-  command -v claude >/dev/null 2>&1 && want_claude=1 || true
-  command -v codex >/dev/null 2>&1 && want_codex=1 || true
-  command -v agy >/dev/null 2>&1 && want_agy=1 || true
-fi
+if [ "$shims_only" -eq 0 ]; then
+  if [ "$any_explicit" -eq 0 ]; then
+    command -v claude >/dev/null 2>&1 && want_claude=1 || true
+    command -v codex >/dev/null 2>&1 && want_codex=1 || true
+    command -v agy >/dev/null 2>&1 && want_agy=1 || true
+  fi
 
-if [ "$want_claude" -eq 0 ] && [ "$want_codex" -eq 0 ] && [ "$want_agy" -eq 0 ]; then
-  echo "No supported agent CLI found on PATH (looked for claude, codex, agy)." >&2
-  echo "Install Claude Code, Codex, or Antigravity first, then rerun this script." >&2
-  exit 1
+  if [ "$want_claude" -eq 0 ] && [ "$want_codex" -eq 0 ] && [ "$want_agy" -eq 0 ]; then
+    echo "No supported agent CLI found on PATH (looked for claude, codex, agy)." >&2
+    echo "Install Claude Code, Codex, or Antigravity first, then rerun this script." >&2
+    exit 1
+  fi
 fi
 
 installed_clients=""
@@ -192,11 +197,13 @@ install_agy() {
   installed_clients="${installed_clients} Antigravity,"
 }
 
-[ "$want_claude" -eq 1 ] && install_claude
-[ "$want_codex" -eq 1 ] && install_codex
-[ "$want_agy" -eq 1 ] && install_agy
+if [ "$shims_only" -eq 0 ]; then
+  [ "$want_claude" -eq 1 ] && install_claude
+  [ "$want_codex" -eq 1 ] && install_codex
+  [ "$want_agy" -eq 1 ] && install_agy
+fi
 
-# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, save-api-key, nl-bus, nlprop, nlprop-api, save-compute-key) ──
+# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, save-api-key, nl-bus, nlprop, nlprop-api, save-compute-key, nl-update) ──
 
 sh_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -208,41 +215,120 @@ install_shims() {
   pinned_literal=$(sh_quote "$from_dir")
   installed_bins=""
 
-  for name in nl-claude nl-codex nl-ask nl-status save-api-key nl-bus nlprop nlprop-api save-compute-key; do
+  for name in nl-claude nl-codex nl-ask nl-status save-api-key nl-bus nlprop nlprop-api save-compute-key nl-update; do
     dest="$bin_dir/$name"
+    if [ -L "$dest" ]; then
+      echo "Note: leaving existing symlink $dest untouched."
+      continue
+    fi
     if [ -e "$dest" ] && ! grep -q '^# managed by nonlocally/agent-plugins$' "$dest" 2>/dev/null; then
       echo "Note: leaving existing unmanaged command $dest untouched."
       continue
     fi
     case "$name" in
+      nl-update) script_rel="scripts/nl-update" ;;
       nl-bus) script_rel="skills/bus/scripts/nl-bus" ;;
       nlprop | nlprop-api | save-compute-key) script_rel="skills/compute/scripts/$name" ;;
       *) script_rel="skills/models/scripts/$name" ;;
     esac
     tmp="$dest.new.$$"
+    rm -f "$tmp"
     cat >"$tmp" <<EOF
 #!/bin/sh
 # managed by nonlocally/agent-plugins
 set -eu
 PINNED_DIR=$pinned_literal
 SCRIPT_REL="$script_rel"
+read_ver() {
+  _f="\$1/plugin.json"
+  [ -r "\$_f" ] || _f="\$1/.claude-plugin/plugin.json"
+  [ -r "\$_f" ] || return 1
+  while IFS= read -r _line || [ -n "\$_line" ]; do
+    case "\$_line" in
+      *'"version"'*)
+        _after=\${_line#*'"version"'}
+        case "\$_after" in *:*) ;; *) return 1 ;; esac
+        _after=\${_after#*:}
+        case "\$_after" in *'"'*) ;; *) return 1 ;; esac
+        _prefix=\${_after%%'"'*}
+        case "\$_prefix" in *[![:blank:]]*) return 1 ;; esac
+        _v=\${_after#*'"'}
+        case "\$_v" in *'"'*) ;; *) return 1 ;; esac
+        _v=\${_v%%'"'*}
+        case "\$_v" in
+          *[!0-9.]* | "" | .* | *. | *..*) return 1 ;;
+        esac
+        _rest=\$_v
+        _maj=\${_rest%%.*}
+        _rest=\${_rest#*.}
+        case "\$_rest" in *.*) ;; *) return 1 ;; esac
+        _min=\${_rest%%.*}
+        _pat=\${_rest#*.}
+        case "\$_pat" in *.*) return 1 ;; esac
+        [ -n "\$_maj" ] && [ -n "\$_min" ] && [ -n "\$_pat" ] || return 1
+        printf '%s %s %s' "\$_maj" "\$_min" "\$_pat"
+        return 0
+        ;;
+    esac
+  done <"\$_f"
+  return 1
+}
+is_newer() {
+  [ -z "\$8" ] && return 0
+  [ "\$1" -gt "\$5" ] && return 0
+  [ "\$1" -lt "\$5" ] && return 1
+  [ "\$2" -gt "\$6" ] && return 0
+  [ "\$2" -lt "\$6" ] && return 1
+  [ "\$3" -gt "\$7" ] && return 0
+  [ "\$3" -lt "\$7" ] && return 1
+  [ "\$4" -nt "\$8" ]
+}
 find_script() {
-  for root in "\${NONLOCALLY_PLUGIN_DIR:-}" "\$PINNED_DIR" "\$HOME/.gemini/config/plugins/nonlocally" "\$HOME/.codex/plugins/nonlocally"; do
+  for root in "\${NONLOCALLY_PLUGIN_DIR:-}" "\$PINNED_DIR"; do
     if [ -n "\$root" ] && [ -x "\$root/\$SCRIPT_REL" ]; then
       printf '%s' "\$root/\$SCRIPT_REL"
       return 0
     fi
   done
-  latest=""
-  for candidate in "\$HOME"/.claude/plugins/cache/nonlocally/nonlocally/*/"\$SCRIPT_REL" "\$HOME"/.codex/plugins/cache/nonlocally/nonlocally/*/"\$SCRIPT_REL"; do
-    if [ -x "\$candidate" ]; then
-      if [ -z "\$latest" ] || [ "\$candidate" -nt "\$latest" ]; then
-        latest="\$candidate"
+  best=""
+  best_maj=-1
+  best_min=-1
+  best_pat=-1
+  orphan=""
+  orphan_maj=-1
+  orphan_min=-1
+  orphan_pat=-1
+  for root in \
+    "\$HOME/.gemini/config/plugins/nonlocally" \
+    "\$HOME/.codex/plugins/nonlocally" \
+    "\$HOME"/.claude/plugins/cache/nonlocally/nonlocally/* \
+    "\$HOME"/.codex/plugins/cache/nonlocally/nonlocally/*; do
+    cand="\$root/\$SCRIPT_REL"
+    [ -x "\$cand" ] || continue
+    if _ver=\$(read_ver "\$root"); then
+      maj=\${_ver%% *}
+      _r=\${_ver#* }
+      min=\${_r%% *}
+      pat=\${_r#* }
+    else
+      maj=0; min=0; pat=0
+    fi
+    if [ -e "\$root/.orphaned_at" ]; then
+      if is_newer "\$maj" "\$min" "\$pat" "\$cand" "\$orphan_maj" "\$orphan_min" "\$orphan_pat" "\$orphan"; then
+        orphan="\$cand"; orphan_maj=\$maj; orphan_min=\$min; orphan_pat=\$pat
+      fi
+    else
+      if is_newer "\$maj" "\$min" "\$pat" "\$cand" "\$best_maj" "\$best_min" "\$best_pat" "\$best"; then
+        best="\$cand"; best_maj=\$maj; best_min=\$min; best_pat=\$pat
       fi
     fi
   done
-  if [ -n "\$latest" ]; then
-    printf '%s' "\$latest"
+  if [ -n "\$best" ]; then
+    printf '%s' "\$best"
+    return 0
+  fi
+  if [ -n "\$orphan" ]; then
+    printf '%s' "\$orphan"
     return 0
   fi
   return 1
@@ -268,6 +354,9 @@ EOF
 }
 
 [ "$install_bin" -eq 1 ] && install_shims
+if [ "$shims_only" -eq 1 ]; then
+  exit 0
+fi
 
 # ── Shared private key helpers ───────────────────────────────────────────────
 
@@ -681,3 +770,4 @@ echo "  • models  — nl-claude / nl-codex / nl-ask / nl-status (mit.nonlocall
 echo "  • bus     — nl-bus & com8 setup for bus.nonlocally.org coordination"
 echo "  • market  — research.nonlocally.org Lean 4 contracts & TFT balance"
 echo "  • compute — nlprop / nlprop-api & save-compute-key (propagator.nonlocally.org)"
+echo "  • updates — nl-update (check & upgrade all installed clients in one command)"

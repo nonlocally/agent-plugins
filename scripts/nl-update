@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Check for and install updates to the nonlocally plugin across Claude Code, Codex, and Antigravity.
+
+Uses each installed CLI's own trusted plugin updater (never curl | sh), then refreshes
+~/.local/bin/ shims from the newly updated local install.sh --shims-only without touching
+saved API, market, or compute keys.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+VERSION = "0.11.4"
+USER_AGENT = f"nonlocally-plugin/{VERSION}"
+REPO = "nonlocally/agent-plugins"
+REPO_URL = f"https://github.com/{REPO}"
+DEFAULT_MANIFEST_URL = f"https://raw.githubusercontent.com/{REPO}/main/plugin.json"
+SEMVER_RE = re.compile(r"^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})$")
+MAX_MANIFEST_BYTES = 65536
+TIMEOUT_SECONDS = 5
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "HTTP redirects are not allowed for update metadata",
+            headers,
+            fp,
+        )
+
+
+def _parse_semver(raw: Any) -> tuple[int, int, int] | None:
+    if not isinstance(raw, str):
+        return None
+    m = SEMVER_RE.match(raw.strip())
+    if not m:
+        return None
+    try:
+        return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    except ValueError:
+        return None
+
+
+def _format_semver(ver: tuple[int, int, int]) -> str:
+    return f"{ver[0]}.{ver[1]}.{ver[2]}"
+
+
+def _validate_update_url(url: str) -> str:
+    if not url or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in url):
+        raise ValueError("update URL contains invalid or control characters")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("update URL must not contain credentials/userinfo")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("update URL is missing a hostname")
+    if parsed.scheme == "https":
+        return url
+    if parsed.scheme == "http" and host in LOOPBACK_HOSTS:
+        return url
+    raise ValueError(f"update URL must use https:// (got {parsed.scheme or 'none'}://{host})")
+
+
+def _manifest_url() -> str:
+    raw = os.environ.get("NONLOCALLY_UPDATE_URL", "").strip()
+    return _validate_update_url(raw or DEFAULT_MANIFEST_URL)
+
+
+def _fetch_latest_version(url: str | None = None) -> tuple[str | None, str | None]:
+    try:
+        target = _validate_update_url(url) if url is not None else _manifest_url()
+    except ValueError as exc:
+        return None, str(exc)
+
+    opener = urllib.request.build_opener(_NoRedirect())
+    req = urllib.request.Request(
+        target,
+        headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=TIMEOUT_SECONDS) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None, f"HTTP {getattr(resp, 'status', 0)}"
+            raw = resp.read(MAX_MANIFEST_BYTES + 1)
+            if len(raw) > MAX_MANIFEST_BYTES:
+                return None, f"remote manifest exceeded {MAX_MANIFEST_BYTES} byte limit"
+            data = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return None, f"HTTP {exc.code}: {exc.reason}"
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+    if not isinstance(data, dict):
+        return None, "remote manifest is not a JSON object"
+    parsed = _parse_semver(data.get("version"))
+    if parsed is None:
+        return None, "remote manifest has missing or invalid semver version"
+    return _format_semver(parsed), None
+
+
+def _read_manifest_version(root: str) -> tuple[tuple[int, int, int], str, float] | None:
+    if not os.path.isdir(root) or os.path.islink(root):
+        return None
+    for rel in ("plugin.json", os.path.join(".claude-plugin", "plugin.json")):
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        try:
+            st = os.stat(path)
+            if st.st_size > MAX_MANIFEST_BYTES:
+                continue
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            parsed = _parse_semver(data.get("version"))
+            if parsed is not None:
+                return parsed, _format_semver(parsed), st.st_mtime
+    return None
+
+
+def _pick_best_root(candidates: list[str]) -> dict[str, Any] | None:
+    non_orphaned: list[tuple[tuple[int, int, int], float, str, str]] = []
+    orphaned: list[tuple[tuple[int, int, int], float, str, str]] = []
+    for root in candidates:
+        info = _read_manifest_version(root)
+        if info is None:
+            continue
+        ver_t, ver_s, mtime = info
+        entry = (ver_t, mtime, ver_s, root)
+        if os.path.exists(os.path.join(root, ".orphaned_at")):
+            orphaned.append(entry)
+        else:
+            non_orphaned.append(entry)
+    pool = non_orphaned or orphaned
+    if not pool:
+        return None
+    best = max(pool, key=lambda item: (item[0], item[1]))
+    return {"version": best[2], "tuple": best[0], "path": best[3], "mtime": best[1]}
+
+
+def _list_subdirs(parent: str) -> list[str]:
+    if not os.path.isdir(parent) or os.path.islink(parent):
+        return []
+    try:
+        entries = sorted(os.listdir(parent))
+    except OSError:
+        return []
+    return [os.path.join(parent, name) for name in entries]
+
+
+def _discover_installs(home: str | None = None) -> dict[str, dict[str, Any] | None]:
+    h = home or os.path.expanduser("~")
+    claude_dirs = _list_subdirs(os.path.join(h, ".claude", "plugins", "cache", "nonlocally", "nonlocally"))
+    codex_dirs = [os.path.join(h, ".codex", "plugins", "nonlocally")] + _list_subdirs(
+        os.path.join(h, ".codex", "plugins", "cache", "nonlocally", "nonlocally")
+    )
+    agy_dirs = [os.path.join(h, ".gemini", "config", "plugins", "nonlocally")]
+    return {
+        "claude": _pick_best_root(claude_dirs),
+        "codex": _pick_best_root(codex_dirs),
+        "agy": _pick_best_root(agy_dirs),
+    }
+
+
+def _cache_path() -> str:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    root = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(root, "nonlocally", "update-check.json")
+
+
+def _write_cache(latest_version: str) -> None:
+    if _parse_semver(latest_version) is None:
+        return
+    path = _cache_path()
+    cdir = os.path.dirname(path)
+    try:
+        if os.path.islink(cdir) or os.path.islink(path):
+            return
+        os.makedirs(cdir, mode=0o700, exist_ok=True)
+        os.chmod(cdir, 0o700)
+        if os.path.islink(cdir):
+            return
+        tmp = f"{path}.new.{os.getpid()}.{int(time.time() * 1000)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"checked_at": int(time.time()), "latest_version": latest_version}, handle)
+                handle.write("\n")
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
+def _validate_from_dir(raw_path: str) -> tuple[str, str]:
+    if not raw_path or any(ord(c) < 0x20 for c in raw_path):
+        raise ValueError("invalid --from path")
+    if not os.path.isdir(raw_path):
+        raise ValueError(f"--from directory not found: {raw_path}")
+    real_root = os.path.realpath(raw_path)
+    manifest = os.path.join(real_root, "plugin.json")
+    installer = os.path.join(real_root, "install.sh")
+    for req_file, label in ((manifest, "plugin.json"), (installer, "install.sh")):
+        if os.path.islink(req_file) or not os.path.isfile(req_file):
+            raise ValueError(f"--from directory missing regular file {label}: {real_root}")
+        if not os.path.realpath(req_file).startswith(real_root + os.sep):
+            raise ValueError(f"--from {label} escapes directory boundary")
+    info = _read_manifest_version(real_root)
+    if info is None:
+        raise ValueError(f"--from plugin.json has missing or invalid semver version: {manifest}")
+    return real_root, info[1]
+
+
+def _run_cmd(argv: list[str], *, timeout: int = 120) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, (proc.stdout or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"command timed out after {timeout}s: {' '.join(argv)}"
+    except OSError as exc:
+        return 127, str(exc)
+
+
+def _update_claude(source: str) -> tuple[bool, str]:
+    rc_a, out_a = _run_cmd(["claude", "plugin", "marketplace", "add", source])
+    rc_u, out_u = _run_cmd(["claude", "plugin", "marketplace", "update", "nonlocally"])
+    if rc_u != 0:
+        return False, out_u or out_a or "claude plugin marketplace update failed"
+    rc_i, out_i = _run_cmd(["claude", "plugin", "install", "nonlocally@nonlocally"])
+    if rc_i != 0:
+        return False, out_i or "claude plugin install failed"
+    rc_p, out_p = _run_cmd(["claude", "plugin", "update", "nonlocally@nonlocally"])
+    if rc_p != 0:
+        return False, out_p or "claude plugin update failed"
+    return True, "updated"
+
+
+def _update_codex(source: str, *, is_local: bool) -> tuple[bool, str]:
+    if is_local:
+        rc, out = _run_cmd(["codex", "plugin", "marketplace", "add", source])
+        if rc != 0:
+            return False, out or "codex plugin marketplace add failed"
+    else:
+        rc, out = _run_cmd(["codex", "plugin", "marketplace", "upgrade", "nonlocally"])
+        if rc != 0:
+            rc_a, out_a = _run_cmd(["codex", "plugin", "marketplace", "add", source])
+            if rc_a != 0:
+                return False, out_a or out or "codex plugin marketplace add/upgrade failed"
+    rc_add, out_add = _run_cmd(["codex", "plugin", "add", "nonlocally@nonlocally"])
+    if rc_add != 0:
+        return False, out_add or "codex plugin add failed"
+    return True, "updated"
+
+
+def _update_agy(source: str) -> tuple[bool, str]:
+    rc, out = _run_cmd(["agy", "plugin", "install", source])
+    if rc != 0:
+        return False, out or "agy plugin install failed"
+    return True, "updated"
+
+
+def _refresh_shims(plugin_root: str, *, from_dir: str | None = None) -> tuple[bool, str]:
+    real_root = os.path.realpath(plugin_root)
+    installer = os.path.join(real_root, "install.sh")
+    if os.path.islink(installer) or not os.path.isfile(installer):
+        return False, f"install.sh not found in {real_root}"
+    if not os.path.realpath(installer).startswith(real_root + os.sep):
+        return False, "install.sh escapes plugin root"
+    argv = ["sh", installer, "--shims-only"]
+    if from_dir:
+        argv.extend(["--from", from_dir])
+    rc, out = _run_cmd(argv, timeout=30)
+    if rc != 0:
+        return False, out or f"install.sh --shims-only exited {rc}"
+    return True, out
+
+
+def _check_homebrew_nlprop(target_ver: tuple[int, int, int] | None) -> str | None:
+    if target_ver is None:
+        return None
+    nlprop_bin = shutil.which("nlprop")
+    if not nlprop_bin:
+        return None
+    real_bin = os.path.realpath(nlprop_bin)
+    brew_prefixes = ["/opt/homebrew", "/usr/local/Cellar", "/usr/local/Homebrew", "/home/linuxbrew"]
+    hp = os.environ.get("HOMEBREW_PREFIX", "").strip()
+    if hp and os.path.isabs(hp):
+        brew_prefixes.append(os.path.realpath(hp))
+    if not any(real_bin.startswith(prefix.rstrip("/") + os.sep) for prefix in brew_prefixes):
+        return None
+    rc, out = _run_cmd([nlprop_bin, "--version"], timeout=3)
+    if rc != 0:
+        return None
+    m = re.search(r"([0-9]+\.[0-9]+\.[0-9]+)", out)
+    if not m:
+        return None
+    brew_ver = _parse_semver(m.group(1))
+    if brew_ver is not None and brew_ver < target_ver:
+        return (
+            f"Note: nlprop on PATH is managed by Homebrew (v{m.group(1)}); "
+            "run 'brew upgrade nonlocally/tap/nlprop' to update it."
+        )
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="nl-update",
+        description="Check for and install updates to the nonlocally plugin across Claude Code, Codex, and Antigravity.",
+    )
+    parser.add_argument("--check", action="store_true", help="Check installed vs latest version without modifying anything")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+    parser.add_argument("--claude", action="store_true", help="Target Claude Code")
+    parser.add_argument("--codex", action="store_true", help="Target Codex")
+    parser.add_argument("--agy", action="store_true", help="Target Antigravity (agy)")
+    parser.add_argument("--all", action="store_true", dest="all_clients", help="Target all detected CLIs (default)")
+    parser.add_argument("--force", action="store_true", help="Reinstall even if already on the latest version")
+    parser.add_argument("--no-bin", action="store_true", help="Skip refreshing ~/.local/bin/ shims")
+    parser.add_argument("--from", dest="from_dir", default=None, metavar="DIR", help="Update from a local plugin checkout")
+    parser.add_argument("--version", action="store_true", help="Print installed nl-update version and exit")
+    args = parser.parse_args(argv)
+
+    if args.version:
+        print(f"nl-update {VERSION}")
+        return 0
+
+    from_real: str | None = None
+    from_ver: str | None = None
+    if args.from_dir is not None:
+        try:
+            from_real, from_ver = _validate_from_dir(args.from_dir)
+        except ValueError as exc:
+            sys.stderr.write(f"nl-update: {exc}\n")
+            return 2
+
+    detected = [c for c in ("claude", "codex", "agy") if shutil.which(c)]
+    installs_before = _discover_installs()
+    installed_detected = [c for c in detected if installs_before.get(c) is not None]
+    explicit = [c for c, flag in (("claude", args.claude), ("codex", args.codex), ("agy", args.agy)) if flag]
+    if explicit and not args.all_clients:
+        targets = explicit
+    elif args.all_clients:
+        targets = detected
+    else:
+        targets = installed_detected if installed_detected else detected
+
+    current_tuple = _parse_semver(VERSION) or (0, 0, 0)
+
+    if args.check:
+        latest_ver: str | None
+        fetch_err: str | None
+        if from_real is not None:
+            latest_ver, fetch_err = from_ver, None
+        else:
+            latest_ver, fetch_err = _fetch_latest_version()
+        latest_tuple = _parse_semver(latest_ver) if latest_ver else None
+
+        check_scope = explicit if (explicit and not args.all_clients) else detected
+        behind_clients: list[str] = []
+        not_installed_clients: list[str] = []
+        if latest_tuple is not None:
+            for client in check_scope:
+                info = installs_before.get(client)
+                if info is None:
+                    not_installed_clients.append(client)
+                elif info["tuple"] < latest_tuple:
+                    behind_clients.append(client)
+        update_available = bool(
+            latest_tuple is not None and (current_tuple < latest_tuple or bool(behind_clients))
+        )
+
+        payload = {
+            "installed_version": VERSION,
+            "latest_version": latest_ver,
+            "update_available": update_available,
+            "check_error": fetch_err,
+            "detected_clients": detected,
+            "clients": {
+                c: {
+                    "installed_version": installs_before[c]["version"] if installs_before[c] else None,
+                    "path": installs_before[c]["path"] if installs_before[c] else None,
+                }
+                for c in ("claude", "codex", "agy")
+            },
+            "behind_clients": behind_clients,
+            "not_installed_clients": not_installed_clients,
+        }
+        if args.as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            if fetch_err:
+                sys.stderr.write(f"nl-update: could not check latest version ({fetch_err})\n")
+            else:
+                if update_available:
+                    if current_tuple < latest_tuple:
+                        print(f"Update available: nonlocally v{latest_ver} (running v{VERSION})")
+                    else:
+                        print(f"Update available: nonlocally v{latest_ver} (behind: {', '.join(behind_clients)})")
+                else:
+                    print(f"nonlocally is up to date (v{VERSION}, latest v{latest_ver})")
+                for c in ("claude", "codex", "agy"):
+                    info = installs_before[c]
+                    present = "detected" if c in detected else "not on PATH"
+                    ver_str = f"v{info['version']}" if info else "not installed"
+                    print(f"  {c:8s} {ver_str:14s} ({present})")
+                if update_available:
+                    print("Run 'nl-update' to upgrade installed clients and refresh ~/.local/bin/ shims.")
+                elif not_installed_clients:
+                    print(
+                        f"Note: nonlocally is not installed in {', '.join(not_installed_clients)} "
+                        "(run 'nl-update --all' to install there too)."
+                    )
+        return 1 if fetch_err else 0
+
+    if not targets:
+        sys.stderr.write(
+            "nl-update: no supported agent CLI found on PATH (looked for claude, codex, agy).\n"
+            "Install Claude Code, Codex, or Antigravity first, or pass --claude/--codex/--agy.\n"
+        )
+        return 1
+
+    missing_explicit = [c for c in targets if not shutil.which(c)]
+    if missing_explicit:
+        sys.stderr.write(f"nl-update: requested CLI not found on PATH: {', '.join(missing_explicit)}\n")
+        return 1
+
+    latest_ver = from_ver
+    fetch_err = None
+    if from_real is None:
+        latest_ver, fetch_err = _fetch_latest_version()
+        if fetch_err and not args.force:
+            sys.stderr.write(
+                f"nl-update: could not check latest version ({fetch_err}).\n"
+                "Pass --force to run native client upgraders anyway.\n"
+            )
+            return 1
+
+    latest_tuple = _parse_semver(latest_ver) if latest_ver else None
+    if latest_tuple is not None and not args.force and from_real is None:
+        all_current = current_tuple >= latest_tuple and all(
+            installs_before.get(c) is not None and installs_before[c]["tuple"] >= latest_tuple  # type: ignore[index]
+            for c in targets
+        )
+        if all_current:
+            _write_cache(latest_ver)  # type: ignore[arg-type]
+            brew_hint = _check_homebrew_nlprop(latest_tuple)
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "updated": False,
+                            "up_to_date": True,
+                            "version": VERSION,
+                            "latest_version": latest_ver,
+                            "targets": targets,
+                            "homebrew_hint": brew_hint,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"nonlocally is already up to date (v{latest_ver} across {', '.join(targets)}).")
+                if brew_hint:
+                    print(brew_hint)
+            return 0
+
+    results: list[dict[str, Any]] = []
+    any_ok = False
+    any_failed = False
+
+    for client in targets:
+        before = installs_before[client]["version"] if installs_before.get(client) else None
+        if not args.as_json:
+            print(f"==> Updating nonlocally for {client}...")
+        if client == "claude":
+            src = from_real if from_real else REPO
+            ok, msg = _update_claude(src)
+        elif client == "codex":
+            src = from_real if from_real else REPO
+            ok, msg = _update_codex(src, is_local=bool(from_real))
+        else:
+            src = from_real if from_real else REPO_URL
+            ok, msg = _update_agy(src)
+        if ok:
+            any_ok = True
+        else:
+            any_failed = True
+        results.append({"client": client, "ok": ok, "before": before, "after": None, "detail": msg})
+
+    installs_after = _discover_installs()
+    any_ok = False
+    any_failed = False
+    for row in results:
+        info = installs_after.get(row["client"])
+        row["after"] = info["version"] if info else None
+        if row["ok"] and latest_tuple is not None:
+            after_tuple = info["tuple"] if info else None
+            if after_tuple is None:
+                row["ok"] = False
+                row["detail"] = f"plugin install not found after update (expected v{latest_ver})"
+            elif after_tuple < latest_tuple:
+                row["ok"] = False
+                row["detail"] = f"still at v{row['after']} after update (expected v{latest_ver})"
+        if row["ok"]:
+            any_ok = True
+        else:
+            any_failed = True
+
+    shim_ok = True
+    shim_ran = False
+    shim_detail = "skipped (--no-bin)" if args.no_bin else "skipped (no client updated)"
+    shim_root: str | None = None
+    if not args.no_bin and (any_ok or from_real is not None):
+        shim_ran = True
+        if from_real is not None:
+            shim_root = from_real
+        else:
+            installed_roots = [v for v in installs_after.values() if v is not None]
+            if installed_roots:
+                best = max(installed_roots, key=lambda item: (item["tuple"], item["mtime"]))
+                shim_root = best["path"]
+        if shim_root is None:
+            # Fall back to our own plugin root if install caches are non-standard
+            self_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+            if os.path.isfile(os.path.join(self_root, "install.sh")):
+                shim_root = self_root
+        if shim_root is not None:
+            shim_ok, shim_detail = _refresh_shims(shim_root, from_dir=from_real)
+        else:
+            shim_ok, shim_detail = False, "no installed plugin root with install.sh found"
+        if not shim_ok:
+            any_failed = True
+
+    if latest_ver and from_real is None and not any_failed:
+        _write_cache(latest_ver)
+
+    best_after = [v["tuple"] for v in installs_after.values() if v is not None]
+    effective_target = latest_tuple or (max(best_after) if best_after else current_tuple)
+    brew_hint = _check_homebrew_nlprop(effective_target)
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "updated": any_ok,
+                    "ok": not any_failed,
+                    "latest_version": latest_ver,
+                    "results": results,
+                    "shims_ok": shim_ok,
+                    "shims_root": shim_root,
+                    "shims_detail": shim_detail,
+                    "homebrew_hint": brew_hint,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print("")
+        print("Update summary:")
+        for row in results:
+            if row["ok"]:
+                b = f"v{row['before']}" if row["before"] else "new"
+                a = f"v{row['after']}" if row["after"] else "installed"
+                print(f"  [ok]   {row['client']:8s} {b} -> {a}")
+            else:
+                print(f"  [fail] {row['client']:8s} {row['detail']}", file=sys.stderr)
+        if shim_ran:
+            if shim_ok:
+                print("  [ok]   shims    refreshed ~/.local/bin/ wrappers (saved keys untouched)")
+            else:
+                print(f"  [fail] shims    {shim_detail}", file=sys.stderr)
+        if brew_hint:
+            print(brew_hint)
+        if not any_failed:
+            print("\nRestart open Claude Code / Codex / Antigravity sessions (or run /mcp) to load updated skills.")
+
+    return 1 if any_failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

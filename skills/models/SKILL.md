@@ -121,7 +121,10 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
   connectors enabled.
 
 If the user ran `install.sh` without `--no-bin`, `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`,
-and `save-api-key` are also available directly on `PATH` in `~/.local/bin/`.
+`save-api-key`, and `nl-update` are also available directly on `PATH` in `~/.local/bin/`.
+Run `nl-update` (or `nl-update --check`) to check for and install newer plugin releases across all
+installed clients (`claude`, `codex`, `agy`) without touching saved keys; `nl-status` also checks
+once every 24 hours in interactive terminals (disable with `NONLOCALLY_NO_UPDATE_CHECK=1`).
 
 ## Inline consults (`nl-ask`)
 
