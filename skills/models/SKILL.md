@@ -11,16 +11,17 @@ https://docs.nonlocally.org/models/ and https://docs.nonlocally.org/connect-codi
 
 ## Canonical model aliases
 
-| Model ID | Name | Routing | Vision | Context | Best for |
-|---|---|---|---|---|---|
-| `glm` | GLM-5.3-Flash | OpenRouter ZDR | Yes | 262k | Fast general coding, Claude Code / Codex loops, vision |
-| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash | OpenRouter ZDR | Yes | 131k | Fast reasoning, coding, plot/screenshot inspection |
-| `kimi-k3.1-pro` | Kimi K3.1 Pro | OpenRouter ZDR | No | 262k | Heavy coding & long-context architecture (text-only) |
-| `inkling-2-mini` | Inkling 2 Mini | OpenRouter ZDR | Yes | 131k | Lightweight reasoning, tool calling, vision |
-| `atarray-scientist-v2` | AtArray 4 | Self-hosted (AICR) | Yes | 65k | Neutral-atom array physics specialist + vision (Chat Completions only — use `nl-ask`) |
-| `ergo` | Amazon Ergo | Self-hosted (Engaging) | No | 262k | Fast self-hosted 8xB200 coding & reasoning, text-only (Chat Completions only — use `nl-ask`) |
-| `claude-opus-5-5` | Claude Opus 5.5 | Direct (Anthropic) | Yes | 200k | Frontier coding & writing (when granted on key) |
-| `gpt-6.1-sol` | ChatGPT Sol 6.1 | Direct (OpenAI) | Yes | 500k | Frontier reasoning & vision (when granted on key) |
+| Model ID | Short alias | Name | Routing | Vision | Context | Best for |
+|---|---|---|---|---|---|---|
+| `glm` | `glm` | GLM-5.3-Flash | OpenRouter ZDR | Yes | 262k | Fast general coding, Claude Code / Codex loops, vision |
+| `deepseek-v4.1-flash` | `deepseek` | DeepSeek V4.1 Flash | OpenRouter ZDR | Yes | 131k | Fast reasoning, coding, plot/screenshot inspection |
+| `kimi-k3.1-pro` | `kimi` | Kimi K3.1 Pro | OpenRouter ZDR | No | 262k | Heavy coding & long-context architecture (text-only) |
+| `inkling-2-mini` | `inkling` | Inkling 2 Mini | OpenRouter ZDR | Yes | 131k | Lightweight reasoning, tool calling, vision |
+| `atarray-scientist-v2` | `atarray` | AtArray 4 | Self-hosted (AICR) | Yes | 65k | Neutral-atom array physics specialist + vision (Chat Completions only — use `nl-ask`) |
+| `pixcuit-1` | `pixcuit` | PixCuit-1 | Self-hosted (AICR) | No | 65k | Photonic integrated circuit specialist (Chat Completions only — use `nl-ask`) |
+| `ergo` | `ergo` | Amazon Ergo | Self-hosted (Engaging) | No | 262k | Fast self-hosted 8xB200 coding & reasoning, text-only (Chat Completions only — use `nl-ask`) |
+| `claude-opus-5-5` | `opus` | Claude Opus 5.5 | Direct (Anthropic) | Yes | 200k | Frontier coding & writing (when granted on key) |
+| `gpt-6.1-sol` | `sol` | ChatGPT Sol 6.1 | Direct (OpenAI) | Yes | 500k | Frontier reasoning & vision (when granted on key) |
 
 OpenRouter ZDR routes enforce zero data retention and carry per-user ($7/day) and site-wide
 ($50/day) caps that reset at 00:00 UTC. Every account may run up to 8 concurrent requests.
@@ -61,13 +62,13 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 ### Claude Code (`nl-claude`)
 
 ```sh
-# Interactive session for the user
+# Interactive session for the user (short aliases or full IDs both work)
 <skill base directory>/scripts/nl-claude glm
-<skill base directory>/scripts/nl-claude deepseek-v4.1-flash
+<skill base directory>/scripts/nl-claude deepseek
 
 # Headless delegated worker from inside an active session
-<skill base directory>/scripts/nl-claude kimi-k3.1-pro -p "Audit src/auth.py for edge cases"
-<skill base directory>/scripts/nl-claude inkling-2-mini -p "Summarize the test failures"
+<skill base directory>/scripts/nl-claude kimi -p "Audit src/auth.py for edge cases"
+<skill base directory>/scripts/nl-claude inkling -p "Summarize the test failures"
 
 # Inspect command and redacted environment without launching
 <skill base directory>/scripts/nl-claude --dry-run glm -p "Reply PONG"
@@ -94,12 +95,13 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 ### Codex CLI (`nl-codex`)
 
 ```sh
-# Interactive session for the user
+# Interactive session for the user (short aliases or full IDs both work)
 <skill base directory>/scripts/nl-codex glm
+<skill base directory>/scripts/nl-codex deepseek
 
 # Headless delegated worker
 <skill base directory>/scripts/nl-codex glm exec --skip-git-repo-check "Reply PONG"
-<skill base directory>/scripts/nl-codex kimi-k3.1-pro exec "Draft unit tests for parser.py"
+<skill base directory>/scripts/nl-codex kimi exec "Draft unit tests for parser.py"
 
 # Inspect command and redacted environment without launching
 <skill base directory>/scripts/nl-codex --dry-run deepseek-v4.1-flash exec "Reply PONG"
@@ -124,14 +126,14 @@ Use `nl-ask` when a single-turn specialist answer, second opinion, or image chec
 spawning a full coding agent:
 
 ```sh
-# Domain consult on self-hosted AtArray Scientist v2
-<skill base directory>/scripts/nl-ask -m atarray-scientist-v2 "Estimate the Rydberg blockade radius at 5 um"
+# Domain consult on self-hosted AtArray 4 (short alias or full ID both work)
+<skill base directory>/scripts/nl-ask -m atarray "Estimate the Rydberg blockade radius at 5 um"
 
 # Second opinion on a diff piped over stdin
-git diff | <skill base directory>/scripts/nl-ask -m kimi-k3.1-pro --meta "Check for subtle bugs"
+git diff | <skill base directory>/scripts/nl-ask -m kimi --meta "Check for subtle bugs"
 
-# Vision inspection of a plot or screenshot (glm, deepseek-v4.1-flash, inkling-2-mini, atarray-scientist-v2)
-<skill base directory>/scripts/nl-ask -m deepseek-v4.1-flash -i plot.png "Read the peak wavelength and FWHM"
+# Vision inspection of a plot or screenshot (glm, deepseek, inkling, atarray)
+<skill base directory>/scripts/nl-ask -m deepseek -i plot.png "Read the peak wavelength and FWHM"
 ```
 
 Use `--meta` to see the resolved upstream model, `X-Model-Access-Served-By` header, and token counts

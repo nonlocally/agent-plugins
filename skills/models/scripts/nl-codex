@@ -64,6 +64,15 @@ MODELS: dict[str, dict[str, Any]] = {
 }
 
 CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2", "pixcuit-1", "ergo"})
+MODEL_ALIASES: dict[str, str] = {
+    "deepseek": "deepseek-v4.1-flash",
+    "kimi": "kimi-k3.1-pro",
+    "inkling": "inkling-2-mini",
+    "atarray": "atarray-scientist-v2",
+    "pixcuit": "pixcuit-1",
+    "opus": "claude-opus-5-5",
+    "sol": "gpt-6.1-sol",
+}
 VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 CODEX_SUBCOMMANDS = frozenset(
     {
@@ -97,11 +106,21 @@ CODEX_SUBCOMMANDS = frozenset(
 )
 
 
+def _resolve_alias(name: str) -> str:
+    return MODEL_ALIASES.get(name, name)
+
+
+def _aliases_for(model_id: str) -> list[str]:
+    return [alias for alias, target in MODEL_ALIASES.items() if target == model_id]
+
+
 def _usage() -> str:
     names = ", ".join(MODELS)
+    short = ", ".join(alias for alias, target in MODEL_ALIASES.items() if target in MODELS)
     return (
         "usage: nl-codex [<model>] [--model <id>] [--effort <minimal|low|medium|high|xhigh>] [--keep-apps] [--list] [--dry-run] [--] [codex args...]\n"
-        f"canonical models (default: {DEFAULT_MODEL}): {names}"
+        f"canonical models (default: {DEFAULT_MODEL}): {names}\n"
+        f"short aliases: {short}"
     )
 
 
@@ -181,28 +200,30 @@ def _parse_args(argv: list[str]) -> tuple[str, str | None, bool, bool, bool, lis
             i += 2
             continue
         if model is None and not rest and not arg.startswith("-"):
-            if arg in CHAT_ONLY_MODELS:
+            resolved_arg = _resolve_alias(arg)
+            if resolved_arg in CHAT_ONLY_MODELS:
                 sys.stderr.write(
-                    f"nl-codex: '{arg}' is served on Chat Completions only (not OpenAI Responses).\n"
-                    f"Use nl-ask -m {arg} \"...\" for single-turn consults instead.\n"
+                    f"nl-codex: '{resolved_arg}' is served on Chat Completions only (not OpenAI Responses).\n"
+                    f"Use nl-ask -m {resolved_arg} \"...\" for single-turn consults instead.\n"
                 )
                 raise SystemExit(2)
-            if arg in MODELS:
-                model = arg
+            if resolved_arg in MODELS:
+                model = resolved_arg
                 i += 1
                 continue
             if arg in CODEX_SUBCOMMANDS:
                 rest.extend(argv[i:])
                 break
+            short = ", ".join(alias for alias, target in MODEL_ALIASES.items() if target in MODELS)
             sys.stderr.write(
-                f"nl-codex: unknown model '{arg}'. Canonical models: {', '.join(MODELS)}.\n"
+                f"nl-codex: unknown model '{arg}'. Canonical models: {', '.join(MODELS)} (short aliases: {short}).\n"
                 "Pass --model <id> explicitly to use a custom or new model alias.\n"
             )
             raise SystemExit(2)
         rest.extend(argv[i:])
         break
 
-    chosen = model or DEFAULT_MODEL
+    chosen = _resolve_alias(model or DEFAULT_MODEL)
     if chosen in CHAT_ONLY_MODELS:
         sys.stderr.write(
             f"nl-codex: '{chosen}' is served on Chat Completions only (not OpenAI Responses).\n"
@@ -231,7 +252,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if list_models:
         for mid, info in MODELS.items():
-            print(f"{mid:22s} {info['label']} (context {info['context_window']})")
+            aliases = _aliases_for(mid)
+            alias_note = f" [alias: {', '.join(aliases)}]" if aliases else ""
+            print(f"{mid:22s} {info['label']}{alias_note} (context {info['context_window']})")
         return 0
 
     key = _load_key()

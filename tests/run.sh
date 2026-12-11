@@ -530,6 +530,45 @@ out=$("$NL_CLAUDE" --dry-run --model future-model-v9)
 check "nl-claude: --model allows an explicit custom/future alias" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["env"]["ANTHROPIC_MODEL"] == "future-model-v9"' "$out"
 
+check "nl-claude: resolves short aliases (deepseek, kimi, inkling, opus, sol) positionally and via --model" \
+  python3 -c '
+import json, subprocess, sys
+nl_claude = sys.argv[1]
+cases = [
+    ("deepseek", "deepseek-v4.1-flash", "114000", "64000", "claude-sonnet-4-6"),
+    ("kimi", "kimi-k3.1-pro", None, "32000", "claude-sonnet-4-6"),
+    ("inkling", "inkling-2-mini", "114000", "32000", "claude-sonnet-4-6"),
+    ("opus", "claude-opus-5-5", None, "32000", None),
+    ("sol", "gpt-6.1-sol", None, "32000", "claude-sonnet-4-6"),
+]
+for alias, canonical, compact, max_out, behaves_as in cases:
+    for argv in ([nl_claude, "--dry-run", alias], [nl_claude, "--dry-run", "--model", alias]):
+        d = json.loads(subprocess.check_output(argv, text=True))
+        s = json.load(open(d["settings_path"]))
+        assert d["env"]["ANTHROPIC_MODEL"] == canonical, (argv, d["env"]["ANTHROPIC_MODEL"])
+        assert s["env"]["ANTHROPIC_MODEL"] == canonical
+        assert d["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == compact
+        assert d["env"].get("CLAUDE_CODE_MAX_OUTPUT_TOKENS") == max_out
+        opt = s["modelPicker"]["options"][0]
+        assert opt["model"] == canonical
+        assert opt.get("behavesAs") == behaves_as
+' "$NL_CLAUDE"
+
+check "nl-claude: refuses Chat-only short aliases (atarray, pixcuit) positionally and via --model" \
+  python3 -c '
+import subprocess, sys
+nl_claude = sys.argv[1]
+for alias, canonical in [("atarray", "atarray-scientist-v2"), ("pixcuit", "pixcuit-1")]:
+    for argv in ([nl_claude, alias], [nl_claude, "--model", alias]):
+        p = subprocess.run(argv, capture_output=True, text=True)
+        assert p.returncode == 2, (argv, p.returncode)
+        assert canonical in p.stderr and "nl-ask" in p.stderr, (argv, p.stderr)
+' "$NL_CLAUDE"
+
+out=$("$NL_CLAUDE" --list)
+check "nl-claude: --list shows short aliases" \
+  bash -c 'grep -q "\[alias: deepseek\]" <<<"$1" && grep -q "\[alias: kimi\]" <<<"$1" && grep -q "\[alias: inkling\]" <<<"$1" && grep -q "\[alias: opus\]" <<<"$1" && grep -q "\[alias: sol\]" <<<"$1"' _ "$out"
+
 # Real exec test with fake claude binary: verify personal ANTHROPIC_API_KEY/AUTH_TOKEN/cloud flags are stripped
 cat >"$T/fake-claude" <<'EOF'
 #!/usr/bin/env python3
@@ -645,6 +684,44 @@ out=$("$NL_CODEX" --dry-run gpt-6.1-sol exec "ping")
 check "nl-codex: gpt-6.1-sol preserves 500k context window" \
   python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model_context_window=500000" in cmd' "$out"
 
+check "nl-codex: resolves short aliases (deepseek, kimi, inkling, opus, sol) positionally and via --model" \
+  python3 -c '
+import json, subprocess, sys
+nl_codex = sys.argv[1]
+cases = [
+    ("deepseek", "deepseek-v4.1-flash", 131072, 100000),
+    ("kimi", "kimi-k3.1-pro", 262144, 210000),
+    ("inkling", "inkling-2-mini", 131072, 100000),
+    ("opus", "claude-opus-5-5", 200000, 165000),
+    ("sol", "gpt-6.1-sol", 500000, None),
+]
+for alias, canonical, ctx, compact in cases:
+    for argv in ([nl_codex, "--dry-run", alias, "exec", "ping"], [nl_codex, "--dry-run", "--model", alias, "exec", "ping"]):
+        cmd = json.loads(subprocess.check_output(argv, text=True))["command"]
+        assert f"model=\"{canonical}\"" in cmd, (argv, cmd)
+        assert f"model_context_window={ctx}" in cmd, (argv, cmd)
+        if compact is None:
+            assert not any(c.startswith("model_auto_compact_token_limit=") for c in cmd), (argv, cmd)
+        else:
+            assert f"model_auto_compact_token_limit={compact}" in cmd, (argv, cmd)
+        assert cmd[-2:] == ["exec", "ping"]
+' "$NL_CODEX"
+
+check "nl-codex: refuses Chat-only short aliases (atarray, pixcuit) positionally and via --model" \
+  python3 -c '
+import subprocess, sys
+nl_codex = sys.argv[1]
+for alias, canonical in [("atarray", "atarray-scientist-v2"), ("pixcuit", "pixcuit-1")]:
+    for argv in ([nl_codex, alias], [nl_codex, "--model", alias]):
+        p = subprocess.run(argv, capture_output=True, text=True)
+        assert p.returncode == 2, (argv, p.returncode)
+        assert canonical in p.stderr and "nl-ask" in p.stderr, (argv, p.stderr)
+' "$NL_CODEX"
+
+out=$("$NL_CODEX" --list)
+check "nl-codex: --list shows short aliases" \
+  bash -c 'grep -q "\[alias: deepseek\]" <<<"$1" && grep -q "\[alias: kimi\]" <<<"$1" && grep -q "\[alias: inkling\]" <<<"$1" && grep -q "\[alias: opus\]" <<<"$1" && grep -q "\[alias: sol\]" <<<"$1"' _ "$out"
+
 out=$("$NL_CODEX" --dry-run exec "default model")
 check "nl-codex: bare subcommand defaults to glm (262144 ctx)" \
   python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"glm\"" in cmd and "model_context_window=262144" in cmd and cmd[-2:]==["exec","default model"]' "$out"
@@ -701,6 +778,25 @@ check "nl-ask: 429 reports daily cap and Retry-After" bash -c 'test "$1" -ne 0 &
 
 NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m capped-site "hi" >/dev/null 2>"$T/err"
 check "nl-ask: 503 reports site cap / nl-status hint" bash -c 'test "$1" -ne 0 && grep -q "nl-status" "$2"' _ "$?" "$T/err"
+
+check "nl-ask: resolves short aliases (deepseek, kimi, inkling, atarray, pixcuit, opus, sol)" \
+  python3 -c '
+import os, subprocess, sys
+nl_ask, url = sys.argv[1], sys.argv[2]
+env = dict(os.environ, NONLOCALLY_API_URL=url)
+cases = [
+    ("deepseek", "deepseek-v4.1-flash"),
+    ("kimi", "kimi-k3.1-pro"),
+    ("inkling", "inkling-2-mini"),
+    ("atarray", "atarray-scientist-v2"),
+    ("pixcuit", "pixcuit-1"),
+    ("opus", "claude-opus-5-5"),
+    ("sol", "gpt-6.1-sol"),
+]
+for alias, canonical in cases:
+    out = subprocess.check_output([nl_ask, "-m", alias, "ping"], env=env, text=True).strip()
+    assert out == f"ECHO[{canonical}]: ping", (alias, out)
+' "$NL_ASK" "$MOCK_API_URL"
 
 # ── nl-bus: bus.nonlocally.org / COM8 /v1 CLI ────────────────────────────────────────────────
 
