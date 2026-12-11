@@ -18,8 +18,8 @@ https://docs.nonlocally.org/models/ and https://docs.nonlocally.org/connect-codi
 | `kimi-k3.1-pro` | `kimi` | Kimi K3.1 Pro | OpenRouter ZDR | No | 262k | Heavy coding & long-context architecture (text-only) |
 | `inkling-2-mini` | `inkling` | Inkling 2 Mini | OpenRouter ZDR | Yes | 131k | Lightweight reasoning, tool calling, vision |
 | `atarray-scientist-v2` | `atarray` | AtArray 4 | Self-hosted (AICR) | Yes | 65k | Neutral-atom array physics specialist + vision (Chat Completions only — use `nl-ask`) |
-| `pixcuit-1` | `pixcuit` | PixCuit-1 | Self-hosted (AICR) | No | 65k | Photonic integrated circuit specialist (Chat Completions only — use `nl-ask`) |
-| `ergo` | `ergo` | Amazon Ergo | Self-hosted (Engaging) | No | 262k | Fast self-hosted 8xB200 coding & reasoning, text-only (Chat Completions only — use `nl-ask`) |
+| `pixcuit-1` | `pixcuit` | PixCuit-1 | Self-hosted (AICR) | Yes | 32k | Photonic integrated circuit specialist + vision (Chat Completions only — use `nl-ask`) |
+| `ergo` | `ergo` | Amazon Ergo | Self-hosted (Engaging) | No | 262k | Fast self-hosted 8xB200 coding & reasoning, Claude Code / Codex loops (text-only) |
 | `claude-opus-5-5` | `opus` | Claude Opus 5.5 | Direct (Anthropic) | Yes | 200k | Frontier coding & writing (when granted on key) |
 | `gpt-6.1-sol` | `sol` | ChatGPT Sol 6.1 | Direct (OpenAI) | Yes | 500k | Frontier reasoning & vision (when granted on key) |
 
@@ -65,6 +65,7 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 # Interactive session for the user (short aliases or full IDs both work)
 <skill base directory>/scripts/nl-claude glm
 <skill base directory>/scripts/nl-claude deepseek
+<skill base directory>/scripts/nl-claude ergo
 
 # Headless delegated worker from inside an active session
 <skill base directory>/scripts/nl-claude kimi -p "Audit src/auth.py for edge cases"
@@ -79,15 +80,16 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
   `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, default Opus/Sonnet/Haiku/subagent models,
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `CLAUDE_CODE_AUTO_MODE_SERVER=0`,
   `CLAUDE_CODE_AUTO_COMPACT_WINDOW=114000` for 131k models (`deepseek-v4.1-flash`,
-  `inkling-2-mini`), `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`64000` for `deepseek-v4.1-flash`; `32000`
-  for `kimi-k3.1-pro`, `inkling-2-mini`, `claude-opus-5-5`, `gpt-6.1-sol`), `effortLevel` (default
+  `inkling-2-mini`), `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (`128000` for `claude-opus-5-5`; `64000` for
+  `deepseek-v4.1-flash`; `32000` for `kimi-k3.1-pro`, `inkling-2-mini`, `ergo`, `gpt-6.1-sol`),
+  `effortLevel` (default
   `"medium"`, overridable via `--effort` or `CLAUDE_CODE_EFFORT_LEVEL`; omitted when
   `CLAUDE_CODE_EFFORT_LEVEL=auto`), and `modelPicker` (`replaceBuiltInOptions: true`), while
   blanking `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Bedrock/Vertex/Foundry/Mantle/AWS flags
   so personal settings never override the Nonlocally endpoint or leak personal credentials.
 - Loads the `nlm_` key on demand via `apiKeyHelper` from `~/.config/nonlocally/api-key` (never
   written into the settings file, CLI arguments, or child environment).
-- `atarray-scientist-v2`, `pixcuit-1`, and `ergo` are served on Chat Completions only (`nl-claude`
+- `atarray-scientist-v2` and `pixcuit-1` are served on Chat Completions only (`nl-claude`
   and `nl-codex` refuse them and point to `nl-ask`).
 - Server-side Anthropic web search is not supported (`400 Only caller-executed tools are supported`);
   use WebFetch or `curl` inside delegated sessions.
@@ -98,6 +100,7 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 # Interactive session for the user (short aliases or full IDs both work)
 <skill base directory>/scripts/nl-codex glm
 <skill base directory>/scripts/nl-codex deepseek
+<skill base directory>/scripts/nl-codex ergo
 
 # Headless delegated worker
 <skill base directory>/scripts/nl-codex glm exec --skip-git-repo-check "Reply PONG"

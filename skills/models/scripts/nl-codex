@@ -49,6 +49,12 @@ MODELS: dict[str, dict[str, Any]] = {
         "auto_compact_limit": 100000,
         "default_effort": "medium",
     },
+    "ergo": {
+        "label": "Amazon Ergo",
+        "context_window": 262144,
+        "auto_compact_limit": 210000,
+        "default_effort": "medium",
+    },
     "claude-opus-5-5": {
         "label": "Claude Opus 5.5",
         "context_window": 200000,
@@ -63,7 +69,7 @@ MODELS: dict[str, dict[str, Any]] = {
     },
 }
 
-CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2", "pixcuit-1", "ergo"})
+CHAT_ONLY_MODELS = frozenset({"atarray-scientist-v2", "pixcuit-1"})
 MODEL_ALIASES: dict[str, str] = {
     "deepseek": "deepseek-v4.1-flash",
     "kimi": "kimi-k3.1-pro",
