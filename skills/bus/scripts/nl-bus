@@ -60,6 +60,7 @@ AGENT_ID_RE = re.compile(r"a_[0-9a-f]{32}")
 MAILBOX_AGENT_ID_RE = re.compile(r"^a_[A-Za-z0-9_-]{8,64}$")
 HUB_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 CLIENT_MSG_ID_RE = re.compile(r"m_[0-9a-f]{32}")
+CONVERSATION_ID_RE = re.compile(r"c_(?:legacy_m_)?[0-9a-f]{32}")
 BUS_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 RESEARCH_ID_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
@@ -2794,6 +2795,55 @@ def _resolve_send_bus(explicit_bus: str | None, sess: dict[str, Any] | None) -> 
     )
 
 
+def _matches_reply(
+    sent: dict[str, Any],
+    env: dict[str, Any],
+    *,
+    sender_id: str,
+    bus_name: str,
+    mailbox_hub: str | None = None,
+    com8_owned: bool = False,
+) -> bool:
+    """Match a direct answer to the broker's send result, including name resolution."""
+    target = sent.get("target")
+    parent = sent.get("id")
+    conversation = sent.get("conversation_id")
+    mid = env.get("msg_id" if mailbox_hub is not None else "id")
+    for value, pattern in (
+        (sender_id, AGENT_ID_RE), (target, AGENT_ID_RE), (parent, CLIENT_MSG_ID_RE),
+        (mid, CLIENT_MSG_ID_RE), (conversation, CONVERSATION_ID_RE),
+    ):
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            return False
+
+    sender = env.get("sender")
+    if not isinstance(sender, dict) or sender.get("id") != target:
+        return False
+    if mid == parent or env.get("bus") != bus_name or env.get("conversation_id") != conversation:
+        return False
+    if sent.get("in_reply_to") is not None:
+        return False
+
+    recipient = env.get("target")
+    if mailbox_hub is not None:
+        if env.get("hub") != mailbox_hub or env.get("agent_id") != sender_id or env.get("kind") != "dm":
+            return False
+        # COM8 routes by exact target, then stores that ID as agent_id.
+        if com8_owned and "target" not in env:
+            recipient = env["agent_id"]
+    if recipient != sender_id:
+        return False
+
+    # The broker owns these fields. In particular True == 1 in Python.
+    if "correlation_version" not in sent and "correlation_version" not in env:
+        return "in_reply_to" not in env or env["in_reply_to"] == parent
+    for record in (sent, env):
+        version = record.get("correlation_version")
+        if type(version) is not int or version != 1:
+            return False
+    return env.get("in_reply_to") == parent
+
+
 def _cmd_send(args: argparse.Namespace) -> int:
     raw_argv = list(getattr(args, "_raw_argv", None) or [])
     if args.to and "--" in raw_argv and args.target is not None:
@@ -2950,7 +3000,6 @@ def _cmd_send(args: argparse.Namespace) -> int:
             "send",
             {"id": client_msg_id, "sender": args.sender, "target": target, "bus": bus_name, "message": message},
         )
-        conv_id = sent.get("conversation_id")
         sent_id = sent.get("id")
         use_v11 = _supports_v11(hdrs) or bool(sess.get("protocol_1_1") if sess else False)
         deadline = time.monotonic() + wait_sec
@@ -2999,15 +3048,10 @@ def _cmd_send(args: argparse.Namespace) -> int:
                 raise
 
             accepted = _filter_polled_envelopes(conn, args.sender, msgs, allow_patterns)
-            for idx, env in enumerate(accepted):
+            for env in accepted:
                 mid = env.get("id")
-                reply_ref = env.get("in_reply_to")
-                is_reply = (
-                    env.get("conversation_id") == conv_id
-                    and mid != sent_id
-                    and (reply_ref is None or reply_ref == sent_id)
-                )
-                if is_reply:
+                if _matches_reply(sent, env, sender_id=args.sender, bus_name=bus_name):
+                    pending_others.pop(mid, None)
                     out = {
                         "ok": True,
                         "hub": conn["url"],
@@ -4855,18 +4899,21 @@ def _mailbox_append_envelopes(
                 "received_at": time.time(),
                 "kind": "dm",
                 "msg_id": mid,
-                "bus": str(env.get("bus") or meta_bus),
+                "bus": env.get("bus") if isinstance(env.get("bus"), str) else "",
                 "hub": norm_hub,
                 "agent_id": agent_id,
-                "conversation_id": str(env.get("conversation_id") or ""),
+                "target": env.get("target"),
+                "conversation_id": env.get("conversation_id") if isinstance(env.get("conversation_id"), str) else "",
                 "sender": sender,
                 "message": str(env.get("message") or ""),
                 "verified_user": verified_user,
                 "verified_device_id": verified_device_id,
                 "is_event_guest": is_guest,
             }
-            if isinstance(env.get("in_reply_to"), str) and env["in_reply_to"]:
-                row["in_reply_to"] = env["in_reply_to"]
+            # Absence, explicit null and malformed values have different correlation semantics.
+            for key in ("correlation_version", "in_reply_to"):
+                if key in env:
+                    row[key] = env[key]
             encoded = (json.dumps(row, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
             lines_to_write.append(encoded)
             if mid:
@@ -5338,7 +5385,6 @@ def _send_wait_via_mailbox(
             "send",
             {"id": client_msg_id, "sender": sender_id, "target": target, "bus": bus_name, "message": message},
         )
-        conv_id = sent.get("conversation_id")
         sent_id = sent.get("id")
         deadline = time.monotonic() + wait_sec
         last_sig: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None = None
@@ -5352,15 +5398,12 @@ def _send_wait_via_mailbox(
                 if snap["meta"].get("retired") is True:
                     raise BusCliError(f"mailbox {sender_id} is retired", code="retired")
                 unread = snap["unread"]
+                com8_owned = snap["meta"].get("owner") == "com8" and snap["meta"].get("hub") == norm_hub
                 for idx, row in enumerate(unread):
-                    mid = row.get("msg_id")
-                    reply_ref = row.get("in_reply_to")
-                    is_reply = (
-                        row.get("conversation_id") == conv_id
-                        and mid != sent_id
-                        and (reply_ref is None or reply_ref == sent_id)
-                    )
-                    if is_reply:
+                    if _matches_reply(
+                        sent, row, sender_id=sender_id, bus_name=bus_name,
+                        mailbox_hub=norm_hub, com8_owned=com8_owned,
+                    ):
                         other_envs = [dict(r, id=r.get("msg_id")) for r in unread[:idx]]
                         reply_env = dict(row, id=row.get("msg_id"))
                         reply_seq = int(row["seq"])
@@ -7213,7 +7256,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_snd.add_argument("--bus", help="Bus name (inferred from --from session if omitted; never defaults to general)")
     p_snd.add_argument("--from", dest="sender", help="Sender agent ID (required for direct/Antigravity agents)")
     p_snd.add_argument("--id", help="Optional idempotency message ID (m_<32hex>, single target only)")
-    p_snd.add_argument("--wait", type=float, default=0.0, help="Wait up to N seconds for a reply in the same conversation")
+    p_snd.add_argument("--wait", type=float, default=0.0, help="Wait up to N seconds for a direct reply from the resolved recipient")
     p_snd.add_argument("--hub", help="Target hub origin or 'local'")
     p_snd.add_argument("--json", action="store_true", help="Print JSON output (place before --)")
     _add_message_input_args(p_snd)
