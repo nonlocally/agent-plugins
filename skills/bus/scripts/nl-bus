@@ -1697,7 +1697,22 @@ def _read_message_input(
             code="invalid_argument",
         )
 
-    if use_stdin:
+    frame_bytes = getattr(args, "mcp_message_bytes", None)
+    if use_stdin and frame_bytes is not None:
+        # MCP leaves stdin open for the post-flush acknowledgement. Consume only the
+        # UTF-8 body here, so even a multiline message ending in "ok" stays data.
+        if frame_bytes <= 0:
+            raise BusCliError(f"{label} cannot be empty", code="invalid_argument")
+        if frame_bytes > max_bytes:
+            raise BusCliError(f"{label} exceeds maximum size of {max_bytes} bytes", code="message_too_large")
+        raw = sys.stdin.buffer.read(frame_bytes)
+        if len(raw) != frame_bytes:
+            raise BusCliError("incomplete MCP message", code="invalid_argument")
+        try:
+            msg = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise BusCliError(f"{label} must be valid UTF-8", code="invalid_argument") from None
+    elif use_stdin:
         msg = _read_bounded_text_from_file("-", max_bytes, label)
     elif file_arg is not None:
         msg = _read_bounded_text_from_file(str(file_arg), max_bytes, label)
@@ -2844,6 +2859,30 @@ def _matches_reply(
     return env.get("in_reply_to") == parent
 
 
+def _print_send_wait(out: dict[str, Any], *, as_json: bool, ack_on_stdin: bool) -> int:
+    """Only authorize delivery after the CLI or its MCP caller has flushed every message."""
+    others = out.get("other_messages", [])
+    reply = out.get("reply")
+    try:
+        if ack_on_stdin:
+            print(json.dumps(out, separators=(",", ":")))
+        elif as_json:
+            _print_json(out)
+        else:
+            for other in others:
+                _print_envelope("MESSAGE", other)
+            if reply:
+                _print_envelope("REPLY", reply)
+            else:
+                print(out["error"], file=sys.stderr)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        return 141
+    if ack_on_stdin and (others or reply) and not _wait_for_stdin_ok():
+        return 1
+    return 0
+
+
 def _cmd_send(args: argparse.Namespace) -> int:
     raw_argv = list(getattr(args, "_raw_argv", None) or [])
     if args.to and "--" in raw_argv and args.target is not None:
@@ -2852,6 +2891,11 @@ def _cmd_send(args: argparse.Namespace) -> int:
             args.message = after_dash
             args.target = None
     targets = _collect_send_targets(args.target, args.to)
+    ack_on_stdin = args.mcp_message_bytes is not None
+    if not math.isfinite(args.wait) or args.wait < 0:
+        raise BusCliError("--wait must be a non-negative number", code="invalid_argument")
+    if ack_on_stdin and not (args.stdin and args.json and args.wait > 0):
+        raise BusCliError("MCP framing requires --stdin, --json and --wait", code="invalid_argument")
     message = _read_message_input(args)
 
     if not args.sender and _native_com8_session():
@@ -2977,6 +3021,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
                 client_msg_id=client_msg_id,
                 wait_sec=wait_sec,
                 as_json=bool(args.json),
+                ack_on_stdin=ack_on_stdin,
             )
         raise BusCliError(
             f"agent {args.sender} is managed by com8 bus worker; send without --wait so com8 delivers the reply",
@@ -3059,16 +3104,9 @@ def _cmd_send(args: argparse.Namespace) -> int:
                         "reply": env,
                         **({"other_messages": list(pending_others.values())} if pending_others else {}),
                     }
-                    try:
-                        if args.json:
-                            _print_json(out)
-                        else:
-                            for other in pending_others.values():
-                                _print_envelope("MESSAGE", other)
-                            _print_envelope("REPLY", env)
-                        sys.stdout.flush()
-                    except BrokenPipeError:
-                        return 141
+                    rc = _print_send_wait(out, as_json=args.json, ack_on_stdin=ack_on_stdin)
+                    if rc:
+                        return rc
                     _ack_after_print(conn, args.sender, [*pending_others.values(), env])
                     return 0
                 pending_others[str(mid) if isinstance(mid, str) else f"_{len(pending_others)}"] = env
@@ -3078,26 +3116,19 @@ def _cmd_send(args: argparse.Namespace) -> int:
                 if sleep_for > 0:
                     time.sleep(sleep_for)
 
-    out = {
-        "ok": False,
-        "error": f"message {sent_id} was queued, but no reply arrived within {int(wait_sec)}s",
-        "timed_out": True,
-        "hub": conn["url"],
-        "sent": sent,
-        **({"other_messages": list(pending_others.values())} if pending_others else {}),
-    }
-    try:
-        if args.json:
-            _print_json(out)
-        else:
-            for other in pending_others.values():
-                _print_envelope("MESSAGE", other)
-            print(out["error"], file=sys.stderr)
-        sys.stdout.flush()
-    except BrokenPipeError:
-        return 141
-    _ack_after_print(conn, args.sender, list(pending_others.values()))
-    return 2
+        out = {
+            "ok": False,
+            "error": f"message {sent_id} was queued, but no reply arrived within {int(wait_sec)}s",
+            "timed_out": True,
+            "hub": conn["url"],
+            "sent": sent,
+            **({"other_messages": list(pending_others.values())} if pending_others else {}),
+        }
+        rc = _print_send_wait(out, as_json=args.json, ack_on_stdin=ack_on_stdin)
+        if rc:
+            return rc
+        _ack_after_print(conn, args.sender, list(pending_others.values()))
+        return 2
 
 
 def _cmd_reply(args: argparse.Namespace) -> int:
@@ -5376,6 +5407,7 @@ def _send_wait_via_mailbox(
     client_msg_id: str,
     wait_sec: float,
     as_json: bool,
+    ack_on_stdin: bool = False,
 ) -> int:
     mdir, norm_hub, hhash = _mailbox_dir(conn["url"], sender_id, create=True)
     with _wait_lock(mdir, norm_hub, sender_id, takeover=False), _stop_on_sigterm():
@@ -5414,16 +5446,9 @@ def _send_wait_via_mailbox(
                             "reply": reply_env,
                             **({"other_messages": other_envs} if other_envs else {}),
                         }
-                        try:
-                            if as_json:
-                                _print_json(out)
-                            else:
-                                for other in other_envs:
-                                    _print_envelope("MESSAGE", other)
-                                _print_envelope("REPLY", reply_env)
-                            sys.stdout.flush()
-                        except BrokenPipeError:
-                            return 141
+                        rc = _print_send_wait(out, as_json=as_json, ack_on_stdin=ack_on_stdin)
+                        if rc:
+                            return rc
                         _mailbox_ack(mdir, through=reply_seq)
                         return 0
             rem = deadline - time.monotonic()
@@ -5438,11 +5463,7 @@ def _send_wait_via_mailbox(
         "hub": conn["url"],
         "sent": sent,
     }
-    if as_json:
-        _print_json(out)
-    else:
-        print(out["error"], file=sys.stderr)
-    return 2
+    return _print_send_wait(out, as_json=as_json, ack_on_stdin=ack_on_stdin) or 2
 
 
 def _probe_flock(lock_path: Path) -> tuple[bool, int | None]:
@@ -7257,6 +7278,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_snd.add_argument("--from", dest="sender", help="Sender agent ID (required for direct/Antigravity agents)")
     p_snd.add_argument("--id", help="Optional idempotency message ID (m_<32hex>, single target only)")
     p_snd.add_argument("--wait", type=float, default=0.0, help="Wait up to N seconds for a direct reply from the resolved recipient")
+    p_snd.add_argument("--mcp-message-bytes", type=int, help=argparse.SUPPRESS)
     p_snd.add_argument("--hub", help="Target hub origin or 'local'")
     p_snd.add_argument("--json", action="store_true", help="Print JSON output (place before --)")
     _add_message_input_args(p_snd)
@@ -7558,6 +7580,7 @@ def main(argv: list[str] | None = None) -> int:
         err_payload = {"ok": False, "error": str(exc), "code": exc.code, **exc.extra}
         compact_err = (
             getattr(args, "jsonl", False)
+            or getattr(args, "mcp_message_bytes", None) is not None
             or (getattr(args, "command", None) in ("watch", "login", "enroll") and getattr(args, "json", False))
             or (
                 getattr(args, "command", None) == "wait"

@@ -1,11 +1,17 @@
 """Offline send --wait checks for direct, nl-bus and COM8 mailbox delivery."""
 from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import select
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -158,6 +164,146 @@ class ReplyTests(unittest.TestCase):
         self.assertNotIn("reply", direct)
         self.assertEqual(direct["other_messages"], [stray])
         self.assertEqual(ack.call_args.args[-1], [stray])
+
+
+MCP = runpy.run_path(str(ROOT / "scripts/bus-mcp"))
+BODY = "What is the phase at π/2?\nok\n"
+
+
+class SendFlushTests(unittest.TestCase):
+    """Run the MCP tool and its actual CLI subprocess against a loopback fixture."""
+
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        env = patch.dict(os.environ, {"COMM_STATE": state.name, "HOME": state.name, "NO_PROXY": "*"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.events = []
+        self.messages = [ANSWER]
+        events, messages = self.events, self.messages
+
+        class Hub(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                events.append(request)
+                response = {"ok": True}
+                if request["op"] == "send":
+                    response.update(SENT)
+                elif request["op"] == "poll_device":
+                    response["messages"] = messages
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(response).encode())
+
+        with patch("socket.getfqdn", return_value="localhost"):
+            server = HTTPServer(("127.0.0.1", 0), Hub)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.hub = f"http://127.0.0.1:{server.server_port}"
+        bdir = CLI["_bus_dir"](create=True)
+        CLI["_write_private_json"](bdir / "client.json", {
+            "default": self.hub, "connections": {self.hub: {"token": "local-fixture"}},
+        })
+
+        self.params = {"name": "bus_send", "arguments": {
+            "from": LOCAL, "to": "peer", "hub": self.hub, "bus": "lab",
+            "id": PARENT, "wait": 0.1, "message": BODY,
+        }}
+
+    def send(self, mode):
+        state = MCP["_RequestState"](3)
+        events = self.events
+
+        class Sink(io.BytesIO):
+            def flush(self):
+                events.append({"op": "flush"})
+                if mode == "broken":
+                    raise BrokenPipeError
+                if mode == "cancel":
+                    state.cancelled.set()
+
+        sink = Sink()
+        with redirect_stdout(Mock(buffer=sink)):
+            MCP["_handle_tool_call"](3, self.params, state)
+        rpc = json.loads(sink.getvalue())
+        self.assertEqual(rpc["id"], 3)
+        return json.loads(rpc["result"]["content"][0]["text"])
+
+    def test_message_limit_is_in_utf8_bytes(self):
+        self.params["arguments"]["message"] = "π" * 16384
+        self.assertEqual(self.send("ok")["reply"]["id"], CHILD)
+        self.assertEqual(self.events[0]["message"], self.params["arguments"]["message"])
+        self.events.clear()
+        self.params["arguments"]["message"] += "!"
+        self.assertEqual(self.send("ok")["code"], "message_too_large")
+        self.assertEqual([e["op"] for e in self.events], ["flush"])
+
+    def test_pipe_failure_cancellation_then_direct_retry(self):
+        for mode in ("broken", "cancel", "ok"):
+            self.events.clear()
+            result = self.send(mode)
+            self.assertEqual(result["reply"]["id"], CHILD)
+            send = next(e for e in self.events if e["op"] == "send")
+            self.assertEqual(send["message"], BODY)
+            self.assertEqual(send["id"], PARENT)
+            self.assertNotIn("correlation_version", send)
+            ops = [e["op"] for e in self.events if e["op"] in ("flush", "ack")]
+            self.assertEqual(ops, ["flush", "ack"] if mode == "ok" else ["flush"])
+
+    def test_mcp_process_closed_stdout_and_retry(self):
+        cmd = [sys.executable, "-B", str(ROOT / "scripts/bus-mcp")]
+        rpc = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": self.params}
+        lock = CLI["_consumer_lock_path"](self.hub, LOCAL)
+        for broken in (True, False):
+            self.events.clear()
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL) as proc:
+                if broken:
+                    proc.stdout.close()
+                proc.stdin.write((json.dumps(rpc) + "\n").encode())
+                proc.stdin.flush()
+                if not broken:
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                    result = json.loads(proc.stdout.readline())["result"]
+                    self.assertEqual(json.loads(result["content"][0]["text"])["reply"]["id"], CHILD)
+                until = time.monotonic() + 5
+                while time.monotonic() < until:
+                    if any(e["op"] == "poll_device" for e in self.events) and not CLI["_probe_flock"](lock)[0]:
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("send did not poll and release its lock")
+                self.assertEqual([e["id"] for e in self.events if e["op"] == "ack"],
+                                 [] if broken else [CHILD])
+                proc.stdin.close()
+                proc.wait(timeout=5)
+
+    def test_mailbox_retry_after_closed_pipe(self):
+        CLI["_mailbox_append_envelopes"](self.hub, LOCAL, [ANSWER], fallback_meta={"bus": "lab"})
+        mdir, _, hhash = CLI["_mailbox_dir"](self.hub, LOCAL)
+        CLI["_save_daemon_registration"]({"agent_id": LOCAL, "hub_hash": hhash})
+        for mode in ("broken", "cancel", "ok"):
+            result = self.send(mode)
+            self.assertEqual(result["reply"]["id"], CHILD)
+            self.assertEqual(CLI["_read_cursor"](mdir), int(mode == "ok"))
+        self.assertFalse(any(e["op"] in ("poll_device", "ack") for e in self.events))
+
+    def test_timeout_ack_only_after_unrelated_mail_was_printed(self):
+        self.messages[:] = [without(ANSWER, "in_reply_to")]
+        for mode in ("broken", "ok"):
+            self.events.clear()
+            result = self.send(mode)
+            self.assertTrue(result["timed_out"])
+            self.assertNotIn("reply", result)
+            self.assertEqual(result["other_messages"], self.messages)
+            ops = [e["op"] for e in self.events if e["op"] in ("flush", "ack")]
+            self.assertEqual(ops, ["flush", "ack"] if mode == "ok" else ["flush"])
 
 
 if __name__ == "__main__":
