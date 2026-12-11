@@ -3666,6 +3666,8 @@ last_compute() { tail -1 "$MOCK_COMPUTE_LOG" | python3 -c "import json,sys; r=js
 
 # 3. nlprop-api tests
 fresh_home
+check "nlprop-api: login, origin and profile parity plus single-job lookup beyond ps" \
+  python3 -IB "$ROOT/tests/test_compute_config.py"
 out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
 check "nlprop-api: missing key file fails and points to propagator.nonlocally.org" \
   bash -c 'test "$1" -ne 0 && grep -q "propagator.nonlocally.org" "$2"' _ "$?" "$T/err"

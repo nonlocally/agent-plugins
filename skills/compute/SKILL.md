@@ -69,7 +69,7 @@ Never ask the user to paste an `nlprop_...` API key into chat. Never print, echo
    - To rotate an existing key, pass `--replace`: `pbpaste | <skill base directory>/scripts/save-compute-key --replace`
    - Verify with `nlprop whoami` (or `<skill base directory>/scripts/nlprop-api GET /v1/whoami`) without echoing the key.
 
-4. Or authenticate & verify in one step using the bundled `nlprop` CLI (interactive hidden prompt or `--key-stdin` — never pass a key as a CLI argument):
+3. Alternatively, authenticate and verify in one step using the bundled `nlprop` CLI. Use the hidden prompt or `--key-stdin` and keep the key out of command arguments.
 
    ```sh
    nlprop login --url https://propagator.nonlocally.org
@@ -77,7 +77,10 @@ Never ask the user to paste an `nlprop_...` API key into chat. Never print, echo
    nlprop whoami
    ```
 
-   `nlprop` reads credentials from `NLPROP_API_KEY`, `~/.config/nonlocally/propagator-key` (or `$XDG_CONFIG_HOME/nonlocally/propagator-key`), or `~/.config/nlprop/config.json`.
+   Both clients use `NLPROP_API_KEY` when set. A normal login saves the key and control-plane URL in
+   `nonlocally/propagator-key` and `nonlocally/propagator-url` under `$XDG_CONFIG_HOME` or `~/.config`.
+   They also read the older `nlprop/config.json` in that directory. If you set `NLPROP_CONFIG_PATH`,
+   login writes a JSON profile there and both clients prefer it. Keep that variable set for later calls.
 
    When targeting an IAM-authenticated Cloud Run endpoint directly, export `PROP_SERVERLESS_ID_TOKEN` in the shell (never commit or print it); both `nlprop` and `nlprop-api` send it via `X-Serverless-Authorization` on same-origin control-plane requests only (never to GCS signed blob URLs).
 
@@ -145,14 +148,24 @@ nlprop submit \
 ```sh
 nlprop whoami
 nlprop ps --state running
+nlprop-api GET "/v1/jobs/$job_id"
 nlprop logs -f <job_id>
 nlprop pull <job_id> --out-dir ./outputs/<job_id>
 nlprop cancel <job_id>
 ```
 
+For one job, set `job_id` to the ID returned by submission and query its endpoint directly.
+`nlprop ps` lists 20 jobs by default and accepts `--limit` up to 200. A missing entry on that page
+does not establish whether the job finished.
+
 ## Thin REST Fallback: `nlprop-api`
 
-For direct `/v1/*` REST calls (or shell pipelines without Python), use `<skill base directory>/scripts/nlprop-api` (or `nlprop-api` on `PATH`). It reads `~/.config/nonlocally/propagator-key` (or `$XDG_CONFIG_HOME/nonlocally/propagator-key`) and passes the `Authorization` header to `curl` via `-K -` on stdin so the key never appears in process listings (`ps`).
+Use `<skill base directory>/scripts/nlprop-api` or `nlprop-api` on `PATH`. It sends the authentication
+headers to `curl` via `-K -` on stdin. A saved key with a recorded origin stays bound to that origin.
+To change servers, log in for the new URL or supply its key through `NLPROP_API_KEY`.
+Set only one URL override. If both are present, `nlprop-api` prefers `PROPAGATOR_URL` and `nlprop`
+prefers `NLPROP_URL`. JSON profiles require Python 3 and the bundled CLI. The standalone shell
+path supports the key and URL files and environment credentials.
 
 ```sh
 nlprop-api GET /v1/whoami

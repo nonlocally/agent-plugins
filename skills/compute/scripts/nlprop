@@ -377,6 +377,7 @@ def resolve_connection(
     url: str | None = None,
     require_auth: bool = True,
     environ: Mapping[str, str] | None = None,
+    protect_saved_origin: bool = False,
 ) -> tuple[str, str | None]:
     """Resolve (base_url, api_key) with precedence: CLI > env > saved files > default URL."""
     env = os.environ if environ is None else environ
@@ -407,6 +408,22 @@ def resolve_connection(
 
     env_key = _strip_key_ws(env.get(ENV_API_KEY, ""))
     raw_key = env_key or file_key or None
+    if protect_saved_origin and not env_key and file_key:
+        # The REST wrapper can call any /v1 path. Do not borrow a credential or
+        # destination from a different profile when one field is missing.
+        if explicit_cfg_env and not legacy_key:
+            raise CliConfigError("NLPROP_CONFIG_PATH has no API key. Run 'nlprop login' for this profile.")
+        bound_url = legacy_url if explicit_cfg_env or not saved_key else saved_url
+        if not bound_url and file_url:
+            raise CliConfigError("Saved key and URL belong to different profiles. Run 'nlprop login'.")
+        if bound_url:
+            bound = urllib.parse.urlsplit(normalize_url(bound_url))
+            target = urllib.parse.urlsplit(normalized_url)
+            if (bound.scheme, bound.netloc.lower()) != (target.scheme, target.netloc.lower()):
+                raise CliConfigError(
+                    "Refusing to use a saved Propagator key on another origin. "
+                    "Run 'nlprop login' for the target or set NLPROP_API_KEY explicitly."
+                )
     if raw_key is not None:
         raw_key = validate_api_key(raw_key)
     elif require_auth:
