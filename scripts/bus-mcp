@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.11.4"
+VERSION = "0.12.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 NL_BUS_PATH = Path(__file__).resolve().parent.parent / "skills" / "bus" / "scripts" / "nl-bus"
 

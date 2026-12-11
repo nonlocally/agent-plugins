@@ -37,7 +37,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.11.4"
+VERSION = "0.12.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_HOSTED_HUB = "https://bus.nonlocally.org"
 MAX_INVITE_BYTES = 8192
