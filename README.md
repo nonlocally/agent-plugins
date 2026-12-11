@@ -9,7 +9,7 @@
 <p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, and Propagator GPU/CPU compute.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.3-111827?style=flat-square" alt="Version: v0.11.3" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.4-111827?style=flat-square" alt="Version: v0.11.4" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
   <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute-10B981?style=flat-square" alt="Skills: models, bus, market, compute" /></a>
@@ -40,13 +40,20 @@
 
 ## Install
 
-Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `save-api-key`, `nl-bus`, `nlprop`, `nlprop-api`, and `save-compute-key` wrappers to `~/.local/bin/`, and walks you through saving your keys:
+Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `save-api-key`, `nl-bus`, `nlprop`, `nlprop-api`, `save-compute-key`, and `nl-update` wrappers to `~/.local/bin/`, and walks you through saving your keys:
 
 ```bash
 curl -fsSL https://market.nonlocally.org/install.sh | sh
 ```
 
-Useful installer flags (append via `| sh -s -- <flags>`): `--claude`, `--codex`, `--agy`, `--no-key`, `--no-api-key`, `--no-market-key`, `--no-compute-key`, `--compute-key`, `--replace-api-key`, `--replace-key`, `--replace-compute-key`, `--api-key-stdin`, `--key-stdin`, `--compute-key-stdin`, `--no-bin`.
+Once installed, update every detected client (`claude`, `codex`, `agy`) and refresh `~/.local/bin/` wrappers in one command without touching saved keys:
+
+```bash
+nl-update          # upgrade all installed clients + shims
+nl-update --check  # read-only check against latest release
+```
+
+Useful installer flags (append via `| sh -s -- <flags>`): `--claude`, `--codex`, `--agy`, `--no-key`, `--no-api-key`, `--no-market-key`, `--no-compute-key`, `--compute-key`, `--replace-api-key`, `--replace-key`, `--replace-compute-key`, `--api-key-stdin`, `--key-stdin`, `--compute-key-stdin`, `--no-bin`, `--shims-only`.
 
 <details>
 <summary>Manual install (Claude Code, Codex, Antigravity)</summary>
@@ -85,6 +92,7 @@ From your terminal (`~/.local/bin/`) or directly via your active agent:
 
 ```bash
 nl-status                                                      # live model status + key access
+nl-update                                                      # upgrade nonlocally across all installed CLIs
 nl-claude glm                                                  # interactive Claude Code on GLM-5.3-Flash
 nl-claude kimi -p "Audit src/auth.py for edge cases"           # delegated headless Claude worker (short alias)
 nl-codex deepseek exec "Draft unit tests"                      # delegated Codex worker on DeepSeek (short alias)

@@ -8,9 +8,14 @@ Supports /model-status/status.json, /v1/models, and /v1/chat/completions.
 from __future__ import annotations
 
 import json
+import pathlib
 import socketserver
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CURRENT_VERSION = json.loads(
+    (pathlib.Path(__file__).resolve().parent.parent / "plugin.json").read_text(encoding="utf-8")
+)["version"]
 
 
 class _LocalServer(ThreadingHTTPServer):
@@ -50,6 +55,25 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         self._log(body)
+
+        if self.path == "/update/newer.json":
+            self._send_json(200, {"name": "nonlocally", "version": "9.9.9"})
+            return
+        if self.path == "/update/current.json":
+            self._send_json(200, {"name": "nonlocally", "version": CURRENT_VERSION})
+            return
+        if self.path == "/update/redirect.json":
+            self._send_json(302, {"error": "redirect"}, extra_headers={"Location": "https://evil.example.com/plugin.json"})
+            return
+        if self.path == "/update/evil-ver.json":
+            self._send_json(200, {"name": "nonlocally", "version": "9.9.9\x1b[31mBOOM"})
+            return
+        if self.path == "/update/oversized.json":
+            self._send_json(200, {"name": "nonlocally", "version": "9.9.9", "pad": "x" * 70000})
+            return
+        if self.path == "/update/error.json":
+            self._send_json(500, {"error": "boom"})
+            return
 
         if self.path == "/model-status/status.json":
             self._send_json(
