@@ -1328,7 +1328,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if op == "snapshot":
-            self._send_json(200, STATE.snapshot())
+            snapshot = STATE.snapshot()
+            if not LEGACY_MODE and body.get("include_research") is True:
+                snapshot["research_version"] = 1
+                for bus in snapshot["buses"]:
+                    if bus["name"] == "research":
+                        bus["research"] = {"direction_id": "optics", "project_id": "lenses"}
+            self._send_json(200, snapshot)
         elif op == "invite":
             self._send_json(
                 200,

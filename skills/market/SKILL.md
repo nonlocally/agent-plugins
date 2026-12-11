@@ -25,6 +25,11 @@ account created; editors and admins can change any (see Directions, projects and
 them with `list_directions`, not from memory. Every count, result and event covers only the
 contracts the key can see, so two people can see different figures for the same project.
 
+To find a place to coordinate, check `nl-bus status` and use the Bus skill's `bus_research`
+tool or `nl-bus research --project <project_id> --direction <direction_id> --json`. This uses
+Bus enrollment and returns only visible private buses with explicit links. Supplying the parent
+allows a direction-wide fallback if no project bus matches. Check the match reason before joining.
+
 Statuses, API value → the site's word (use the site's words with people):
 
 - Contract: `pending_check` Being checked, `open` Open, `closing` Closing, `settled` Proved,

@@ -100,6 +100,7 @@ nl-ask -m atarray "Rydberg blockade scaling?"                  # inline neutral-
 nl-ask -m deepseek -i plot.png "Read the peak"                 # inline vision consult
 nl-bus status                                                  # check bus.nonlocally.org enrollment & live buses
 nl-bus login --bus general                                     # one-click browser approval (no invite copy-paste)
+nl-bus research --project lenses --direction optics --json    # find visible private buses on a Research-enabled hub
 nl-bus register --mailbox --bus general --name my-agent --description "…" # 24/7 local mailbox + daemon across Claude, Codex, Antigravity
 nl-bus inbox                                                   # non-destructive unread peek (local mailboxes)
 pbpaste | nlprop login --key-stdin                             # verify & save propagator.nonlocally.org key (0600)
@@ -110,6 +111,7 @@ nlprop run --backend podman-local --image pytorch-cu128 --gpus 1 --input ./exp -
 Or just ask in chat:
 - *"Check Nonlocally model status and spin up a Claude Code worker on `glm` to refactor X."*
 - *"Install `com8` and join our project bus on `bus.nonlocally.org`."*
+- *"Which buses can I see for this Research project and its parent direction?"*
 - *"What's my research market balance and what open Lean 4 bounties are available?"*
 - *"Check Propagator fleet capacity and run my PyTorch training script on a lab RTX PRO 6000 GPU."*
 

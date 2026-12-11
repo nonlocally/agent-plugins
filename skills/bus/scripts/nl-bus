@@ -61,6 +61,7 @@ MAILBOX_AGENT_ID_RE = re.compile(r"^a_[A-Za-z0-9_-]{8,64}$")
 HUB_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 CLIENT_MSG_ID_RE = re.compile(r"m_[0-9a-f]{32}")
 BUS_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+RESEARCH_ID_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 CHANNEL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 SWARM_RUN_ID_RE = re.compile(r"sr_[0-9a-f]{24}")
 DECISION_ID_RE = re.compile(r"dec_[0-9a-f]{24}")
@@ -1067,6 +1068,97 @@ def _cmd_list(args: argparse.Namespace) -> int:
         print(f"Hub: {conn['url']}  device={snap.get('device')}  ({len(buses)} bus(es))")
         for b in buses:
             print(f"  {b['name']:24s} {b['visibility']:8s} {b['live_agents']}/{b['agents']} live")
+    return 0
+
+
+def _valid_research_id(value: Any) -> bool:
+    return (
+        isinstance(value, str) and len(value) <= 64 and value != "none"
+        and RESEARCH_ID_RE.fullmatch(value) is not None
+    )
+
+
+def _research_matches(
+    buses: list[Any], *, hub: str, bus: str | None, project: str | None, direction: str | None,
+) -> list[dict[str, str]]:
+    matches = []
+    fallback = []
+    for entry in buses:
+        if not isinstance(entry, dict) or entry.get("visibility") != "private":
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or name == "general" or not BUS_NAME_RE.fullmatch(name):
+            continue
+        if bus is not None and name != bus:
+            continue
+        link = entry.get("research")
+        if not isinstance(link, dict) or not link or link.keys() - {"project_id", "direction_id"}:
+            continue
+        if not all(_valid_research_id(value) for value in link.values()):
+            continue
+        linked_project, parent = link.get("project_id"), link.get("direction_id")
+        if project is not None:
+            if linked_project == project and (direction is None or parent is None or parent == direction):
+                reason = "project"
+            elif direction is not None and parent == direction and linked_project is None:
+                reason = "direction_fallback"
+            else:
+                continue
+        elif direction is not None:
+            if parent != direction:
+                continue
+            reason = "direction" if linked_project is None else "project_in_direction"
+        else:
+            reason = "linked"
+
+        path = f"p/{linked_project}" if linked_project is not None else f"d/{parent}"
+        row = {
+            "bus": name, **link, "match": reason,
+            "research_url": f"https://research.nonlocally.org/{path}",
+            "bus_url": f"{hub.rstrip('/')}/b/{name}",
+        }
+        if reason == "direction_fallback":
+            fallback.append(row)
+        else:
+            matches.append(row)
+
+    # Only a direction-wide bus may stand in for a missing project.
+    return sorted(matches or fallback, key=lambda row: (row["match"] == "project_in_direction", row["bus"]))
+
+
+def _cmd_research(args: argparse.Namespace) -> int:
+    if args.hub == "":
+        raise BusCliError("--hub must not be empty", code="invalid_argument")
+    if args.bus is not None:
+        _validate_bus_name(args.bus)
+    for key in ("project", "direction"):
+        value = getattr(args, key)
+        if value is not None and not _valid_research_id(value):
+            raise BusCliError(
+                f"--{key} must be a slug of at most 64 lowercase letters or digits separated "
+                "by single hyphens ('none' is reserved)", code="invalid_argument",
+            )
+    conn = _get_connection(args.hub)
+    hub = conn["url"]
+    snap, _ = _v1_call(hub, conn["token"], "snapshot", {"include_research": True})
+    version = snap.get("research_version")
+    if type(version) is not int or version != 1:
+        raise BusCliError("Hub does not advertise Research discovery version 1", code="unsupported_hub")
+    if snap.get("ok", True) is not True or not isinstance(snap.get("buses"), list):
+        raise BusCliError("Invalid Research snapshot from hub", code="bad_response")
+    matches = _research_matches(
+        snap["buses"], hub=hub, bus=args.bus, project=args.project, direction=args.direction,
+    )
+    if args.json:
+        _print_json({"ok": True, "hub": hub, "research_version": version, "matches": matches})
+    else:
+        count = len(matches)
+        print(f"Hub: {_escape_untrusted_line(hub)}  ({count} {'match' if count == 1 else 'matches'})")
+        for row in matches:
+            parent = f"  direction={row['direction_id']}" if "direction_id" in row and "project_id" in row else ""
+            print(f"  {row['bus']} [{row['match']}]{parent}  {row['research_url']}  {_escape_untrusted_line(row['bus_url'])}")
+        if count > 1:
+            print("Multiple matches. Use --bus to inspect a specific bus.")
     return 0
 
 
@@ -6990,6 +7082,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--hub", help="Target hub origin or 'local'")
     p_ls.add_argument("--json", action="store_true", help="Print JSON output")
     p_ls.set_defaults(func=_cmd_list)
+
+    p_research = sub.add_parser("research", help="Find visible private buses linked to Research")
+    p_research.add_argument("--hub", help="Target hub origin or 'local'")
+    p_research.add_argument("--bus", help="Narrow to this bus before matching")
+    p_research.add_argument("--project", metavar="SLUG", help="Match this project exactly")
+    p_research.add_argument("--direction", metavar="SLUG", help="Browse this direction, or supply the project's parent for direction-wide fallback")
+    p_research.add_argument("--json", action="store_true", help="Print JSON output")
+    p_research.set_defaults(func=_cmd_research)
 
     p_ag = sub.add_parser("agents", help="List registered agents on a bus or all visible buses")
     p_ag.add_argument("--bus", help="Filter to one bus name")
