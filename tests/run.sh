@@ -477,13 +477,13 @@ assert senv["CLAUDE_CODE_USE_ANTHROPIC_AWS"] == ""
 ' "$out" "$API_KEY"
 
 out=$("$NL_CLAUDE" --dry-run claude-opus-5-5)
-check "nl-claude: claude-opus-5-5 caps max_output_tokens at 32000 and omits Sonnet behavesAs" \
+check "nl-claude: claude-opus-5-5 caps max_output_tokens at 128000 and omits Sonnet behavesAs" \
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 s = json.load(open(d["settings_path"]))
-assert d["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
-assert s["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
+assert d["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "128000"
+assert s["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "128000"
 assert "behavesAs" not in s["modelPicker"]["options"][0]
 ' "$out"
 
@@ -513,10 +513,20 @@ check "nl-claude: unrecognized CLAUDE_CODE_EFFORT_LEVEL falls back to model defa
 "$NL_CLAUDE" --dry-run --effort bogus glm >/dev/null 2>&1
 check "nl-claude: explicit invalid --effort exits 2" test $? -eq 2
 
-out=$("$NL_CLAUDE" ergo 2>&1)
-status=$?
-check "nl-claude: refuses Chat-only ergo and points to nl-ask" \
-  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+check "nl-claude: supports self-hosted ergo positionally and via --model with 32k output cap" \
+  python3 -c '
+import json, subprocess, sys
+nl_claude = sys.argv[1]
+for argv in ([nl_claude, "--dry-run", "ergo"], [nl_claude, "--dry-run", "--model", "ergo"]):
+    d = json.loads(subprocess.check_output(argv, text=True))
+    s = json.load(open(d["settings_path"]))
+    assert d["env"]["ANTHROPIC_MODEL"] == "ergo" and s["env"]["ANTHROPIC_MODEL"] == "ergo"
+    assert d["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
+    assert s["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in d["env"]
+    assert d["effort_level"] == "medium" and s["effortLevel"] == "medium"
+    assert s["modelPicker"]["options"][0]["behavesAs"] == "claude-sonnet-4-6"
+' "$NL_CLAUDE"
 
 out=$("$NL_CLAUDE" --dry-run deepseek-v4.1-flash)
 check "nl-claude: deepseek-v4.1-flash enables 114000 auto-compact window in env and --settings" \
@@ -538,7 +548,7 @@ cases = [
     ("deepseek", "deepseek-v4.1-flash", "114000", "64000", "claude-sonnet-4-6"),
     ("kimi", "kimi-k3.1-pro", None, "32000", "claude-sonnet-4-6"),
     ("inkling", "inkling-2-mini", "114000", "32000", "claude-sonnet-4-6"),
-    ("opus", "claude-opus-5-5", None, "32000", None),
+    ("opus", "claude-opus-5-5", None, "128000", None),
     ("sol", "gpt-6.1-sol", None, "32000", "claude-sonnet-4-6"),
 ]
 for alias, canonical, compact, max_out, behaves_as in cases:
@@ -566,8 +576,8 @@ for alias, canonical in [("atarray", "atarray-scientist-v2"), ("pixcuit", "pixcu
 ' "$NL_CLAUDE"
 
 out=$("$NL_CLAUDE" --list)
-check "nl-claude: --list shows short aliases" \
-  bash -c 'grep -q "\[alias: deepseek\]" <<<"$1" && grep -q "\[alias: kimi\]" <<<"$1" && grep -q "\[alias: inkling\]" <<<"$1" && grep -q "\[alias: opus\]" <<<"$1" && grep -q "\[alias: sol\]" <<<"$1"' _ "$out"
+check "nl-claude: --list shows ergo and short aliases" \
+  bash -c 'grep -q "^ergo " <<<"$1" && grep -q "\[alias: deepseek\]" <<<"$1" && grep -q "\[alias: kimi\]" <<<"$1" && grep -q "\[alias: inkling\]" <<<"$1" && grep -q "\[alias: opus\]" <<<"$1" && grep -q "\[alias: sol\]" <<<"$1"' _ "$out"
 
 # Real exec test with fake claude binary: verify personal ANTHROPIC_API_KEY/AUTH_TOKEN/cloud flags are stripped
 cat >"$T/fake-claude" <<'EOF'
@@ -650,10 +660,18 @@ status=$?
 check "nl-claude: refuses Chat-only pixcuit-1 and points to nl-ask" \
   bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
 
-out=$("$NL_CODEX" ergo 2>&1)
-status=$?
-check "nl-codex: refuses Chat-only ergo and points to nl-ask" \
-  bash -c 'test "$1" -eq 2 && grep -q "nl-ask" <<<"$2"' _ "$status" "$out"
+check "nl-codex: supports self-hosted ergo positionally and via --model with 262k context" \
+  python3 -c '
+import json, subprocess, sys
+nl_codex = sys.argv[1]
+for argv in ([nl_codex, "--dry-run", "ergo", "exec", "ping"], [nl_codex, "--dry-run", "--model", "ergo", "exec", "ping"]):
+    cmd = json.loads(subprocess.check_output(argv, text=True))["command"]
+    assert "model=\"ergo\"" in cmd
+    assert "model_context_window=262144" in cmd
+    assert "model_auto_compact_token_limit=210000" in cmd
+    assert "features.apps=false" in cmd
+    assert cmd[-2:] == ["exec", "ping"]
+' "$NL_CODEX"
 
 out=$("$NL_CODEX" --dry-run --effort low --keep-apps glm fork)
 check "nl-codex: supports --effort, --keep-apps, and new Codex subcommands" \
@@ -719,8 +737,8 @@ for alias, canonical in [("atarray", "atarray-scientist-v2"), ("pixcuit", "pixcu
 ' "$NL_CODEX"
 
 out=$("$NL_CODEX" --list)
-check "nl-codex: --list shows short aliases" \
-  bash -c 'grep -q "\[alias: deepseek\]" <<<"$1" && grep -q "\[alias: kimi\]" <<<"$1" && grep -q "\[alias: inkling\]" <<<"$1" && grep -q "\[alias: opus\]" <<<"$1" && grep -q "\[alias: sol\]" <<<"$1"' _ "$out"
+check "nl-codex: --list shows ergo and short aliases" \
+  bash -c 'grep -q "^ergo " <<<"$1" && grep -q "\[alias: deepseek\]" <<<"$1" && grep -q "\[alias: kimi\]" <<<"$1" && grep -q "\[alias: inkling\]" <<<"$1" && grep -q "\[alias: opus\]" <<<"$1" && grep -q "\[alias: sol\]" <<<"$1"' _ "$out"
 
 out=$("$NL_CODEX" --dry-run exec "default model")
 check "nl-codex: bare subcommand defaults to glm (262144 ctx)" \
