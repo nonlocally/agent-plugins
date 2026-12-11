@@ -50,7 +50,7 @@ fresh_home() {
   T=$(mktemp -d)
   export HOME="$T/home"
   mkdir -p "$HOME"
-  unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID PROPAGATOR_URL NLPROP_URL NLPROP_API_KEY NLPROP_CONFIG_PATH PROP_SERVERLESS_ID_TOKEN PROP_CURATED_IMAGES_JSON NONLOCALLY_UPDATE_URL NONLOCALLY_NO_UPDATE_CHECK NONLOCALLY_PLUGIN_DIR HOMEBREW_PREFIX
+  unset CI XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID PROPAGATOR_URL NLPROP_URL NLPROP_API_KEY NLPROP_CONFIG_PATH PROP_SERVERLESS_ID_TOKEN PROP_CURATED_IMAGES_JSON NONLOCALLY_UPDATE_URL NONLOCALLY_NO_UPDATE_CHECK NONLOCALLY_PLUGIN_DIR HOMEBREW_PREFIX
 }
 
 mode() { # permission bits, GNU stat first (BSD stat -f means something else on Linux)
@@ -4642,17 +4642,29 @@ out=$(PATH="$T/skew-bin:/usr/bin:/bin" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/upda
 check "nl-update: --check detects behind client even when running script matches latest" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["update_available"] is True and d["behind_clients"] == ["agy"]' "$out"
 
+# Uninstalled CLI on PATH is reported as not_installed, NOT behind (no false update banner)
+printf '{"name":"nonlocally","version":"%s"}\n' "$version" >"$HOME/.gemini/config/plugins/nonlocally/plugin.json"
+printf '#!/bin/sh\nexit 0\n' >"$T/skew-bin/codex"
+chmod +x "$T/skew-bin/codex"
+out=$(PATH="$T/skew-bin:/usr/bin:/bin" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/current.json" "$NL_UPDATE" --check --json)
+check "nl-update: --check reports uninstalled detected CLI under not_installed_clients instead of behind" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["update_available"] is False and d["behind_clients"] == [] and d["not_installed_clients"] == ["codex"]' "$out"
+
 NONLOCALLY_UPDATE_URL="http://evil.example.com/plugin.json" "$NL_UPDATE" --check >/dev/null 2>"$T/err"
 check "nl-update: refuses non-HTTPS non-loopback update URL" \
   bash -c 'test "$1" -ne 0 && grep -q "https://" "$2"' _ "$?" "$T/err"
 
-NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/redirect.json" "$NL_UPDATE" --check >/dev/null 2>"$T/err"
-check "nl-update: refuses HTTP 3xx redirects for update metadata" \
+NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/redirect-loopback.json" "$NL_UPDATE" --check >/dev/null 2>"$T/err"
+check "nl-update: refuses HTTP 3xx redirects for update metadata (even to loopback target)" \
   bash -c 'test "$1" -ne 0 && grep -qi "redirect" "$2"' _ "$?" "$T/err"
 
 NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/evil-ver.json" "$NL_UPDATE" --check >/dev/null 2>"$T/err"
 check "nl-update: rejects remote version containing control characters without echoing it" \
   bash -c 'test "$1" -ne 0 && ! grep -q "BOOM" "$2"' _ "$?" "$T/err"
+
+NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/huge-ver.json" "$NL_UPDATE" --check >/dev/null 2>"$T/err"
+check "nl-update: rejects >4300-digit remote version cleanly without traceback" \
+  bash -c 'test "$1" -ne 0 && ! grep -q "Traceback" "$2"' _ "$?" "$T/err"
 
 NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/oversized.json" "$NL_UPDATE" --check >/dev/null 2>"$T/err"
 check "nl-update: refuses oversized (>64 KiB) remote manifest" \
@@ -4670,10 +4682,24 @@ mkdir -p "$T/stubs" "$T/brew/bin"
 cat >"$T/stubs/claude" <<EOF
 #!/bin/sh
 echo "claude \$*" >>"$T/cli.log"
-if [ "\$1 \$2 \$3" = "plugin marketplace add" ]; then exit 1; fi
-mkdir -p "\$HOME/.claude/plugins/cache/nonlocally/nonlocally/9.9.9"
-cp "$INSTALL" "\$HOME/.claude/plugins/cache/nonlocally/nonlocally/9.9.9/install.sh"
-printf '{"name":"nonlocally","version":"9.9.9"}\n' >"\$HOME/.claude/plugins/cache/nonlocally/nonlocally/9.9.9/plugin.json"
+# Mirror real Claude Code: marketplace add on an existing marketplace exits 0 without fetching;
+# only marketplace update refreshes upstream, and plugin update installs the new version.
+case "\$*" in
+  "plugin marketplace add "*) exit 0 ;;
+  "plugin marketplace update nonlocally")
+    touch "$T/claude-fetched"
+    exit 0
+    ;;
+  "plugin install nonlocally@nonlocally") exit 0 ;;
+  "plugin update nonlocally@nonlocally")
+    if [ -f "$T/claude-fetched" ]; then
+      mkdir -p "\$HOME/.claude/plugins/cache/nonlocally/nonlocally/9.9.9"
+      cp "$INSTALL" "\$HOME/.claude/plugins/cache/nonlocally/nonlocally/9.9.9/install.sh"
+      printf '{"name":"nonlocally","version":"9.9.9"}\n' >"\$HOME/.claude/plugins/cache/nonlocally/nonlocally/9.9.9/plugin.json"
+    fi
+    exit 0
+    ;;
+esac
 exit 0
 EOF
 cat >"$T/stubs/codex" <<EOF
@@ -4705,6 +4731,7 @@ check "nl-update: upgrades claude, codex, agy via native CLIs, refreshes shims, 
     test "$1" -eq 0 &&
     grep -q "claude plugin marketplace update nonlocally" "$3" &&
     grep -q "claude plugin install nonlocally@nonlocally" "$3" &&
+    grep -q "claude plugin update nonlocally@nonlocally" "$3" &&
     grep -q "codex plugin marketplace upgrade nonlocally" "$3" &&
     grep -q "codex plugin add nonlocally@nonlocally" "$3" &&
     grep -q "agy plugin install https://github.com/nonlocally/agent-plugins" "$3" &&
@@ -4725,6 +4752,40 @@ check "nl-update: skips native client upgraders when already up to date" \
 out=$(PATH="$T/stubs:/usr/bin:/bin" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/current.json" "$NL_UPDATE" --force 2>&1)
 check "nl-update: --force runs native client upgraders even when already up to date" \
   bash -c 'test "$1" -eq 0 && grep -q "agy plugin install" "$2"' _ "$?" "$T/cli.log"
+
+# Non-Homebrew nlprop on PATH does NOT trigger a Homebrew upgrade hint
+mkdir -p "$T/other-bin"
+cat >"$T/other-bin/nlprop" <<'EOF'
+#!/bin/sh
+echo "nlprop 0.10.0"
+EOF
+chmod +x "$T/other-bin/nlprop"
+out=$(PATH="$T/stubs:$T/other-bin:/usr/bin:/bin" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/current.json" "$NL_UPDATE" 2>&1)
+check "nl-update: does not print Homebrew hint when nlprop is outside Homebrew prefix" \
+  bash -c 'test "$1" -eq 0 && ! grep -q "brew upgrade" <<<"$2"' _ "$?" "$out"
+
+# Stale post-update version check: CLI exits 0 without updating plugin.json -> nl-update must fail and exit 1
+fresh_home
+mkdir -p "$T/stubs-stale" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/0.11.3"
+printf '{"name":"nonlocally","version":"0.11.3"}\n' >"$HOME/.claude/plugins/cache/nonlocally/nonlocally/0.11.3/plugin.json"
+cat >"$T/stubs-stale/claude" <<'EOF'
+#!/bin/sh
+# Exits 0 without actually upgrading the cache (simulates unreachable upstream warning)
+exit 0
+EOF
+chmod +x "$T/stubs-stale/claude"
+out=$(PATH="$T/stubs-stale:/usr/bin:/bin" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/newer.json" "$NL_UPDATE" --claude --json 2>&1)
+rc=$?
+check "nl-update: fails and exits 1 when client commands exit 0 but installed version stays below latest" \
+  python3 -c '
+import json, os, sys
+rc = int(sys.argv[1])
+d = json.loads(sys.argv[2])
+assert rc == 1
+assert d["ok"] is False and d["updated"] is False
+assert d["results"][0]["ok"] is False and "0.11.3" in d["results"][0]["detail"]
+assert not os.path.exists(os.path.join(os.environ["HOME"], ".cache", "nonlocally", "update-check.json"))
+' "$rc" "$out"
 
 # Partial failure test: claude succeeds, codex fails -> exits 1, reports summary, still refreshes shims
 fresh_home
@@ -4787,16 +4848,25 @@ post_opt=$(grep -c '"/update/newer.json"' "$MODELS_T/log" || true)
 check "nl-status: honors NONLOCALLY_NO_UPDATE_CHECK=1, CI=1, and --no-update-check with zero network calls" \
   bash -c '! grep -q "Update available" <<<"$1$2$3" && test "$4" -eq "$5"' _ "$out_env" "$out_ci" "$out_flag" "$post_opt" "$pre_opt"
 
-# Fail-open on 500, 302 redirect, and hostile version string
+# Fail-open on 500, loopback 302 redirect (would yield 9.9.9 if followed!), control-char and >4300-digit versions
 fresh_home
 out_500=$(NONLOCALLY_API_URL="$MOCK_API_URL" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/error.json" "$NL_STATUS" --no-key)
 rc_500=$?
-out_302=$(NONLOCALLY_API_URL="$MOCK_API_URL" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/redirect.json" "$NL_STATUS" --no-key)
+out_302=$(NONLOCALLY_API_URL="$MOCK_API_URL" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/redirect-loopback.json" "$NL_STATUS" --no-key)
 rc_302=$?
 out_evil=$(NONLOCALLY_API_URL="$MOCK_API_URL" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/evil-ver.json" "$NL_STATUS" --no-key)
 rc_evil=$?
-check "nl-status: fails open cleanly on update-check 500, 302 redirect, and malformed version" \
-  bash -c 'test "$1" -eq 0 && test "$2" -eq 0 && test "$3" -eq 0 && ! grep -q "Update available" <<<"$4$5$6" && ! grep -q "BOOM" <<<"$6"' _ "$rc_500" "$rc_302" "$rc_evil" "$out_500" "$out_302" "$out_evil"
+out_huge=$(NONLOCALLY_API_URL="$MOCK_API_URL" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/huge-ver.json" "$NL_STATUS" --no-key)
+rc_huge=$?
+check "nl-status: fails open cleanly on update-check 500, loopback 302 redirect, control-char and >4300-digit versions" \
+  bash -c 'test "$1" -eq 0 && test "$2" -eq 0 && test "$3" -eq 0 && test "$4" -eq 0 && ! grep -q "Update available" <<<"$5$6$7$8" && ! grep -q "BOOM" <<<"$7" && ! grep -q "Traceback" <<<"$8"' _ "$rc_500" "$rc_302" "$rc_evil" "$rc_huge" "$out_500" "$out_302" "$out_evil" "$out_huge"
+
+# When latest == installed, nl-status prints no update notice and sets update_available=false
+fresh_home
+out_cur=$(NONLOCALLY_API_URL="$MOCK_API_URL" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/current.json" "$NL_STATUS" --no-key)
+jout_cur=$(NONLOCALLY_API_URL="$MOCK_API_URL" NONLOCALLY_UPDATE_URL="$MOCK_API_URL/update/current.json" "$NL_STATUS" --no-key --json)
+check "nl-status: prints no notice and reports update_available=false when already on latest" \
+  python3 -c 'import json,sys; assert "Update available" not in sys.argv[1]; d=json.loads(sys.argv[2]); assert d["update_available"] is False and d["latest_plugin_version"] == sys.argv[3]' "$out_cur" "$jout_cur" "$version"
 
 # ── manifests: Agent Plugins 1.0.0, Claude Code, Codex, and Antigravity ──────────────────────
 

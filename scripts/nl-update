@@ -26,7 +26,7 @@ USER_AGENT = f"nonlocally-plugin/{VERSION}"
 REPO = "nonlocally/agent-plugins"
 REPO_URL = f"https://github.com/{REPO}"
 DEFAULT_MANIFEST_URL = f"https://raw.githubusercontent.com/{REPO}/main/plugin.json"
-SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
+SEMVER_RE = re.compile(r"^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})$")
 MAX_MANIFEST_BYTES = 65536
 TIMEOUT_SECONDS = 5
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -49,7 +49,10 @@ def _parse_semver(raw: Any) -> tuple[int, int, int] | None:
     m = SEMVER_RE.match(raw.strip())
     if not m:
         return None
-    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    except ValueError:
+        return None
 
 
 def _format_semver(ver: tuple[int, int, int]) -> str:
@@ -248,15 +251,16 @@ def _run_cmd(argv: list[str], *, timeout: int = 120) -> tuple[int, str]:
 
 
 def _update_claude(source: str) -> tuple[bool, str]:
-    rc, out = _run_cmd(["claude", "plugin", "marketplace", "add", source])
-    if rc != 0:
-        rc_u, out_u = _run_cmd(["claude", "plugin", "marketplace", "update", "nonlocally"])
-        if rc_u != 0:
-            return False, out_u or out or "claude plugin marketplace update failed"
+    rc_a, out_a = _run_cmd(["claude", "plugin", "marketplace", "add", source])
+    rc_u, out_u = _run_cmd(["claude", "plugin", "marketplace", "update", "nonlocally"])
+    if rc_u != 0:
+        return False, out_u or out_a or "claude plugin marketplace update failed"
     rc_i, out_i = _run_cmd(["claude", "plugin", "install", "nonlocally@nonlocally"])
     if rc_i != 0:
         return False, out_i or "claude plugin install failed"
-    _run_cmd(["claude", "plugin", "update", "nonlocally@nonlocally"])
+    rc_p, out_p = _run_cmd(["claude", "plugin", "update", "nonlocally@nonlocally"])
+    if rc_p != 0:
+        return False, out_p or "claude plugin update failed"
     return True, "updated"
 
 
@@ -358,13 +362,17 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"nl-update: {exc}\n")
             return 2
 
+    detected = [c for c in ("claude", "codex", "agy") if shutil.which(c)]
+    installs_before = _discover_installs()
+    installed_detected = [c for c in detected if installs_before.get(c) is not None]
     explicit = [c for c, flag in (("claude", args.claude), ("codex", args.codex), ("agy", args.agy)) if flag]
     if explicit and not args.all_clients:
         targets = explicit
+    elif args.all_clients:
+        targets = detected
     else:
-        targets = [c for c in ("claude", "codex", "agy") if shutil.which(c)]
+        targets = installed_detected if installed_detected else detected
 
-    installs_before = _discover_installs()
     current_tuple = _parse_semver(VERSION) or (0, 0, 0)
 
     if args.check:
@@ -376,11 +384,15 @@ def main(argv: list[str] | None = None) -> int:
             latest_ver, fetch_err = _fetch_latest_version()
         latest_tuple = _parse_semver(latest_ver) if latest_ver else None
 
+        check_scope = explicit if (explicit and not args.all_clients) else detected
         behind_clients: list[str] = []
+        not_installed_clients: list[str] = []
         if latest_tuple is not None:
-            for client in targets:
+            for client in check_scope:
                 info = installs_before.get(client)
-                if info is None or info["tuple"] < latest_tuple:
+                if info is None:
+                    not_installed_clients.append(client)
+                elif info["tuple"] < latest_tuple:
                     behind_clients.append(client)
         update_available = bool(
             latest_tuple is not None and (current_tuple < latest_tuple or bool(behind_clients))
@@ -391,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
             "latest_version": latest_ver,
             "update_available": update_available,
             "check_error": fetch_err,
-            "detected_clients": targets,
+            "detected_clients": detected,
             "clients": {
                 c: {
                     "installed_version": installs_before[c]["version"] if installs_before[c] else None,
@@ -400,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
                 for c in ("claude", "codex", "agy")
             },
             "behind_clients": behind_clients,
+            "not_installed_clients": not_installed_clients,
         }
         if args.as_json:
             print(json.dumps(payload, indent=2))
@@ -416,11 +429,16 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"nonlocally is up to date (v{VERSION}, latest v{latest_ver})")
                 for c in ("claude", "codex", "agy"):
                     info = installs_before[c]
-                    present = "detected" if c in targets else "not on PATH"
+                    present = "detected" if c in detected else "not on PATH"
                     ver_str = f"v{info['version']}" if info else "not installed"
                     print(f"  {c:8s} {ver_str:14s} ({present})")
                 if update_available:
-                    print("Run 'nl-update' to upgrade all detected clients and refresh ~/.local/bin/ shims.")
+                    print("Run 'nl-update' to upgrade installed clients and refresh ~/.local/bin/ shims.")
+                elif not_installed_clients:
+                    print(
+                        f"Note: nonlocally is not installed in {', '.join(not_installed_clients)} "
+                        "(run 'nl-update --all' to install there too)."
+                    )
         return 1 if fetch_err else 0
 
     if not targets:
@@ -499,9 +517,23 @@ def main(argv: list[str] | None = None) -> int:
         results.append({"client": client, "ok": ok, "before": before, "after": None, "detail": msg})
 
     installs_after = _discover_installs()
+    any_ok = False
+    any_failed = False
     for row in results:
         info = installs_after.get(row["client"])
         row["after"] = info["version"] if info else None
+        if row["ok"] and latest_tuple is not None:
+            after_tuple = info["tuple"] if info else None
+            if after_tuple is None:
+                row["ok"] = False
+                row["detail"] = f"plugin install not found after update (expected v{latest_ver})"
+            elif after_tuple < latest_tuple:
+                row["ok"] = False
+                row["detail"] = f"still at v{row['after']} after update (expected v{latest_ver})"
+        if row["ok"]:
+            any_ok = True
+        else:
+            any_failed = True
 
     shim_ok = True
     shim_ran = False
@@ -528,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         if not shim_ok:
             any_failed = True
 
-    if latest_ver and from_real is None:
+    if latest_ver and from_real is None and not any_failed:
         _write_cache(latest_ver)
 
     best_after = [v["tuple"] for v in installs_after.values() if v is not None]

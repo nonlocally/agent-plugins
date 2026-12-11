@@ -65,8 +65,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/update/redirect.json":
             self._send_json(302, {"error": "redirect"}, extra_headers={"Location": "https://evil.example.com/plugin.json"})
             return
+        if self.path == "/update/redirect-loopback.json":
+            self._send_json(302, {"error": "redirect"}, extra_headers={"Location": "/update/newer.json"})
+            return
         if self.path == "/update/evil-ver.json":
             self._send_json(200, {"name": "nonlocally", "version": "9.9.9\x1b[31mBOOM"})
+            return
+        if self.path == "/update/huge-ver.json":
+            self._send_json(200, {"name": "nonlocally", "version": ("9" * 5000) + ".0.0"})
             return
         if self.path == "/update/oversized.json":
             self._send_json(200, {"name": "nonlocally", "version": "9.9.9", "pad": "x" * 70000})
