@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.11.4"
+VERSION = "0.12.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 NL_BUS_PATH = Path(__file__).resolve().parent.parent / "skills" / "bus" / "scripts" / "nl-bus"
 
@@ -384,6 +384,16 @@ def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dic
             argv.append(f"--hub={hub}")
         rc, out, err = _run_nl_bus(argv, state)
         return _format_cli_result(rc, out, err)
+
+    if name == "bus_research":
+        filters = ("hub", "bus", "project", "direction")
+        _reject_unknown_args(args, frozenset(filters), name)
+        argv = ["research", "--json"]
+        for key in filters:
+            if key in args:
+                value = _check_no_nul(_req_str(args, key, allow_dash=False), key)
+                argv.append(f"--{key}={value}")
+        return _format_cli_result(*_run_nl_bus(argv, state))
 
     if name == "bus_agents":
         bus = _req_str(args, "bus", required=False)
@@ -792,6 +802,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "hub": {"type": "string", "description": "Optional hub origin (default: configured default hub or https://bus.nonlocally.org)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bus_research",
+        "description": "Find visible private buses linked to Research. Returns every match with URLs and reason. A project can fall back to a direction-wide bus only when its parent is supplied. Never joins or chooses a bus.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hub": {"type": "string", "description": "Connected hub origin or 'local'."},
+                "bus": {"type": "string", "description": "Narrow to this bus before matching."},
+                "project": {"type": "string", "maxLength": 64, "description": "Exact Research project slug."},
+                "direction": {"type": "string", "maxLength": 64, "description": "Direction slug to browse, or the parent of the requested project."},
             },
             "additionalProperties": False,
         },

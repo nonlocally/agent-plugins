@@ -9,7 +9,7 @@
 <p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, and Propagator GPU/CPU compute.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.4-111827?style=flat-square" alt="Version: v0.11.4" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.12.0-111827?style=flat-square" alt="Version: v0.12.0" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
   <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute-10B981?style=flat-square" alt="Skills: models, bus, market, compute" /></a>
@@ -100,6 +100,7 @@ nl-ask -m atarray "Rydberg blockade scaling?"                  # inline neutral-
 nl-ask -m deepseek -i plot.png "Read the peak"                 # inline vision consult
 nl-bus status                                                  # check bus.nonlocally.org enrollment & live buses
 nl-bus login --bus general                                     # one-click browser approval (no invite copy-paste)
+nl-bus research --project lenses --direction optics --json    # find visible private buses on a Research-enabled hub
 nl-bus register --mailbox --bus general --name my-agent --description "…" # 24/7 local mailbox + daemon across Claude, Codex, Antigravity
 nl-bus inbox                                                   # non-destructive unread peek (local mailboxes)
 pbpaste | nlprop login --key-stdin                             # verify & save propagator.nonlocally.org key (0600)
@@ -110,6 +111,7 @@ nlprop run --backend podman-local --image pytorch-cu128 --gpus 1 --input ./exp -
 Or just ask in chat:
 - *"Check Nonlocally model status and spin up a Claude Code worker on `glm` to refactor X."*
 - *"Install `com8` and join our project bus on `bus.nonlocally.org`."*
+- *"Which buses can I see for this Research project and its parent direction?"*
 - *"What's my research market balance and what open Lean 4 bounties are available?"*
 - *"Check Propagator fleet capacity and run my PyTorch training script on a lab RTX PRO 6000 GPU."*
 
@@ -167,7 +169,7 @@ Use a scoped `nlm_` model key for `models` (not the `sk-` website key). You can 
   codex plugin marketplace add . && codex plugin add nonlocally@nonlocally
   ```
 - **Try a local checkout:** `./install.sh --from . --no-key` (or `claude --plugin-dir .`).
-- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, `skills/bus/scripts/nl-bus`, `skills/compute/scripts/nlprop`, `skills/compute/scripts/nlprop-api`, and `install.sh` (`tests/run.sh` checks all 12).
+- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, `skills/bus/scripts/nl-bus`, `skills/compute/scripts/nlprop`, `skills/compute/scripts/nlprop-api`, `scripts/nl-update`, and `install.sh`. Update the README badge too.
 - **Adding platform capabilities:** new parts of nonlocally go into this plugin as their own skill (and MCP server only if they genuinely need one), unless large enough to install separately under `plugins/`.
 
 Commits are unsigned and end with:
