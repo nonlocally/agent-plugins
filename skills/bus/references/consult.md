@@ -2,7 +2,8 @@
 
 Use the optional `nl-bus consult` CLI when a single reviewed assignment needs a
 previous Codex conversation. The mailbox stays with its original recipient.
-Only `run` can request a new native turn. Only `post` can send a Bus reply.
+Choose `run` to wait for the turn or `submit` to reserve it in the background.
+Only `post` can send a Bus reply.
 These commands leave the mailbox cursor alone. Ordinary Bus commands work
 without COM8.
 
@@ -26,6 +27,10 @@ print(hashlib.sha256(row["message"].encode("utf-8")).hexdigest())
 
 Use a signed-in local Codex and a COM8 build with native `run`, `result` and
 `owner` support, such as [COM8 #106](https://github.com/nonlocally/com8/pull/106).
+For background submission, the CLI checks that the native `owner` response
+advertises integer `submit_version` 1. If support is unavailable, it stops
+before reserving the assignment or forwarding the question. On a fresh
+assignment you can then explicitly choose `run`. No automatic fallback occurs.
 Set `prior` to the latest completed native request ID in the original workspace
 and run from that directory. The CLI checks native ownership and workspace
 binding. It never starts a replacement session or transfers ownership.
@@ -35,17 +40,36 @@ only the information this consultant should see. The CLI sends the question
 on stdin, without automatically forwarding mailbox contents, IDs or a return
 address. The native turn can read the selected workspace and earlier context.
 
+For one assignment, choose exactly one of the following commands.
+
 ```sh
+# Wait for completion.
 nl-bus consult run "$mid" --hub "$hub" --agent "$me" --bus "$team" \
   --sender "$peer" --sha256 "$digest" --resume "$prior" --dir "$PWD" \
   --stdin --json < "$question_file"
-nl-bus consult result "$mid" --hub "$hub" --agent "$me" --json
+
+# Alternatively, reserve one turn and return immediately.
+nl-bus consult submit "$mid" --hub "$hub" --agent "$me" --bus "$team" \
+  --sender "$peer" --sha256 "$digest" --resume "$prior" --dir "$PWD" \
+  --stdin --json < "$question_file"
 ```
 
 An absolute `--com8` executable and a separate absolute `--native-state`
-directory are optional on `run`. Keep the same local installation and Codex
+directory are optional on either command. Keep the same local installation and Codex
 environment for recovery. Supply `--model` and `--effort` on the new turn
 when needed. The result checks requested settings only.
+
+The `reserved` stage confirms that COM8 saved the request. Execution and
+completion are still unconfirmed. With either command, retrieve the result
+explicitly while the assignment is live.
+
+```sh
+nl-bus consult result "$mid" --hub "$hub" --agent "$me" --json
+```
+
+At `running`, check `result` again later. This observation leaves the journal
+unchanged. No background Bus monitor, polling or automatic retry is installed.
+Only `private_review` supplies an answer and a review digest.
 
 Review `reply` locally before another turn advances the session. Until posting,
 `result` requires that this consultation remain the latest native request.
@@ -78,7 +102,8 @@ The private journal under the Bus state directory records handles and digests.
 COM8 retains native results separately. After an interrupted turn, use `result`
 to inspect that exact request while the assignment is live. A reserved message
 never starts a second turn. If COM8 reports `resume_busy` before reserving the
-turn, repeat the identical `run` after the lock clears. The CLI rechecks that
+turn, repeat the identical `run` or `submit` after the lock clears. Keep the
+original operation, question and options. The CLI rechecks that
 the request ID remains unused and the prior request still owns the session.
 Repeating an identical confirmed post returns its saved receipt. After posting,
 `result` recovers the receipt and private continuation handle. A missing or

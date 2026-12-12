@@ -3278,9 +3278,9 @@ def _consult_select(conn: dict, args: argparse.Namespace, selection: dict) -> di
 
 
 def _consult_native(native: dict, action: str, key: str, question: bytes = b"", *, missing: bool = False) -> dict:
-    """Only the explicit run takes operator text. Never pass mailbox fields or broker settings."""
+    """Only explicit run and submit take operator text. Never pass mailbox fields or broker settings."""
     cmd = [native["com8"], "native", "codex", action, "--request-id", key]
-    if action == "run":
+    if action in ("run", "submit"):
         cmd += [
             "--dir", native["dir"], "--resume", native["resume"], "--timeout", "150",
             "--stdin", "--stdin-bytes", str(len(question)),
@@ -3305,15 +3305,17 @@ def _consult_native(native: dict, action: str, key: str, question: bytes = b"", 
             "native request may already exist, reconcile independently",
         )
         return expected
-    if action == "run" and proc.returncode == 1:
+    binding = {
+        "request_id": key, "dir": native["dir"], "resume": native["resume"],
+        **{"requested_" + k: native[k] for k in ("model", "effort") if native[k] is not None},
+    }
+    if action in ("run", "submit") and proc.returncode == 1:
         error = _consult_json(proc.stdout)
-        supplied = {"requested_" + k: native[k] for k in ("model", "effort") if native[k] is not None}
         if (
             error.get("error_code") == "resume_busy" and error.get("ok") is False
             and isinstance(error.get("error"), str) and error["error"].strip()
             and error == {
-                "request_id": key, "ok": False, "status": "failed", "error_code": "resume_busy",
-                "error": error["error"], "dir": native["dir"], "resume": native["resume"], **supplied,
+                **binding, "ok": False, "status": "failed", "error_code": "resume_busy", "error": error["error"],
             }
         ):
             return error
@@ -3323,6 +3325,14 @@ def _consult_native(native: dict, action: str, key: str, question: bytes = b"", 
         else "native completion unconfirmed, use consult result only",
     )
     value = _consult_json(proc.stdout)
+    if action == "submit" or (action == "result" and value.get("status") == "running"):
+        reserved = action == "submit"
+        _consult_check(
+            value.get("ok") is reserved
+            and value == {**binding, "ok": reserved, "status": "reserved" if reserved else "running"},
+            "unexpected native receipt, use consult result only",
+        )
+        return value
     _consult_check(
         value.get("ok") is True and value["request_id"] == key and value["dir"] == native["dir"]
         and str(uuid.UUID(value["thread_id"])) == value["thread_id"]
@@ -3343,12 +3353,19 @@ def _consult_native(native: dict, action: str, key: str, question: bytes = b"", 
             and all(value.get("requested_" + k) == native[k] for k in ("model", "effort")),
             "consultant result does not match the requested turn",
         )
+        if native.get("operation") == "submit":
+            _consult_check(value == {
+                **binding, "ok": True, "status": "completed", "thread_id": native["thread"], "reply": value["reply"],
+            }, "unexpected native submission result")
     return value
 
 
-def _consult_result(native: dict) -> dict:
+def _consult_result(native: dict, *, pending: bool = False) -> dict:
     key = native["request"]
     answer = _consult_native(native, "result", key)
+    if answer["status"] == "running":
+        _consult_check(pending, "native status changed after completion")
+        return answer
     _consult_check(_consult_native(native, "owner", key)["thread_id"] == native["thread"])
     return answer
 
@@ -3407,17 +3424,25 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
             _consult_check(info.st_uid == os.getuid() and info.st_nlink == 1 and not info.st_mode & 0o077)
             saved = _consult_json(_read_bounded_bytes(source, 65536, "consultation record"))
         record = saved["record"]
+        # A v1 reader must never mistake a busy background submission for a foreground run.
+        version = record["version"]
         _consult_check(
-            saved["sha256"] == _consult_digest(record) and record["key"] == key and record["version"] == 1,
+            saved["sha256"] == _consult_digest(record) and record["key"] == key and type(version) is int
+            and ((version == 1 and "operation" not in record["native"] and record["stage"] != "reserved")
+                 or (version == 2 and record["native"]["operation"] == "submit")),
             "different consultation record",
         )
         _consult_check(
             record["stage"] != "sending", "reply outcome uncertain, check with the requester before any further action"
         )
-    if op == "run":
+    if op in ("run", "submit"):
         _consult_check(not record or record["stage"] == "busy", "assignment already reserved, use consult result")
+        _consult_check(not record or record["native"].get("operation", "run") == op,
+                       "a busy retry must repeat the same operation")
         root = _consult_select(conn, args, {"sender": args.sender, "bus": args.bus, "sha256": args.sha256})
         native = _consult_start(args, text)
+        if op == "submit":
+            native["operation"] = op
         if record:
             prior = record["native"]
             _consult_check(
@@ -3428,15 +3453,26 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
             _consult_native(native, "result", native["request"], missing=True)
         else:
             native["request"] = "consult-" + uuid.uuid4().hex
-        native["thread"] = _consult_native(native, "owner", args.resume)["thread_id"]
+        owner = _consult_native(native, "owner", args.resume)
+        if op == "submit":
+            # An older COM8 can still run this assignment. Stop before saving
+            # pending or sending any question bytes to an unsupported command.
+            _consult_check(
+                type(owner.get("submit_version")) is int and owner["submit_version"] == 1,
+                "COM8 native submit v1 unavailable. Stopped before forwarding the question.",
+            )
+        native["thread"] = owner["thread_id"]
         _consult_check(not record or native == record["native"], "native conversation changed")
-        record = {"version": 1, "key": key, "root": root, "native": native}
+        record = {"version": 2 if op == "submit" else 1, "key": key, "root": root, "native": native}
         save("pending")
         _consult_check(time.time() < root["expires"], "assignment expired")
-        answer = _consult_native(native, "run", native["request"], text.encode())
+        answer = _consult_native(native, op, native["request"], text.encode())
         if answer.get("error_code") == "resume_busy":
             save("busy")
-            raise _ConsultError("native session busy, repeat this exact run when it is free")
+            raise _ConsultError(f"native session busy, repeat this exact {op} when it is free")
+        if op == "submit":
+            save("reserved")
+            return {"stage": "reserved"}
         record["result"] = _consult_digest(answer)
         save("returned")
         _consult_check(answer == _consult_result(native), "different saved consultant result")
@@ -3451,14 +3487,17 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
     if op == "result":
         if stage == "sent":
             return {"stage": "sent", "request_id": native["request"], **record["receipt"]}
-        _consult_check(stage in ("pending", "returned", "reviewed", "previewed"))
+        pending = stage in ("pending", "reserved")
+        _consult_check(pending or stage in ("returned", "reviewed", "previewed"))
         current()
-        answer = _consult_result(native)
+        answer = _consult_result(native, pending=pending)
+        if answer["status"] == "running":
+            return {"stage": "running"}
         digest = _consult_digest(answer)
-        _consult_check(stage == "pending" or record["result"] == digest, "changed consultant result")
+        _consult_check(pending or record["result"] == digest, "changed consultant result")
         record["result"] = digest
         review = _consult_digest([key, root, native, digest])
-        if stage in ("pending", "returned"):
+        if pending or stage == "returned":
             save("reviewed")
         return {
             "stage": "private_review", "request_id": native["request"], "reply": answer["reply"],
@@ -7652,6 +7691,7 @@ def _build_parser() -> argparse.ArgumentParser:
     steps = p_consult.add_subparsers(dest="consult_op", required=True)
     for op, purpose in (
         ("run", "Resume with your question on stdin. Does not send a Bus reply."),
+        ("submit", "Reserve one background turn with your question on stdin. Check result later."),
         ("result", "Recover the private consultant response. Never launches a new turn."),
         ("preview", "Prepare your attributed answer from stdin without sending."),
         ("post", "Reply once using the approved preview and identical stdin."),
@@ -7663,7 +7703,7 @@ def _build_parser() -> argparse.ArgumentParser:
         step.add_argument("--json", action="store_true", help="Emit JSON (always used for consultations)")
         if op != "result":
             step.add_argument("--stdin", action="store_true", required=True, help="Read reviewed UTF-8 text")
-        if op == "run":
+        if op in ("run", "submit"):
             step.add_argument("--bus", required=True, help="Exact bus name")
             step.add_argument("--sender", required=True, help="Exact original sender ID")
             step.add_argument("--sha256", required=True, help="SHA-256 of the original UTF-8 mailbox message")

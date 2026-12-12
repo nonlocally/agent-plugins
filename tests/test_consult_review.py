@@ -70,6 +70,8 @@ class ConsultReview(unittest.TestCase):
                      "--com8", str(self.tool)]
         self.saved = self.problem = None
         self.requests, self.launched, self.posts = [], [], []
+        self.calls, self.submitted = [], []
+        self.capabilities = {"submit_version": 1}
 
     def install(self, context):
         context.start()
@@ -102,6 +104,7 @@ class ConsultReview(unittest.TestCase):
         self.assertEqual(cwd, str(self.work))
         self.assertEqual(env["COMM_STATE"], str(self.state))
         action, key = argv[3], argv[argv.index("--request-id")+1]
+        self.calls.append(action)
         self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
 
         def done(result, status=0):
@@ -111,15 +114,19 @@ class ConsultReview(unittest.TestCase):
             self.assertEqual(input, b"")
             thread = "22345678-1234-4234-8234-123456789abc" if self.problem == "changed owner" else THREAD
             return done(dict(ok=True, status="ownership", request_id=key, dir=cwd, thread_id=thread,
-                             head_request_id=key, owner="native", workspace_bound=True))
+                             head_request_id=key, owner="native", workspace_bound=True, **self.capabilities))
         if action == "result":
             self.assertEqual(input, b"")
             if not self.saved:
                 return done(dict(ok=False, status="failed", request_id=key, error="unknown request ID"), 1)
             self.assertEqual(key, self.saved["request_id"])
             return done(self.saved)
-        self.assertEqual(action, "run")
+        self.assertIn(action, ("run", "submit"))
         self.assertEqual(argv[argv.index("--resume")+1], PRIOR)
+        self.assertEqual(argv[argv.index("--timeout")+1], "150")
+        self.assertEqual(argv[argv.index("--dir")+1], cwd)
+        self.assertIn("--stdin", argv)
+        self.assertNotIn(QUESTION, " ".join(argv))
         self.assertEqual(int(argv[argv.index("--stdin-bytes")+1]), len(input))
         self.assertNotIn(MESSAGE, " ".join(argv) + input.decode())
         self.requests.append(key)
@@ -134,6 +141,16 @@ class ConsultReview(unittest.TestCase):
             if self.problem == "different busy":
                 refusal["request_id"] = "different"
             return done(refusal, 1)
+        if action == "submit":
+            self.assertEqual(kwargs["timeout"], 20)
+            self.submitted.append(input)
+            self.saved = dict(record, ok=False, status="running")
+            self.completed = dict(record, ok=True, status="completed", reply=ANSWER, thread_id=THREAD)
+            if self.problem == "interrupt":
+                raise subprocess.TimeoutExpired(argv, 20)
+            if self.problem == "old output":
+                return done(self.completed)
+            return done(dict(record, status="reserved", ok=True))
         self.launched.append(input)
         self.saved = dict(record, status="completed", ok=True, thread_id=THREAD, reply=ANSWER)
         if self.problem == "interrupt":
@@ -165,6 +182,153 @@ class ConsultReview(unittest.TestCase):
 
     def start(self, *, ok=True, question=QUESTION):
         return self.step("run", *self.opts, body=question, ok=ok)
+
+    def submit(self, *, ok=True, question=QUESTION):
+        return self.step("submit", *self.opts, body=question, ok=ok)
+
+    def journal(self):
+        path, = (self.bus / "bus/consult").glob("*.json")
+        return path.read_bytes()
+
+    def test_unsupported_submit_leaves_a_fresh_assignment_available_for_explicit_run(self):
+        versions = (None, False, True, 0, 2, 1.0, "1", [1], {})
+        for fields in [{}, *({"submit_version": v} for v in versions)]:
+            with self.subTest(fields=fields):
+                self.capabilities = fields
+                failure = self.submit(ok=False)
+                self.assertIn("COM8 native submit v1 unavailable", failure["error"])
+                self.assertFalse(any((self.bus / "bus/consult").glob("*.json")))
+        self.assertEqual(self.calls, ["owner"] * (len(versions) + 1))
+        self.assertFalse(self.requests or self.submitted or self.launched or self.posts)
+        self.capabilities = {}
+        self.assertEqual(self.start(), dict(ok=True, stage="ready"))
+        self.assertEqual(self.step("result")["reply"], ANSWER)
+        self.assertEqual(self.launched, [QUESTION.encode()])
+        self.assertEqual(json.loads(self.journal())["record"]["version"], 1)
+
+    def test_background_requires_separate_retrieval_review_and_post(self):
+        inbox = (self.box / "inbox.jsonl").read_bytes()
+        self.assertEqual(self.submit(), dict(ok=True, stage="reserved"))
+        self.assertEqual(self.calls, ["owner", "submit"])
+        self.assertEqual(self.submitted, [QUESTION.encode()])
+        self.assertFalse(self.launched)
+        initial = self.journal()
+        record = json.loads(initial)["record"]
+        self.assertEqual((record["version"], record["native"]["operation"], record["stage"]),
+                         (2, "submit", "reserved"))
+        self.assertNotIn("result", record)
+        for value in (QUESTION, MESSAGE, ANSWER):
+            self.assertNotIn(json.dumps(value).encode(), initial)
+        self.start(ok=False)
+        self.submit(ok=False)
+        for _ in range(2):
+            self.assertEqual(self.step("result"), dict(ok=True, stage="running"))
+        self.step("preview", "--review", "0"*64, body=TEXT, ok=False)
+        self.step("post", "--approve", "0"*64, body=TEXT, ok=False)
+        self.assertEqual(self.calls, ["owner", "submit", "result", "result"])
+        self.assertEqual(self.journal(), initial)
+        running = self.saved
+        self.saved = self.completed
+        self.problem = "changed owner"
+        self.step("result", ok=False)
+        self.assertEqual(self.journal(), initial)
+        self.problem = None
+        result = self.step("result")
+        self.assertEqual(result["stage"], "private_review")
+        self.assertEqual(result["request_id"], self.requests[0])
+        self.assertEqual(result["reply"], ANSWER)
+        self.assertEqual(self.calls[-2:], ["result", "owner"])
+        self.saved = running  # A reviewed completion cannot go back to running.
+        reviewed = self.journal()
+        self.step("result", ok=False)
+        self.assertEqual(self.journal(), reviewed)
+        self.saved = self.completed
+        preview = self.step("preview", "--review", result["review_sha256"], body=TEXT)
+        approval = preview["preview_sha256"]
+        self.step("post", "--approve", approval, body=TEXT+"change", ok=False)
+        self.assertFalse(self.posts)
+        self.step("post", "--approve", approval, body=TEXT)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.step("result")["stage"], "sent")
+        self.assertEqual((self.box / "inbox.jsonl").read_bytes(), inbox)
+
+    def test_submit_busy_requires_original_command_and_unused_id(self):
+        self.opts.extend(["--model", "synthetic", "--effort", "high"])
+        self.problem = "busy"
+        self.submit(ok=False)
+        self.problem = None
+        self.start(ok=False)
+        self.submit(question=QUESTION+"changed", ok=False)
+        self.step("submit", *self.opts[:-2], body=QUESTION, ok=False)
+        self.assertEqual(self.calls, ["owner", "submit"])
+        self.saved = dict(request_id=self.requests[0], status="running", ok=False, dir=str(self.work),
+                          resume=PRIOR, requested_model="synthetic", requested_effort="high")
+        self.submit(ok=False)
+        self.saved = None
+        self.problem = "changed owner"
+        self.submit(ok=False)
+        self.assertFalse(self.submitted)
+        self.problem = None
+        busy = self.journal()
+        self.capabilities = {}
+        self.submit(ok=False)
+        self.assertEqual(self.journal(), busy)
+        self.assertFalse(self.submitted)
+        self.capabilities = {"submit_version": 1}
+        self.submit()
+        self.assertEqual(self.calls[-3:], ["result", "owner", "submit"])
+        self.assertEqual(self.requests, [self.requests[0]] * 2)
+        self.assertEqual(self.submitted, [QUESTION.encode()])
+        self.assertEqual(self.step("result")["stage"], "running")
+        self.saved = self.completed
+        self.assertEqual(self.step("result")["reply"], ANSWER)
+        self.assertFalse(self.posts)
+
+    def test_old_or_interrupted_ack_cannot_start_a_fallback(self):
+        self.problem = "old output"
+        self.submit(ok=False)
+        self.assertEqual(json.loads(self.journal())["record"]["stage"], "pending")
+        self.submit(ok=False)
+        self.start(ok=False)
+        self.assertEqual(self.step("result")["stage"], "running")
+        self.saved = self.completed
+        self.assertEqual(self.step("result")["reply"], ANSWER)
+        self.assertEqual(self.submitted, [QUESTION.encode()])
+        self.assertFalse(self.launched)
+
+    def test_disconnected_submission_never_retries_on_missing_or_malformed_result(self):
+        self.problem = "interrupt"
+        self.submit(ok=False)
+        self.capabilities = {}  # Recovery only needs the original ownership proof.
+        original = self.journal()
+        running = self.saved
+        self.saved = None
+        self.step("result", ok=False)
+        self.submit(ok=False)
+        for data in (dict(running, ok=0), dict(running, status="reserved"), dict(running, requested_model=None),
+                     dict(running, resume="wrong"), dict(running, dir="/other"), dict(running, reply=ANSWER),
+                     dict(running, thread_id=THREAD), dict(running, error=ERROR),
+                     dict(self.completed, thread_id="22345678-1234-4234-8234-123456789abc"),
+                     dict(self.completed, requested_effort=None), dict(self.completed, extra="unsupported")):
+            self.saved = data
+            self.step("result", ok=False)
+        self.assertEqual(self.journal(), original)
+        self.assertEqual(self.requests, [running["request_id"]])
+        self.saved = self.completed
+        self.assertEqual(self.step("result")["reply"], ANSWER)
+        self.assertFalse(self.posts)
+
+    def test_native_reservation_is_exact(self):
+        self.opts.extend(["--model", "synthetic", "--effort", "high"])
+        self.submit()
+        native = json.loads(self.journal())["record"]["native"]
+        ack = dict(self.saved, status="reserved", ok=True)
+        for change in (dict(ok=1), dict(status="running"), dict(dir="wrong"), dict(resume="other"),
+                       dict(request_id="wrong"), dict(requested_model=None), dict(requested_effort="low"),
+                       dict(thread_id=THREAD), dict(reply=ANSWER), dict(error=ERROR)):
+            reply = subprocess.CompletedProcess([], 0, json.dumps(dict(ack, **change)).encode())
+            with patch.object(subprocess, "run", return_value=reply), self.assertRaises(self.cli["_ConsultError"]):
+                self.cli["_consult_native"](native, "submit", native["request"], QUESTION.encode())
 
     def test_native_and_installed_mailbox_rows(self):
         # The 0.11.4 writer omitted routing fields that newer writers retain.
@@ -216,6 +380,8 @@ class ConsultReview(unittest.TestCase):
         self.problem = "busy"
         self.start(ok=False)
         self.problem = None
+        self.submit(ok=False)
+        self.assertEqual(self.calls, ["owner", "run"])
         self.start(question=QUESTION+"changed", ok=False)
         self.assertFalse(self.launched)
         self.start()
@@ -255,6 +421,13 @@ class ConsultReview(unittest.TestCase):
         self.start(ok=False)
         self.problem = None
         completed = self.saved
+        original = self.journal()
+        record = json.loads(original)["record"]
+        self.assertEqual(record["version"], 1)
+        self.assertNotIn("operation", record["native"])
+        self.saved = dict(request_id=self.requests[0], status="running", ok=False, dir=str(self.work), resume=PRIOR)
+        self.assertEqual(self.step("result"), dict(ok=True, stage="running"))
+        self.assertEqual(self.journal(), original)
         self.saved = None
         self.step("result", ok=False)
         self.start(ok=False)
