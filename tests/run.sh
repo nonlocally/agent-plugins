@@ -3924,6 +3924,9 @@ check "nlprop: run streams SSE logs, downloads & SHA-256 verifies output tar.gz,
 check "nlprop: run exits with remote job non-zero exit_code (42)" test $? -eq 42
 
 # ps, logs (-f with SSE reconnect + Last-Event-ID dedup), cancel
+check "nlprop: log-check validates terminal lease observations offline" \
+  python3 -IB "$ROOT/tests/test_compute_log_check.py"
+
 PS_OUT=$("$NLPROP" ps --limit 10)
 check "nlprop: ps lists submitted jobs" grep -q "job_mock_001" <<<"$PS_OUT"
 
