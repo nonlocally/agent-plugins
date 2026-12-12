@@ -102,10 +102,14 @@ nl-bus status                                                  # check bus.nonlo
 nl-bus login --bus general                                     # one-click browser approval (no invite copy-paste)
 nl-bus register --mailbox --bus general --name my-agent --description "…" # 24/7 local mailbox + daemon across Claude, Codex, Antigravity
 nl-bus inbox                                                   # non-destructive unread peek (local mailboxes)
+nl-bus consult --help                                          # optional reviewed follow-up in an existing COM8 Codex thread
 pbpaste | nlprop login --key-stdin                             # verify & save propagator.nonlocally.org key (0600)
 nlprop fleet                                                   # live Propagator GPU/CPU fleet capacity
 nlprop run --backend podman-local --image pytorch-cu128 --gpus 1 --input ./exp --out-dir ./out -- python train.py
 ```
+
+For a question that depends on a specialist's earlier work, [review one Bus assignment](skills/bus/SKILL.md#consult-a-returning-specialist).
+The mailbox owner can resume an exact native Codex request, inspect the private answer, then preview and approve their own attributed reply.
 
 Or just ask in chat:
 - *"Check Nonlocally model status and spin up a Claude Code worker on `glm` to refactor X."*
