@@ -3319,18 +3319,19 @@ def _consult_native(native: dict, action: str, key: str, question: bytes = b"", 
             }
         ):
             return error
-    _consult_check(
-        proc.returncode == 0,
-        "check COM8 native ownership and compatibility" if key == native["resume"]
-        else "native completion unconfirmed, use consult result only",
-    )
+    if action in ("result", "owner"):
+        _consult_check(proc.returncode == 0,
+                       "cannot verify the native turn, check the saved request and session owner before proceeding")
+    else:
+        _consult_check(proc.returncode == 0, "native completion unconfirmed, use consult result only")
     value = _consult_json(proc.stdout)
     if action == "submit" or (action == "result" and value.get("status") == "running"):
         reserved = action == "submit"
         _consult_check(
             value.get("ok") is reserved
             and value == {**binding, "ok": reserved, "status": "reserved" if reserved else "running"},
-            "unexpected native receipt, use consult result only",
+            "unexpected submission receipt, use consult result only" if reserved
+            else "unexpected running record, check the saved request and session owner before proceeding",
         )
         return value
     _consult_check(

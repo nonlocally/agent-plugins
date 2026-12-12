@@ -117,6 +117,8 @@ class ConsultReview(unittest.TestCase):
                              head_request_id=key, owner="native", workspace_bound=True, **self.capabilities))
         if action == "result":
             self.assertEqual(input, b"")
+            if self.problem == "failed result":
+                return done(dict(ok=False, status="failed", request_id=key, error=ERROR), 1)
             if not self.saved:
                 return done(dict(ok=False, status="failed", request_id=key, error="unknown request ID"), 1)
             self.assertEqual(key, self.saved["request_id"])
@@ -282,6 +284,19 @@ class ConsultReview(unittest.TestCase):
         self.assertEqual(self.step("result")["stage"], "running")
         self.saved = self.completed
         self.assertEqual(self.step("result")["reply"], ANSWER)
+        self.assertFalse(self.posts)
+
+    def test_failed_result_directs_to_reconciliation_without_relaunch(self):
+        self.submit()
+        before = self.journal()
+        self.problem = "failed result"
+        response = self.step("result", ok=False)
+        self.assertIn("saved request and session owner", response["error"])
+        self.assertNotIn("use consult result", response["error"])
+        self.assertEqual(self.journal(), before)
+        self.submit(ok=False)
+        self.start(ok=False)
+        self.assertEqual(self.calls, ["owner", "submit", "result"])
         self.assertFalse(self.posts)
 
     def test_old_or_interrupted_ack_cannot_start_a_fallback(self):

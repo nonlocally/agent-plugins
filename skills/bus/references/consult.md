@@ -69,6 +69,14 @@ nl-bus consult result "$mid" --hub "$hub" --agent "$me" --json
 
 At `running`, check `result` again later. This observation leaves the journal
 unchanged. No background Bus monitor, polling or automatic retry is installed.
+
+If `result` cannot verify the turn, pause the assignment. In the private
+journal, find the native request, original workspace, previous request and
+state directory. Use the recorded local COM8 installation and state to
+inspect `native codex result` for the new ID and `native codex owner` for
+the previous ID. A failed turn may still have advanced the conversation.
+An unknown ID alone cannot establish that it is safe to resubmit. Reconcile
+any uncertain outcome with the original owner. Keep the journal intact.
 Only `private_review` supplies an answer and a review digest.
 
 Review `reply` locally before another turn advances the session. Until posting,
