@@ -3189,8 +3189,15 @@ def _cmd_reply(args: argparse.Namespace) -> int:
 # A consult is an explicit one-shot consumer of a reviewed question. It does
 # not own a mailbox cursor, delegate the operator's Bus identity or install a hook.
 class _ConsultError(BusCliError):
-    def __init__(self, message: str) -> None:
-        super().__init__(message, code="consult_unconfirmed")
+    def __init__(self, message: str, *, code: str = "consult_unconfirmed") -> None:
+        super().__init__(message, code=code)
+
+
+def _consult_workspace_changed(op: str) -> _ConsultError:
+    return _ConsultError(
+        f"native workspace changed before dispatch, restore the original directory and repeat this exact {op}",
+        code="consult_workspace_changed",
+    )
 
 
 def _consult_check(ok: Any, message: str = "unverified consultation") -> None:
@@ -3296,8 +3303,8 @@ def _consult_native(native: dict, action: str, key: str, question: bytes = b"", 
         stderr=subprocess.DEVNULL, timeout=185 if action == "run" else 20,
     )
     if missing:
-        # A lock conflict is the only retryable native refusal. Check that it
-        # really left this ID unreserved before attempting the same turn.
+        # Only after a confirmed refusal. An unknown ID alone cannot rule
+        # out a delayed initializer that has yet to reserve this request.
         expected = {"request_id": key, "status": "failed", "ok": False, "error": "unknown request ID"}
         _consult_check(
             action == "result" and proc.returncode == 1
@@ -3312,10 +3319,11 @@ def _consult_native(native: dict, action: str, key: str, question: bytes = b"", 
     if action in ("run", "submit") and proc.returncode == 1:
         error = _consult_json(proc.stdout)
         if (
-            error.get("error_code") == "resume_busy" and error.get("ok") is False
+            error.get("error_code") in ("resume_busy", "workspace_changed") and error.get("ok") is False
             and isinstance(error.get("error"), str) and error["error"].strip()
+            and error["error"].encode("utf-8") and "\0" not in error["error"]
             and error == {
-                **binding, "ok": False, "status": "failed", "error_code": "resume_busy", "error": error["error"],
+                **binding, "ok": False, "status": "failed", "error_code": error["error_code"], "error": error["error"],
             }
         ):
             return error
@@ -3437,9 +3445,10 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
             record["stage"] != "sending", "reply outcome uncertain, check with the requester before any further action"
         )
     if op in ("run", "submit"):
-        _consult_check(not record or record["stage"] == "busy", "assignment already reserved, use consult result")
+        _consult_check(not record or record["stage"] in ("busy", "workspace_changed"),
+                       "assignment already reserved, use consult result")
         _consult_check(not record or record["native"].get("operation", "run") == op,
-                       "a busy retry must repeat the same operation")
+                       "a retry must repeat the same operation")
         root = _consult_select(conn, args, {"sender": args.sender, "bus": args.bus, "sha256": args.sha256})
         native = _consult_start(args, text)
         if op == "submit":
@@ -3448,16 +3457,17 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
             prior = record["native"]
             _consult_check(
                 root == record["root"] and all(prior[k] == v for k, v in native.items()),
-                "a busy retry must repeat the identical assignment and native options",
+                "a retry must repeat the identical assignment and native options",
             )
             native["request"] = prior["request"]
             _consult_native(native, "result", native["request"], missing=True)
         else:
             native["request"] = "consult-" + uuid.uuid4().hex
         owner = _consult_native(native, "owner", args.resume)
-        # Older COM8 reports only the stored binding. Do not gate historical results on this probe.
+        # Older COM8 may lack the probe. A saved workspace refusal needs
+        # positive evidence of restoration before forwarding the question.
         _consult_check(
-            owner.get("workspace_current", True) is True,
+            owner.get("workspace_current", record.get("stage") != "workspace_changed") is True,
             "COM8 could not verify the original workspace. Stopped before forwarding the question.",
         )
         if op == "submit":
@@ -3473,6 +3483,9 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
         save("pending")
         _consult_check(time.time() < root["expires"], "assignment expired")
         answer = _consult_native(native, op, native["request"], text.encode())
+        if answer.get("error_code") == "workspace_changed":
+            save("workspace_changed")
+            raise _consult_workspace_changed(op)
         if answer.get("error_code") == "resume_busy":
             save("busy")
             raise _ConsultError(f"native session busy, repeat this exact {op} when it is free")
@@ -3493,6 +3506,9 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
     if op == "result":
         if stage == "sent":
             return {"stage": "sent", "request_id": native["request"], **record["receipt"]}
+        if stage == "workspace_changed":
+            current()
+            raise _consult_workspace_changed(native.get("operation", "run"))
         pending = stage in ("pending", "reserved")
         _consult_check(pending or stage in ("returned", "reviewed", "previewed"))
         current()

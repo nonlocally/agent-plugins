@@ -136,6 +136,8 @@ class ConsultReview(unittest.TestCase):
         for flag in ("model", "effort"):
             if "--"+flag in argv:
                 record["requested_"+flag] = argv[argv.index("--"+flag)+1]
+        if self.problem == "workspace":
+            return done(dict(record, ok=False, status="failed", error_code="workspace_changed", error=ERROR), 1)
         if self.problem in ("busy", "different busy", "uncertain"):
             refusal = dict(record, ok=False, status="failed", error=ERROR)
             if self.problem != "uncertain":
@@ -306,6 +308,99 @@ class ConsultReview(unittest.TestCase):
         self.saved = self.completed
         self.assertEqual(self.step("result")["reply"], ANSWER)
         self.assertFalse(self.posts)
+
+    def check_workspace_retry(self, operation, other):
+        self.opts.extend(["--model", "synthetic", "--effort", "high"])
+        self.capabilities["workspace_current"] = True
+        self.problem = "busy"
+        operation(ok=False)
+        self.problem = "workspace"
+        refused = operation(ok=False)
+        self.assertEqual(refused["code"], "consult_workspace_changed")
+        before = self.journal()
+        self.assertEqual(self.step("result", ok=False), refused)
+        self.assertNotIn(ERROR.encode(), before)
+        self.problem = None
+        other(ok=False)
+        operation(question=QUESTION+"changed", ok=False)
+        self.opts[-1] = "low"
+        operation(ok=False)
+        self.opts[-1] = "high"
+        del self.capabilities["workspace_current"]
+        operation(ok=False)
+        self.capabilities["workspace_current"] = False
+        operation(ok=False)
+        self.capabilities["workspace_current"] = True
+        self.saved = dict(request_id=self.requests[0], status="running", ok=False, dir=str(self.work), resume=PRIOR)
+        operation(ok=False)
+        self.saved = None
+        self.problem = "changed owner"
+        operation(ok=False)
+        self.assertEqual(self.journal(), before)
+        self.assertEqual(self.requests, [self.requests[0]] * 2)
+        self.assertFalse(self.launched or self.submitted)
+
+        # The retry lost its response. Its native record can appear later.
+        self.problem = "interrupt"
+        operation(ok=False)
+        self.assertEqual(json.loads(self.journal())["record"]["stage"], "pending")
+        delayed, self.saved, self.problem = self.saved, None, None
+        self.step("result", ok=False)
+        operation(ok=False)
+        self.saved = delayed
+        if self.submitted:
+            self.assertEqual(self.step("result")["stage"], "running")
+            self.saved = self.completed
+        self.assertEqual(self.step("result")["reply"], ANSWER)
+        self.assertEqual(self.requests, [self.requests[0]] * 3)
+        self.assertEqual(self.submitted + self.launched, [QUESTION.encode()])
+        self.assertFalse(self.posts)
+
+    def test_run_workspace_retry_and_delayed_result(self):
+        self.check_workspace_retry(self.start, self.submit)
+
+    def test_submit_workspace_retry_and_delayed_result(self):
+        self.check_workspace_retry(self.submit, self.start)
+
+    def test_lost_workspace_refusal_cannot_reuse_earlier_permission(self):
+        self.capabilities["workspace_current"] = True
+        self.problem = "workspace"
+        self.start(ok=False)
+
+        def lose(*args, **kwargs):
+            response = self.native(*args, **kwargs)
+            if args[0][3] == "run":
+                response.stdout = b""
+            return response
+
+        with patch.object(subprocess, "run", lose):
+            self.assertEqual(self.start(ok=False)["code"], "consult_unconfirmed")
+        self.assertEqual(json.loads(self.journal())["record"]["stage"], "pending")
+        self.problem = None
+        self.start(ok=False)
+        self.step("result", ok=False)
+        self.assertEqual(self.requests, [self.requests[0]] * 2)
+        self.assertFalse(self.launched or self.posts)
+
+    def test_only_an_exact_workspace_receipt_can_authorize_retry(self):
+        self.opts.extend(["--model", "synthetic", "--effort", "high"])
+        self.problem = "workspace"
+        self.submit(ok=False)
+        native = json.loads(self.journal())["record"]["native"]
+        refusal = dict(ok=False, status="failed", error="workspace changed, missing or unbound",
+                       error_code="workspace_changed", request_id=native["request"], dir=str(self.work),
+                       resume=PRIOR, requested_model="synthetic", requested_effort="high")
+        legacy = dict(refusal)
+        del legacy["error_code"]
+        invalid = [legacy, *(dict(refusal, **change) for change in (
+            dict(ok=0), dict(status="running"), dict(error_code="unknown"), dict(error=" "),
+            dict(request_id="other"), dict(dir="/other"), dict(resume="other"), dict(requested_model=None),
+            dict(requested_effort="low"), dict(reply=ANSWER), dict(pending_request_id=native["request"]),
+        ))]
+        for rc, value in [(1, row) for row in invalid] + [(0, refusal), (2, refusal)]:
+            reply = subprocess.CompletedProcess([], rc, json.dumps(value).encode())
+            with patch.object(subprocess, "run", return_value=reply), self.assertRaises(self.cli["_ConsultError"]):
+                self.cli["_consult_native"](native, "submit", native["request"], QUESTION.encode())
 
     def test_failed_result_directs_to_reconciliation_without_relaunch(self):
         self.submit()
@@ -500,6 +595,17 @@ class ConsultReview(unittest.TestCase):
         self.assertEqual(len(self.launched), 1)
 
     def test_simultaneous_callers_share_one_turn_and_one_send(self):
+        self.check_simultaneous_callers()
+
+    def test_simultaneous_workspace_retries_share_one_turn_and_one_send(self):
+        self.capabilities["workspace_current"] = True
+        self.problem = "workspace"
+        self.start(ok=False)
+        self.problem = None
+        self.check_simultaneous_callers()
+        self.assertEqual(self.requests, [self.requests[0]] * 2)
+
+    def check_simultaneous_callers(self):
         def race(action, text, *options):
             args = ["consult", action, ROOT, "--hub", HUB, "--agent", ME, "--json", "--stdin", *options]
             request = self.cli["_build_parser"]().parse_args(args)

@@ -39,9 +39,8 @@ When COM8 reports `workspace_current`, both `run` and `submit` require it to
 be true before reserving the assignment or forwarding your question. After
 a refusal at this check, restore the original directory and explicitly repeat
 the command. Another directory at the same path can have a different identity.
-Older versions of either client can skip this check. COM8 rechecks at resume,
-so a later change can still leave a pending assignment. In that case use
-`result` and reconcile an uncertain outcome before any further action.
+Older versions of either client can skip this check. COM8 checks again during
+resume. A change after the first check can leave a pending assignment.
 
 Write a scoped question in a private file outside the shared project. Include
 only the information this consultant should see. The CLI sends the question
@@ -77,6 +76,18 @@ nl-bus consult result "$mid" --hub "$hub" --agent "$me" --json
 
 At `running`, check `result` again later. This observation leaves the journal
 unchanged. No background Bus monitor, polling or automatic retry is installed.
+
+If `run`, `submit` or `result` returns `code: consult_workspace_changed`,
+COM8 received the question but refused the turn before reserving it or
+calling Codex. Restore the original directory and repeat the **same** command,
+question and options. The CLI requires a positive `workspace_current` check,
+an unused request ID and the same native predecessor. It reuses that ID.
+An identical command already waiting on the assignment lock can do this too.
+
+Only a saved, verified `workspace_changed` refusal enables this recovery.
+If the caller disconnected, check `result` first. If COM8's response was
+lost before the CLI saved it, or an older version returned only error text,
+the assignment stays pending. Keep both state directories intact.
 
 If `result` cannot verify the turn, pause the assignment. In the private
 journal, find the native request, original workspace, previous request and
