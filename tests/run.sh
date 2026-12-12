@@ -3666,6 +3666,8 @@ last_compute() { tail -1 "$MOCK_COMPUTE_LOG" | python3 -c "import json,sys; r=js
 
 # 3. nlprop-api tests
 fresh_home
+check "nlprop-api: login, origin and profile parity plus single-job lookup beyond ps" \
+  python3 -IB "$ROOT/tests/test_compute_config.py"
 out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
 check "nlprop-api: missing key file fails and points to propagator.nonlocally.org" \
   bash -c 'test "$1" -ne 0 && grep -q "propagator.nonlocally.org" "$2"' _ "$?" "$T/err"
@@ -4121,6 +4123,9 @@ class _FakeClient:
             raise self._err
         return self._summary
 
+    def whoami(self, *, timeout=None):
+        return {}
+
 
 # Blocker 1: default auto-router stays strictly inside lab-vetted (never leaks into bound slurm-* workers)
 only_slurm = {
@@ -4522,6 +4527,8 @@ assert mod._auto_select_zone_and_backend(
 ) == ("lab-vetted", "podman-local", False)
 PY
 check "nlprop: auto-router enforces lab-vetted scope, online/zone/arch/GPU-model/held/max-GPU/image-support filters, and safe fleet fallback" test $? -eq 0
+check "nlprop: dry-run specs respect live image pins, account eligibility and backend zones" \
+  python3 -IB "$ROOT/tests/test_compute_routing.py"
 
 # 5. install.sh compute integration tests (non-blocking default, shims, --compute-key-stdin, --no-compute-key)
 fresh_home
