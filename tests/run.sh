@@ -982,6 +982,8 @@ out=$("$NL_BUS" list --json)
 check "nl-bus: list returns visible buses" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); names=[b["name"] for b in d["buses"]]; assert names==["general","research"]' "$out"
 
+check "nl-bus: strict direct and mailbox reply attribution, legacy fallback and printed acknowledgements" \
+  python3 -B "$ROOT/tests/test_bus_replies.py"
 check "nl-bus: Research matching, visibility, validation and unsupported versions" \
   python3 -B "$ROOT/tests/test_bus_research.py"
 out=$("$NL_BUS" research --hub "$MOCK_BUS_URL" --project lenses --direction optics --bus research --json)
