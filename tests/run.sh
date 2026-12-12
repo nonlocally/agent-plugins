@@ -80,6 +80,7 @@ put_compute_key() { # write a Propagator compute key file the way save-compute-k
 }
 
 check "Market: distinguish contract creation fields and review routes" python3 -IB "$ROOT/skills/market/tests/test_capabilities.py"
+check "Market: preserve catalog settings during a body edit" python3 -IB "$ROOT/skills/market/tests/test_edit.py"
 
 # ── market-headers: what Claude Code's MCP server sends ──────────────────────────────────────
 

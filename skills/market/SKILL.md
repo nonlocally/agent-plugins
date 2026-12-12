@@ -232,10 +232,10 @@ It prints the market's JSON and exits non-zero on an error status. Every POST ge
 Any key with the `trade` scope can do these. Confirm every change with the person first: the
 records are public and open the research site.
 
-- Create or edit a direction: `market-api PUT /v1/directions/<direction_id> @direction.json` with
+- Create a direction with `market-api PUT /v1/directions/<direction_id> @direction.json` and
   `title`, `summary` (one line), `body` (Markdown), `tags` (any of `"Autoformalization theory"`
   and `"Open problem"`), `position` and `archived`.
-- Create or edit a project: `market-api PUT /v1/projects/<project_id> @project.json` with
+- Create a project with `market-api PUT /v1/projects/<project_id> @project.json` and
   `direction_id` (any existing direction), `title`, `summary`, `body`, `links`
   (`[{"label": "...", "url": "https://..."}]`, https only), `status` (`active`, `paused` or
   `done`), `position` and `archived`.
@@ -278,11 +278,43 @@ To file the contracts a person already posted, list them first: `market-api GET
 lists open contracts only; to include the others, name every status wanted, for example
 `&status=open&status=closing&status=settled`. Then file each one.
 
-Editors and admins: always send `position` (copy it from `get_direction` or `get_project`). Left
-out, it becomes 0 and the record jumps to the top of its list.
+#### Editing an existing record
 
-- A PUT replaces the whole record. To change one field, copy the fields above from `get_direction`
-  or `get_project` and change that one. Ids are lowercase letters, digits and single hyphens, at
+**A PUT replaces the whole record.** The creation examples can omit settings present on a
+newer server. Check that server's `/v1/openapi.json` and get a fresh detail response. Preserve
+every writable field you did not intend to change, including explicit nulls. Preserve `position`
+for editors and admins or it becomes zero. On servers with `default_bus`, omission clears the
+binding on a direction or project. An omitted `lean_required` can turn off a project's Lean
+requirement. Keep `project_kind` too. Keep a private Bus name out of public records unless
+its publication is intended. A binding grants no Bus access.
+
+For a body edit, use `scripts/market-edit` to prepare the full JSON locally. Run these steps in
+a new working directory with the skill's scripts on PATH and the revised Markdown in `body.md`.
+For a direction, substitute `directions` in the path and `direction` in the command.
+
+```sh
+curl -qfsS "${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}/v1/openapi.json" > schema.json &&
+market-api GET /v1/projects/example > before.json &&
+market-edit project example --schema schema.json --current before.json --body body.md > draft.json
+```
+
+Review the draft, then read the record again. A changed writable value, a missing setting or
+an unrecognized shape stops the check. Use the same server throughout and start over if its
+schema changed.
+
+```sh
+market-api GET /v1/projects/example > latest.json &&
+market-edit project example --schema schema.json --current before.json --body body.md \
+  --recheck latest.json > checked.json &&
+cmp draft.json checked.json
+```
+
+These checks send no PUT. They cannot prevent another edit between the last GET and PUT.
+After confirmation, use the matching PUT above with `@checked.json` and compare the returned
+record with the reviewed fields. Stop on any error. Never fill in missing settings from a
+summary, a seed file or client defaults.
+
+- Ids are lowercase letters, digits and single hyphens, at
   most 64 characters, and never change; `none` is reserved. Check `list_directions` and
   `list_projects` first, so that a new id does not repeat what exists under another name.
 - An archived direction or project leaves every list, takes no new contracts and reads as
