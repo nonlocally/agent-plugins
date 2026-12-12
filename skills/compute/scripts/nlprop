@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -2031,6 +2031,7 @@ def _build_job_spec(
     *,
     client: PropagatorClient | None = None,
     trace: dict[str, Any] | None = None,
+    bind_plan: Callable[[Path | None, list[str]], PropagatorClient | None] | None = None,
 ) -> tuple[dict[str, Any], Path | None, bool]:
     image, input_path, command = _resolve_image_input_and_command(args)
     if not command:
@@ -2099,6 +2100,11 @@ def _build_job_spec(
             http_status=422,
         )
 
+    # Only an opted-in preview validates the environment before reading its input.
+    bound_env = None
+    if bind_plan is not None:
+        bound_env = _parse_env_pairs(args.env)
+        client = bind_plan(input_path, command)
     auto_routed = False
     if args.backend in (None, "auto") and client is not None:
         resolved_zone, resolved_backend, auto_routed = _auto_select_zone_and_backend(
@@ -2126,7 +2132,7 @@ def _build_job_spec(
     spec: dict[str, Any] = {
         "image": image,
         "command": command,
-        "env": _parse_env_pairs(args.env),
+        "env": _parse_env_pairs(args.env) if bound_env is None else bound_env,
         "resources": {
             "cpu_cores": cpus,
             "memory_gib": memory_gib,
@@ -2555,14 +2561,49 @@ def _format_routing_note(spec: Mapping[str, Any]) -> str:
     )
 
 
+def _plan_input_binding(path: Path | None, image: str, command: list[str]) -> dict[str, Any]:
+    """Only the selected file. Never dispatch to the directory packer."""
+    if path is None or not stat.S_ISREG(path.lstat().st_mode):
+        raise BlobArchiveError("Expected a regular file.")
+    argv = json.dumps(command, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    _, manifest = pack_file_tar_gz(path)
+    return {
+        "version": 1,
+        "classification": "public",
+        "file_sha256": manifest["files"][0]["sha256"],
+        "archive_sha256": manifest["digest"].removeprefix("sha256:"),
+        "image_sha256": hashlib.sha256(image.encode("utf-8")).hexdigest(),
+        "command_sha256": hashlib.sha256(argv).hexdigest(),
+    }
+
+
 def _cmd_plan(args: argparse.Namespace) -> int:
-    """Use the submit scorer without assembling a blob, sending a job or reserving capacity."""
-    client = None
-    if args.backend in (None, "auto") and args.trust_zone in (None, "lab-vetted"):
-        url, key = resolve_connection(url=args.url, require_auth=True)
-        client = PropagatorClient(url, key)
+    """Use the submit scorer without uploading, sending a job or reserving capacity."""
+    if args.bind_input and not (args.json and args.classification == "public"
+                                and args.input and _is_routing_pin(args.image or "")):
+        raise CliConfigError("--bind-input requires --json, --classification public, "
+                             "a digest-pinned --image and --input FILE.")
     trace: dict[str, Any] = {"image_hint": "unchecked", "slot_hint": "unchecked", "skipped_disjoint": []}
-    spec, _, _ = _build_job_spec(args, client=client, trace=trace)
+
+    def plan_client() -> PropagatorClient | None:
+        if args.backend in (None, "auto") and args.trust_zone in (None, "lab-vetted"):
+            url, key = resolve_connection(url=args.url, require_auth=True)
+            return PropagatorClient(url, key)
+        return None
+
+    if args.bind_input:
+        def bind(path: Path | None, command: list[str]) -> PropagatorClient | None:
+            trace["input_binding"] = _plan_input_binding(path, args.image, command)
+            return plan_client()
+
+        try:
+            spec, _, _ = _build_job_spec(args, trace=trace, bind_plan=bind)
+        except (PropagatorError, OSError, ValueError, OverflowError):
+            # Ordinary validation and packer errors can include paths or command arguments.
+            raise CliConfigError("Cannot bind plan. Check the job options, connection and "
+                                 "single readable regular --input file (no links or directories).") from None
+    else:
+        spec, _, _ = _build_job_spec(args, client=plan_client(), trace=trace)
     # Keep job contents, worker names and account membership out of the result.
     fields = ("cpu_cores", "memory_gib", "disk_gib", "shm_size_gib", "gpu_count", "walltime_s")
     resources = {name: spec["resources"][name] for name in fields}
@@ -2957,6 +2998,11 @@ def _add_job_options(parser: argparse.ArgumentParser, *, include_out_dir: bool) 
 class _ScrubbingArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that scrubs accidental secrets from CLI error messages."""
 
+    def _get_option_tuples(self, option_string: str) -> list[Any]:
+        # argparse consults this hook for abbreviations. Reading a file needs
+        # the complete flag, and "plan --b" must still mean "--backend".
+        return [opt for opt in super()._get_option_tuples(option_string) if opt[1] != "--bind-input"]
+
     def error(self, message: str) -> Any:
         self.print_usage(sys.stderr)
         self.exit(2, f"{self.prog}: error: {scrub_secrets(message, _env_secrets())}\n")
@@ -3004,6 +3050,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_images.set_defaults(func=_cmd_images)
 
     p_plan = sub.add_parser("plan", help="Explain a job route without uploading inputs or submitting.")
+    p_plan.add_argument(
+        "--bind-input", action="store_true",
+        help="Include local hashes in --json for one public --input file, pinned image and resolved command.",
+    )
     _add_job_options(p_plan, include_out_dir=False)
     p_plan.set_defaults(func=_cmd_plan)
 
