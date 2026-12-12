@@ -820,6 +820,11 @@ for alias, canonical in cases:
 
 # ── nl-bus: bus.nonlocally.org / COM8 /v1 CLI ────────────────────────────────────────────────
 
+check "nl-bus: reviewed consultations and recovery without a provider or broker" \
+  python3 -IB "$ROOT/tests/test_bus_consult.py"
+check "nl-bus: native ownership, identity and interrupted consultation controls" \
+  python3 -IB "$ROOT/tests/test_consult_review.py"
+
 BUS_T=$(mktemp -d)
 python3 "$ROOT/tests/mock_bus.py" "$BUS_T/port" "$BUS_T/log" &
 mock_bus=$!
