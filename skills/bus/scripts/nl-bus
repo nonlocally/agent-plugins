@@ -3402,9 +3402,13 @@ def _consult_post(conn: dict, args: argparse.Namespace, row: dict, body: str, ke
     result, _ = _v1_call(conn["url"], conn["token"], "reply", {
         "sender": args.agent, "id": args.msg_id, "message": body, "request_id": "consult-" + key[:48],
     })
+    return _consult_acceptance(result, args.msg_id, row)
+
+
+def _consult_acceptance(result: dict, parent: str, row: dict) -> dict:
     _consult_check(
-        result.get("ok") is True and CLIENT_MSG_ID_RE.fullmatch(result["id"]) and result["id"] != args.msg_id
-        and result["target"] == row["sender"] and result["in_reply_to"] == args.msg_id
+        result.get("ok") is True and CLIENT_MSG_ID_RE.fullmatch(result["id"]) and result["id"] != parent
+        and result["target"] == row["sender"] and result["in_reply_to"] == parent
         and result["conversation_id"] == row["conversation"]
         and type(result["correlation_version"]) is int and result["correlation_version"] == 1
         and result["conversation_expires_at"] == row["expires"]
@@ -3412,6 +3416,25 @@ def _consult_post(conn: dict, args: argparse.Namespace, row: dict, body: str, ke
         "reply unconfirmed, reconcile with the requester before any further action",
     )
     return {"reply_id": result["id"], "status": result["status"], "duplicate": result.get("duplicate", False)}
+
+
+def _consult_lookup(conn: dict, args: argparse.Namespace, record: dict, digest: str) -> dict:
+    """Read a retained acceptance. A missing record never authorizes a new send."""
+    request = "consult-" + record["key"][:48]
+    unresolved = "reply outcome uncertain, keep the journal and do not resend"
+    try:
+        result, _ = _v1_call(conn["url"], conn["token"], "reply_lookup", {
+            "sender": args.agent, "id": args.msg_id, "request_id": request, "body_sha256": digest,
+        })
+    except (BusCliError, OSError, ValueError, RuntimeError):
+        raise _ConsultError(unresolved) from None
+    _consult_check(
+        result.get("sender") == args.agent and result.get("request_id") == request
+        and result.get("body_sha256") == digest and result.get("status") == "accepted"
+        and result.get("expires_at") == record["root"]["expires"],
+        unresolved,
+    )
+    return _consult_acceptance(result, args.msg_id, record["root"])
 
 
 def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, text: str) -> dict:
@@ -3442,7 +3465,8 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
             "different consultation record",
         )
         _consult_check(
-            record["stage"] != "sending", "reply outcome uncertain, check with the requester before any further action"
+            record["stage"] != "sending" or op == "receipt",
+            "reply outcome uncertain, use consult receipt and do not resend",
         )
     if op in ("run", "submit"):
         _consult_check(not record or record["stage"] in ("busy", "workspace_changed"),
@@ -3500,6 +3524,23 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
     _consult_check(record, "no local consultation for this assignment")
     stage, root, native = record["stage"], record["root"], record["native"]
 
+    if op == "receipt":
+        _consult_check(stage in ("sending", "sent"), "no attempted reply for this assignment")
+        digest = record.get("body_sha256", args.body_sha256)
+        if stage == "sent" and digest is None:
+            return {"stage": "sent", **record["receipt"]}
+        review = _consult_digest([key, root, native, record["result"]])
+        _consult_check(
+            isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+            and args.body_sha256 in (None, digest) and _consult_digest([review, digest]) == record["preview"],
+            "use --body-sha256 with body_sha256 from the original preview",
+        )
+        if stage == "sending":
+            record["receipt"] = _consult_lookup(conn, args, record, digest)
+            record["body_sha256"] = digest
+            save("sent")
+        return {"stage": "sent", "body_sha256": digest, **record["receipt"]}
+
     def current() -> None:
         _consult_check(_consult_select(conn, args, root) == root, "selected assignment changed")
 
@@ -3544,6 +3585,7 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
     )
     if stage != "sent":
         current()
+        record["body_sha256"] = body_hash
         save("sending")
         _consult_check(time.time() < root["expires"], "assignment expired")
         record["receipt"] = _consult_post(conn, args, root, body, key)
@@ -3554,8 +3596,9 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
 def _cmd_consult(args: argparse.Namespace) -> int:
     try:
         _consult_check(AGENT_ID_RE.fullmatch(args.agent) and CLIENT_MSG_ID_RE.fullmatch(args.msg_id))
-        text = "" if args.consult_op == "result" else _read_message_input(args)
-        _consult_check(args.consult_op == "result" or (text.strip() and "\0" not in text), "invalid operator input")
+        read_only = args.consult_op in ("result", "receipt")
+        text = "" if read_only else _read_message_input(args)
+        _consult_check(read_only or (text.strip() and "\0" not in text), "invalid operator input")
         conn = _get_connection(args.hub)
         hub = _normalize_hub_origin(conn["url"])
         _consult_check(args.hub == "local" or _normalize_hub_origin(args.hub) == hub, "unexpected hub alias")
@@ -7717,14 +7760,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ("result", "Recover the private consultant response. Never launches a new turn."),
         ("preview", "Prepare your attributed answer from stdin without sending."),
         ("post", "Reply once using the approved preview and identical stdin."),
+        ("receipt", "Look up the attempted reply without sending or starting a turn."),
     ):
         step = steps.add_parser(op, help=purpose, description=purpose, allow_abbrev=False)
         step.add_argument("msg_id", help="Exact root assignment ID")
         step.add_argument("--hub", required=True, help="Explicit hub origin or local")
         step.add_argument("--agent", required=True, help="Your recipient registration ID")
         step.add_argument("--json", action="store_true", help="Emit JSON (always used for consultations)")
-        if op != "result":
+        if op not in ("result", "receipt"):
             step.add_argument("--stdin", action="store_true", required=True, help="Read reviewed UTF-8 text")
+        if op == "receipt":
+            step.add_argument("--body-sha256", help="body_sha256 from preview, needed for older uncertain posts")
         if op in ("run", "submit"):
             step.add_argument("--bus", required=True, help="Exact bus name")
             step.add_argument("--sender", required=True, help="Exact original sender ID")

@@ -133,6 +133,27 @@ turn, repeat the identical `run` or `submit` after the lock clears. Keep the
 original operation, question and options. The CLI rechecks that
 the request ID remains unused and the prior request still owns the session.
 Repeating an identical confirmed post returns its saved receipt. After posting,
-`result` recovers the receipt and private continuation handle. A missing or
-uncertain receipt requires reconciliation with the requester. Keep the journal
-intact. Never send a second message to test delivery.
+`result` recovers the receipt and private continuation handle.
+
+### If the final post loses its acknowledgement
+
+Keep the original journal and the preview's `body_sha256`. Use the same
+account, hub, mailbox owner and assignment ID.
+
+```sh
+nl-bus consult receipt "$mid" --hub "$hub" --agent "$me" --json
+```
+
+If the journal already says `sent`, this reads the saved receipt locally.
+For an uncertain post, a supporting hub can look up the original acceptance
+by sender, parent, request ID and the digest of the **attributed** reply.
+For an older journal, set `digest` to `body_sha256` from the original preview
+and add `--body-sha256 "$digest"`.
+This is different from the approval digest or the hash of the draft alone.
+No answer text is submitted. The lookup neither launches a model nor posts a reply.
+
+A matching acceptance lets the caller save the child ID, even after the
+conversation ends. It does not prove delivery. An older hub, lost access,
+a missing or expired record or any mismatch leaves the outcome unresolved.
+Never resend to test delivery. Ask the requester to check their receipt
+separately. Identical text under another request ID cannot settle this lookup.

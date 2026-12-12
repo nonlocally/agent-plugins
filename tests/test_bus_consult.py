@@ -47,6 +47,7 @@ class Consult(unittest.TestCase):
         self.workspace.mkdir()
         self.com8.touch()
         self.calls, self.writes, self.lookups = [], [], []
+        self.receipt_queries, self.reply_override = [], {}
         self.returned = self.response = self.problem = None
 
         # Install just the shipped script in a temporary package, like the CLI shim.
@@ -111,6 +112,17 @@ class Consult(unittest.TestCase):
         if op == "receipt":
             self.assertEqual(payload, {"id": PARENT})
             return self.receipt, {}
+        if op == "reply_lookup":
+            self.receipt_queries.append(payload)
+            request, = self.writes
+            self.assertEqual(payload, {
+                "sender": OWNER, "id": PARENT, "request_id": request["request_id"],
+                "body_sha256": sha(request["message"]),
+            })
+            if self.problem == "lookup offline":
+                raise TimeoutError(PRIVATE)
+            return {**payload, **self.outcome, "expires_at": self.receipt["expires_at"],
+                    **self.reply_override}, {}
         self.assertEqual(op, "reply")
         self.writes.append(payload)
         if self.problem == "lost send":
@@ -165,7 +177,7 @@ class Consult(unittest.TestCase):
 
     def invoke(self, op, more=(), text="", *, ok=True):
         argv = ["consult", op, PARENT, "--agent", OWNER, "--hub", HUB, "--json", *more]
-        if op != "result":
+        if op not in ("result", "receipt"):
             argv.append("--stdin")
         output = io.StringIO()
         with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(text.encode()))), redirect_stdout(output):
@@ -401,6 +413,82 @@ print(json.dumps(data))
         self.outcome["target"] = OWNER
         self.post(approval, ok=False)
         self.post(approval, ok=False)
+        self.assertEqual(len(self.writes), 1)
+
+    def lose_post(self):
+        preview = self.preview(self.review())
+        self.problem = "lost send"
+        self.post(preview["preview_sha256"], ok=False)
+        self.problem = None
+        path, = (self.state / "bus/consult").glob("*.json")
+        self.assertEqual(json.loads(path.read_bytes())["record"]["stage"], "sending")
+        return preview, path
+
+    def test_recover_only_the_original_acceptance_without_another_turn(self):
+        preview, path = self.lose_post()
+        calls = self.calls.copy()
+        original, inbox = self.lookups.copy(), self.snapshot()
+        # Local artifacts or conversation liveness cannot prove what the broker accepted.
+        self.workspace.rmdir()
+        self.com8.unlink()
+        with patch.object(time, "time", return_value=self.receipt["expires_at"] + 1):
+            reply = self.invoke("receipt")
+        self.assertEqual((reply["stage"], reply["status"], reply["reply_id"]), ("sent", "accepted", CHILD))
+        self.assertEqual(reply["body_sha256"], preview["body_sha256"])
+        self.assertEqual(json.loads(path.read_bytes())["record"]["stage"], "sent")
+        self.assertEqual(self.invoke("result")["reply_id"], CHILD)
+        self.assertTrue(self.post(preview["preview_sha256"])["replayed"])
+        self.assertEqual(self.invoke("receipt")["reply_id"], CHILD)
+        self.assertEqual(self.lookups, original + ["reply_lookup"])
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(self.snapshot(), inbox)
+
+    def test_old_sending_record_needs_the_attributed_digest(self):
+        preview, path = self.lose_post()
+        data = json.loads(path.read_bytes())
+        data["record"].pop("body_sha256", None)
+        data["sha256"] = self.cli["_consult_digest"](data["record"])
+        path.write_text(json.dumps(data))
+        before = path.read_bytes()
+        self.invoke("receipt", ok=False)
+        for bad in (preview["preview_sha256"], sha(ANSWER), "", "A" * 64):
+            self.invoke("receipt", ["--body-sha256", bad], ok=False)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(self.receipt_queries)
+        result = self.invoke("receipt", ["--body-sha256", preview["body_sha256"]])
+        self.assertEqual(result["reply_id"], CHILD)
+        self.assertEqual(len(self.receipt_queries), 1)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_lookup_is_for_reviewed_attempts_only(self):
+        self.invoke("receipt", ok=False)
+        review = self.review()
+        self.invoke("receipt", ok=False)
+        body_hash = self.preview(review)["body_sha256"]
+        self.invoke("receipt", ["--body-sha256", body_hash], ok=False)
+        self.assertFalse(self.receipt_queries or self.writes)
+
+    def test_missing_or_mismatched_lookup_keeps_sending_unresolved(self):
+        preview, path = self.lose_post()
+        original = path.read_bytes()
+        self.invoke("receipt", ["--body-sha256", sha(ANSWER)], ok=False)
+        self.assertFalse(self.receipt_queries)
+        self.problem = "lookup offline"
+        self.invoke("receipt", ok=False)
+        self.problem = None
+        for change in (
+            {"ok": False}, {"sender": PEER}, {"target": OWNER}, {"id": PARENT},
+            {"id": "other"}, {"request_id": "different"}, {"in_reply_to": CHILD},
+            {"body_sha256": sha(ANSWER)}, {"conversation_id": "other"},
+            {"correlation_version": True}, {"status": "delivered"}, {"expires_at": 0},
+            {"conversation_expires_at": None}, {"status": "leased"},
+        ):
+            self.reply_override = change
+            self.invoke("receipt", ok=False)
+            self.assertEqual(path.read_bytes(), original)
+        self.post(preview["preview_sha256"], ok=False)
+        self.invoke("result", ok=False)
         self.assertEqual(len(self.writes), 1)
 
     def test_edited_local_record_stops_before_execution(self):
