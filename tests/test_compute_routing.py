@@ -89,10 +89,20 @@ class RoutingTests(unittest.TestCase):
         spec, routed = p.dry_run("photonics", classification="mit_low_risk_research")
         self.assertEqual((spec["backend_kind"], routed), (APPLE, True))
 
-    def test_matching_literal_claims_need_no_extra_lookup(self):
+    def test_matching_literal_claims_without_apple_need_no_extra_lookup(self):
         p = Probe()
-        self.assertEqual(p.dry_run("photonics-gds")[0]["backend_kind"], APPLE)
+        p.workers = [worker(PODMAN, ["photonics-gds"])]
+        self.assertEqual(p.dry_run("photonics-gds")[0]["backend_kind"], PODMAN)
         self.assertEqual(p.calls, [("GET", "/v1/fleet/summary")])
+
+    def test_server_can_remap_even_a_builtin_alias(self):
+        for ref, expected in ((PHOTONICS, APPLE), (CUDA, PODMAN)):
+            with self.subTest(backend=expected):
+                p = Probe()
+                p.identity["curated_images"] = {**REGISTRY, "photonics-gds": ref}
+                spec, routed = p.dry_run("photonics-gds")
+                self.assertEqual((spec["backend_kind"], routed), (expected, True))
+                self.assertEqual(p.calls, [("GET", "/v1/fleet/summary"), ("GET", "/v1/whoami")])
 
     def test_sensitive_profiles_keep_literal_image_matching(self):
         for tier in ("lab_private_nda", "restricted"):
@@ -114,6 +124,61 @@ class RoutingTests(unittest.TestCase):
             with self.subTest(image=image, count=count):
                 spec, _ = Probe().dry_run(image, "--gpus", str(count))
                 self.assertEqual((spec["backend_kind"], spec["resources"]["gpu_count"]), (PODMAN, count))
+
+    def test_disjoint_claims_do_not_route_an_unadvertised_cpu_pin(self):
+        unknown = pin("custom-eval")
+        for image in (unknown, LEAN, "lean-physlib"):
+            with self.subTest(image=image):
+                p = Probe()
+                p.workers = [worker(APPLE, ["python-sci-cpu"])]
+                spec, routed = p.dry_run(image, "--gpus", "0")
+                self.assertEqual((spec["backend_kind"], routed), (PODMAN, False))
+                self.assertEqual((spec["image"], spec["trust_zone"]), (image, "lab-vetted"))
+
+    def test_literal_digest_and_legacy_fleet_remain_usable(self):
+        image = pin("custom-eval")
+        for claim in ([image], [], None):
+            with self.subTest(claim=claim):
+                p = Probe()
+                p.identity = OSError("offline")
+                apple = worker(APPLE, claim)
+                if claim is None:
+                    del apple["supported_images"]
+                p.workers = [apple]
+                spec, routed = p.dry_run(image)
+                self.assertEqual((spec["backend_kind"], routed), (APPLE, True))
+                self.assertEqual(spec["image"], image)
+
+    def test_cpu_alias_of_amd64_image_even_when_all_workers_name_it(self):
+        alias = "alternate"
+        for tier in ("public", "mit_low_risk_research"):
+            for original in ("pytorch-cu128", "nlop-train"):
+                with self.subTest(tier=tier, original=original):
+                    p = Probe()
+                    ref = pin(original)
+                    p.identity["curated_images"] = {original: ref, alias: ref}
+                    p.workers = [worker(APPLE, [alias]), worker(PODMAN, [alias])]
+                    spec, routed = p.dry_run(alias, "--gpus", "0", classification=tier)
+                    self.assertEqual((spec["backend_kind"], routed), (PODMAN, True))
+                    self.assertEqual(spec["image"], alias)
+                    self.assertEqual(spec["resources"]["gpu_count"], 0)
+                    self.assertEqual(p.calls.count(("GET", "/v1/whoami")), 1)
+
+    def test_apple_only_alias_uses_registry_when_available(self):
+        alias = "alternate"
+        for response, backend in (
+            ({"curated_images": [{"alias": alias, "ref": CUDA},
+                                 {"alias": "pytorch-cu128", "ref": CUDA}]}, PODMAN),
+            ({"curated_images": {alias: pin("other"), "pytorch-cu128": CUDA}}, APPLE),
+            ({}, APPLE),
+            (OSError("offline"), APPLE),
+        ):
+            with self.subTest(response=response):
+                p = Probe()
+                p.identity = response
+                p.workers = [worker(APPLE, [])]
+                spec, routed = p.dry_run(alias)
+                self.assertEqual((spec["backend_kind"], routed), (backend, backend == APPLE))
 
     def test_nonmember_or_unknown_account_does_not_score_a_restricted_worker(self):
         for identity in ({"account_id": "other"}, {}, OSError("offline")):
