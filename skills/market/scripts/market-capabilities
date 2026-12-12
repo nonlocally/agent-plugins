@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Report advertised REST fields from /v1/openapi.json on stdin. Never make requests."""
+
+import json
+import sys
+
+
+def inspect_schema(doc):
+    paths = doc["paths"]
+    contracts = "/v1/contracts"
+    item = contracts + "/{contract_id}"
+
+    def fields(schema):
+        if "$ref" in schema:
+            prefix = "#/components/schemas/"
+            ref = schema["$ref"]
+            if not ref.startswith(prefix) or "/" in ref[len(prefix) :]:
+                raise ValueError("unsupported schema reference")
+            schema = doc["components"]["schemas"][ref[len(prefix) :]]
+        if schema.get("type") != "object" or not isinstance(
+            schema.get("properties"), dict
+        ):
+            raise ValueError("unsupported schema shape")
+        return schema["properties"]
+
+    def request(path, method="post"):
+        body = paths[path][method]["requestBody"]
+        return fields(body["content"]["application/json"]["schema"])
+
+    def response(path):
+        if "get" not in paths.get(path, {}):
+            return {}
+        body = paths[path]["get"]["responses"]["200"]
+        return fields(body["content"]["application/json"]["schema"])
+
+    def confirms(props):
+        return props.get("confirm_public", {}).get("type") == "boolean"
+
+    create = request(contracts)
+    if not {"targets", "environment_id", "audience"} <= create.keys():
+        raise ValueError("unrecognized contract schema")
+    audience = item + "/audience"
+    reviews = item + "/reviews"
+    quality = response(item + "/quality")
+    gate = fields(quality["gate"]) if "gate" in quality else {}
+    return {
+        "create_confirm_public": confirms(create),
+        "audience_confirm_public": "patch" in paths.get(audience, {})
+        and confirms(request(audience, "patch")),
+        "quality_gate": "statement_sha256" in quality
+        and {"enabled", "postable", "blocked_by"} <= gate.keys(),
+        "statement_reviews": "post" in paths.get(reviews, {})
+        and {"statement_sha256", "passes", "reasons"} <= request(reviews).keys(),
+        "fee_quotes": {"fee", "charging", "reward_ok"} <= response("/v1/fees").keys(),
+    }
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(inspect_schema(json.load(sys.stdin)), indent=2))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        sys.exit("Could not verify the Market schema. Keep the draft local.")
