@@ -35,6 +35,14 @@ Set `prior` to the latest completed native request ID in the original workspace
 and run from that directory. The CLI checks native ownership and workspace
 binding. It never starts a replacement session or transfers ownership.
 
+When COM8 reports `workspace_current`, both `run` and `submit` require it to
+be true before reserving the assignment or forwarding your question. After
+a refusal at this check, restore the original directory and explicitly repeat
+the command. Another directory at the same path can have a different identity.
+Older versions of either client can skip this check. COM8 rechecks at resume,
+so a later change can still leave a pending assignment. In that case use
+`result` and reconcile an uncertain outcome before any further action.
+
 Write a scoped question in a private file outside the shared project. Include
 only the information this consultant should see. The CLI sends the question
 on stdin, without automatically forwarding mailbox contents, IDs or a return

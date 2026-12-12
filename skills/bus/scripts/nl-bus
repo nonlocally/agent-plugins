@@ -3455,6 +3455,11 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
         else:
             native["request"] = "consult-" + uuid.uuid4().hex
         owner = _consult_native(native, "owner", args.resume)
+        # Older COM8 reports only the stored binding. Do not gate historical results on this probe.
+        _consult_check(
+            owner.get("workspace_current", True) is True,
+            "COM8 could not verify the original workspace. Stopped before forwarding the question.",
+        )
         if op == "submit":
             # An older COM8 can still run this assignment. Stop before saving
             # pending or sending any question bytes to an unsupported command.

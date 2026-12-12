@@ -208,6 +208,23 @@ class ConsultReview(unittest.TestCase):
         self.assertEqual(self.launched, [QUESTION.encode()])
         self.assertEqual(json.loads(self.journal())["record"]["version"], 1)
 
+    def test_workspace_observation_before_forwarding_only(self):
+        values = (False, None, 1, 0, 1.0, "true", [], {})
+        for value in values:
+            self.capabilities = {"submit_version": 1, "workspace_current": value}
+            for operation in (self.start, self.submit):
+                with self.subTest(value=value, operation=operation.__name__):
+                    failure = operation(ok=False)
+                    self.assertIn("original workspace", failure["error"])
+                    self.assertFalse(any((self.bus / "bus/consult").glob("*.json")))
+        self.assertEqual(self.calls, ["owner"] * (2 * len(values)))
+        self.assertFalse(self.requests or self.submitted or self.launched or self.posts)
+        self.capabilities["workspace_current"] = True
+        self.assertEqual(self.start(), dict(ok=True, stage="ready"))
+        self.capabilities["workspace_current"] = False
+        self.assertEqual(self.step("result")["reply"], ANSWER)
+        self.assertEqual(self.launched, [QUESTION.encode()])
+
     def test_background_requires_separate_retrieval_review_and_post(self):
         inbox = (self.box / "inbox.jsonl").read_bytes()
         self.assertEqual(self.submit(), dict(ok=True, stage="reserved"))
@@ -276,7 +293,11 @@ class ConsultReview(unittest.TestCase):
         self.submit(ok=False)
         self.assertEqual(self.journal(), busy)
         self.assertFalse(self.submitted)
-        self.capabilities = {"submit_version": 1}
+        self.capabilities = {"submit_version": 1, "workspace_current": False}
+        self.submit(ok=False)
+        self.assertEqual(self.journal(), busy)
+        self.assertFalse(self.submitted)
+        self.capabilities["workspace_current"] = True
         self.submit()
         self.assertEqual(self.calls[-3:], ["result", "owner", "submit"])
         self.assertEqual(self.requests, [self.requests[0]] * 2)
