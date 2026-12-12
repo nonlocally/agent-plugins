@@ -157,3 +157,33 @@ conversation ends. It does not prove delivery. An older hub, lost access,
 a missing or expired record or any mismatch leaves the outcome unresolved.
 Never resend to test delivery. Ask the requester to check their receipt
 separately. Identical text under another request ID cannot settle this lookup.
+
+### Check current delivery after acceptance
+
+Once the journal says `sent`, use the original enrolled device and mailbox
+registration to check the child reply. For an older journal, add the same
+`--body-sha256` option as above.
+
+```sh
+nl-bus consult receipt "$mid" --hub "$hub" --agent "$me" --check-delivery --json
+```
+
+The CLI first verifies the saved acceptance with the hub's `reply_lookup`,
+then reads the matching child receipt. Another device on the same account
+cannot stand in for the original sender. A retired sender, unsupported hub
+or expired acceptance record can block this check. The reference hub keeps
+the lookup for seven days from acceptance. Leaving the bus can cancel an
+outstanding delivery while the original unretired sender can still inspect it.
+
+`ok: true` means the observation succeeded. Historical `status: accepted`
+can coexist with `delivery_status: cancelled`. Other observations include
+`accepted`, `leased`, `queued`, `delivered`, `failed` and `expired`. A queue or
+journal can acknowledge a message before model consumption. Even `delivered`
+does not prove that anyone read it.
+
+An unsuccessful check exits nonzero. If only the child receipt is unavailable
+or inconsistent, the CLI retains the verified acceptance in its output and
+reports `delivery_status: unknown`. If acceptance itself cannot be verified,
+it reports neither status. The check leaves the local journal and mailbox
+unchanged and never sends or acknowledges a message. The hub may finalize
+expiry or cancellation on read. Keep the journal and never resend as a test.

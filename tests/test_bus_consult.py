@@ -75,6 +75,10 @@ class Consult(unittest.TestCase):
             "conversation_id": CONVERSATION, "correlation_version": 1,
             "created_at": time.time() - 10, "expires_at": time.time() + 600,
         }
+        self.delivery = {
+            **self.receipt, "id": CHILD, "in_reply_to": PARENT, "detail": PRIVATE,
+            "created_at": self.receipt["created_at"] + 1, "updated_at": self.receipt["created_at"] + 2,
+        }
         self.outcome = {
             "ok": True, "id": CHILD, "status": "accepted", "in_reply_to": PARENT,
             "target": PEER, "conversation_id": CONVERSATION, "correlation_version": 1,
@@ -110,6 +114,10 @@ class Consult(unittest.TestCase):
         if op == "snapshot":
             return {"ok": True, "buses": [{"name": "lab", "agents": self.agents}], **self.viewer}, {}
         if op == "receipt":
+            if payload == {"id": CHILD}:
+                if self.problem == "receipt offline":
+                    raise self.cli["BusCliError"](PRIVATE, code="not_found")
+                return self.delivery, {}
             self.assertEqual(payload, {"id": PARENT})
             return self.receipt, {}
         if op == "reply_lookup":
@@ -460,6 +468,130 @@ print(json.dumps(data))
         self.assertEqual(result["reply_id"], CHILD)
         self.assertEqual(len(self.receipt_queries), 1)
         self.assertEqual(len(self.writes), 1)
+
+    def test_delivery_is_fresh_read_only_and_separate_from_saved_acceptance(self):
+        preview, path = self.lose_post()
+        calls, inbox = self.calls.copy(), self.snapshot()
+        self.lookups.clear()
+        pending = path.read_bytes()
+        self.invoke("receipt", ["--check-delivery"], ok=False)
+        self.assertEqual(path.read_bytes(), pending)
+        self.assertEqual(self.lookups, [])
+        saved = self.invoke("receipt")
+        self.assertEqual(self.lookups, ["reply_lookup"])
+        self.assertEqual(saved, {
+            "ok": True, "stage": "sent", "status": "accepted", "duplicate": False,
+            "body_sha256": preview["body_sha256"], "reply_id": CHILD,
+        })
+        original = path.read_bytes()
+        self.workspace.rmdir()
+        self.com8.unlink()
+        for status in ("accepted", "leased", "queued", "delivered", "failed", "cancelled", "expired"):
+            with self.subTest(status=status):
+                self.lookups.clear()
+                self.delivery["status"] = status
+                if status == "expired":
+                    self.delivery["updated_at"] = self.delivery["expires_at"] + 10
+                observed = self.invoke("receipt", ["--check-delivery"])
+                self.assertEqual(observed, {
+                    "ok": True, "stage": "sent", "status": "accepted", "delivery_status": status,
+                })
+                self.assertEqual(self.invoke("receipt"), saved)
+                self.assertEqual(self.lookups, ["reply_lookup", "receipt"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.snapshot(), inbox)
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_delivery_checks_saved_child_and_sender_before_reading_receipt(self):
+        self.invoke("receipt", ["--check-delivery"], ok=False)
+        self.assertFalse((self.state / "bus/consult").exists())
+        self.post(self.preview(self.review())["preview_sha256"])
+        path, = (self.state / "bus/consult").glob("*.json")
+        original = path.read_bytes()
+        for change in (
+            {"sender": PEER}, {"target": OWNER}, {"id": "m_" + "7"*32},
+            {"body_sha256": sha(ANSWER)}, {"request_id": "other"}, {"in_reply_to": CHILD},
+            {"correlation_version": True}, {"conversation_id": "c_" + "8"*32},
+            {"status": "delivered"}, {"ok": False}, None,
+        ):
+            with self.subTest(change=change):
+                self.lookups.clear()
+                self.problem = "lookup offline" if change is None else None
+                self.reply_override = change or {}
+                result = self.invoke("receipt", ["--check-delivery"], ok=False)
+                self.assertEqual(set(result), {"ok", "error", "code"})
+                self.assertEqual(self.lookups, ["reply_lookup"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_delivery_unavailable_keeps_verified_history_and_no_last_known_state(self):
+        self.post(self.preview(self.review())["preview_sha256"])
+        path, = (self.state / "bus/consult").glob("*.json")
+        original, valid = path.read_bytes(), self.delivery
+        self.assertEqual(self.invoke("receipt", ["--check-delivery"])["delivery_status"], "delivered")
+        for change in (
+            {"ok": 1}, {"error": PRIVATE}, {"id": PARENT}, {"in_reply_to": None},
+            {"conversation_id": "c_" + "8"*32},
+            {"correlation_version": True}, {"correlation_version": 1.0}, {"status": "replied"},
+            {"status": "unknown"}, {"expires_at": valid["expires_at"] + 1},
+            {"created_at": self.receipt["created_at"] - 1}, {"created_at": valid["expires_at"]},
+            {"updated_at": valid["created_at"] - 1}, {"created_at": True},
+            {"updated_at": float("inf")}, {"created_at": float("nan")}, None,
+        ):
+            with self.subTest(change=change):
+                self.lookups.clear()
+                self.problem = "receipt offline" if change is None else None
+                self.delivery = {**valid, **(change or {})}
+                result = self.invoke("receipt", ["--check-delivery"], ok=False)
+                self.assertTrue(result.pop("error"))
+                self.assertEqual(result, {
+                    "ok": False, "stage": "sent", "status": "accepted",
+                    "delivery_status": "unknown", "code": "consult_unconfirmed",
+                })
+                self.assertEqual(self.lookups, ["reply_lookup", "receipt"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_delivery_refuses_changed_local_acceptance_even_with_recomputed_checksum(self):
+        self.post(self.preview(self.review())["preview_sha256"])
+        path, = (self.state / "bus/consult").glob("*.json")
+        original = path.read_bytes()
+        for change in (
+            {"status": "delivered"}, {"duplicate": 0}, {"reply_id": PARENT},
+            {"reply_id": "m_" + "9"*32}, {"detail": PRIVATE},
+        ):
+            with self.subTest(change=change):
+                self.lookups.clear()
+                data = json.loads(original)
+                data["record"]["receipt"].update(change)
+                data["sha256"] = self.cli["_consult_digest"](data["record"])
+                path.write_text(json.dumps(data))
+                changed = path.read_bytes()
+                result = self.invoke("receipt", ["--check-delivery"], ok=False)
+                self.assertEqual(set(result), {"ok", "error", "code"})
+                self.assertNotIn("receipt", self.lookups)
+                self.assertEqual(path.read_bytes(), changed)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_delivery_legacy_journal_requires_original_preview_digest(self):
+        preview = self.preview(self.review())
+        self.post(preview["preview_sha256"])
+        path, = (self.state / "bus/consult").glob("*.json")
+        data = json.loads(path.read_bytes())
+        data["record"].pop("body_sha256")
+        data["sha256"] = self.cli["_consult_digest"](data["record"])
+        path.write_text(json.dumps(data))
+        original = path.read_bytes()
+        self.lookups.clear()
+        self.assertEqual(self.invoke("receipt")["reply_id"], CHILD)
+        self.invoke("receipt", ["--check-delivery"], ok=False)
+        self.invoke("receipt", ["--check-delivery", "--body-sha256", sha(ANSWER)], ok=False)
+        self.assertEqual(self.lookups, [])
+        result = self.invoke("receipt", ["--check-delivery", "--body-sha256", preview["body_sha256"]])
+        self.assertEqual(result["delivery_status"], "delivered")
+        self.assertEqual(self.lookups, ["reply_lookup", "receipt"])
+        self.assertEqual(path.read_bytes(), original)
 
     def test_lookup_is_for_reviewed_attempts_only(self):
         self.invoke("receipt", ok=False)

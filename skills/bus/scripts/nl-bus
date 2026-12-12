@@ -3189,8 +3189,8 @@ def _cmd_reply(args: argparse.Namespace) -> int:
 # A consult is an explicit one-shot consumer of a reviewed question. It does
 # not own a mailbox cursor, delegate the operator's Bus identity or install a hook.
 class _ConsultError(BusCliError):
-    def __init__(self, message: str, *, code: str = "consult_unconfirmed") -> None:
-        super().__init__(message, code=code)
+    def __init__(self, message: str, *, code: str = "consult_unconfirmed", extra: dict | None = None) -> None:
+        super().__init__(message, code=code, extra=extra)
 
 
 def _consult_workspace_changed(op: str) -> _ConsultError:
@@ -3437,6 +3437,43 @@ def _consult_lookup(conn: dict, args: argparse.Namespace, record: dict, digest: 
     return _consult_acceptance(result, args.msg_id, record["root"])
 
 
+def _consult_delivery(conn: dict, args: argparse.Namespace, record: dict, digest: str) -> dict:
+    """Revalidate the sender's retained acceptance before reading the child receipt."""
+    root, saved = record["root"], record["receipt"]
+    _consult_check(
+        AGENT_ID_RE.fullmatch(root["sender"]) and root["sender"] != args.agent
+        and re.fullmatch(r"c_[0-9a-f]{32}", root["conversation"])
+        and all(type(root[k]) in (int, float) and math.isfinite(root[k]) for k in ("created", "expires"))
+        and root["created"] < root["expires"]
+        and CLIENT_MSG_ID_RE.fullmatch(saved["reply_id"]) and saved["reply_id"] != args.msg_id
+        and saved["status"] == "accepted" and type(saved["duplicate"]) is bool,
+        "no matching saved acceptance, keep the journal and do not resend",
+    )
+    # Both endpoints can read a receipt. Only reply_lookup proves sender ownership
+    # and binds the saved child to the reviewed bytes and this specific attempt.
+    accepted = _consult_lookup(conn, args, record, digest)
+    _consult_check(accepted == saved, "different saved acceptance, keep the journal and do not resend")
+    history = {"stage": "sent", "status": saved["status"]}
+    try:
+        receipt, _ = _v1_call(conn["url"], conn["token"], "receipt", {"id": saved["reply_id"]})
+        _consult_check(
+            receipt.get("ok") is True and "error" not in receipt and receipt["id"] == saved["reply_id"]
+            and receipt["in_reply_to"] == args.msg_id and receipt["conversation_id"] == root["conversation"]
+            and type(receipt["correlation_version"]) is int and receipt["correlation_version"] == 1
+            and all(type(receipt[k]) in (int, float) and math.isfinite(receipt[k])
+                    for k in ("created_at", "updated_at", "expires_at"))
+            and root["created"] <= receipt["created_at"] < receipt["expires_at"] == root["expires"]
+            and receipt["created_at"] <= receipt["updated_at"]
+            and receipt["status"] in ("accepted", "leased", "queued", "delivered", "failed", "expired", "cancelled")
+        )
+    except (BusCliError, OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RuntimeError):
+        raise _ConsultError(
+            "current delivery unconfirmed, keep the journal and do not resend",
+            extra={**history, "delivery_status": "unknown"},
+        ) from None
+    return {**history, "delivery_status": receipt["status"]}
+
+
 def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, text: str) -> dict:
     """One journal per received root. No prompt, reply, access token or transcript in it."""
     def save(stage: str) -> None:
@@ -3526,8 +3563,10 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
 
     if op == "receipt":
         _consult_check(stage in ("sending", "sent"), "no attempted reply for this assignment")
+        _consult_check(not args.check_delivery or stage == "sent",
+                       "recover the saved acceptance with consult receipt first, do not resend")
         digest = record.get("body_sha256", args.body_sha256)
-        if stage == "sent" and digest is None:
+        if stage == "sent" and digest is None and not args.check_delivery:
             return {"stage": "sent", **record["receipt"]}
         review = _consult_digest([key, root, native, record["result"]])
         _consult_check(
@@ -3535,6 +3574,8 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
             and args.body_sha256 in (None, digest) and _consult_digest([review, digest]) == record["preview"],
             "use --body-sha256 with body_sha256 from the original preview",
         )
+        if args.check_delivery:
+            return _consult_delivery(conn, args, record, digest)
         if stage == "sending":
             record["receipt"] = _consult_lookup(conn, args, record, digest)
             record["body_sha256"] = digest
@@ -3594,6 +3635,9 @@ def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, 
 
 
 def _cmd_consult(args: argparse.Namespace) -> int:
+    observe = args.consult_op == "receipt" and args.check_delivery
+    if observe:
+        args.json = True
     try:
         _consult_check(AGENT_ID_RE.fullmatch(args.agent) and CLIENT_MSG_ID_RE.fullmatch(args.msg_id))
         read_only = args.consult_op in ("result", "receipt")
@@ -3603,8 +3647,10 @@ def _cmd_consult(args: argparse.Namespace) -> int:
         hub = _normalize_hub_origin(conn["url"])
         _consult_check(args.hub == "local" or _normalize_hub_origin(args.hub) == hub, "unexpected hub alias")
         key = _consult_digest(["consult-v1", hub, args.agent, args.msg_id])
-        folder = _ensure_safe_dir(_bus_dir(create=True) / "consult", "consultation directory", create=True)
-        with _file_flock(folder / (key + ".lock")):
+        # Only the terminal, atomically published sent record can be observed.
+        # Do not create a directory or touch a lock on this read-only path.
+        folder = _ensure_safe_dir(_bus_dir(create=not observe) / "consult", "consultation directory", create=not observe)
+        with contextlib.nullcontext() if observe else _file_flock(folder / (key + ".lock")):
             report = _consult_locked(args, conn, key, folder / (key + ".json"), text)
     except _ConsultError:
         raise
@@ -7771,6 +7817,10 @@ def _build_parser() -> argparse.ArgumentParser:
             step.add_argument("--stdin", action="store_true", required=True, help="Read reviewed UTF-8 text")
         if op == "receipt":
             step.add_argument("--body-sha256", help="body_sha256 from preview, needed for older uncertain posts")
+            step.add_argument("--check-delivery", action="store_true", help=(
+                "Recheck a saved acceptance as the original sender and read current delivery. "
+                "ok means observation succeeded. Queued can precede model consumption."
+            ))
         if op in ("run", "submit"):
             step.add_argument("--bus", required=True, help="Exact bus name")
             step.add_argument("--sender", required=True, help="Exact original sender ID")
