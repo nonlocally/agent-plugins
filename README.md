@@ -110,7 +110,7 @@ nlprop run --backend podman-local --image pytorch-cu128 --gpus 1 --input ./exp -
 ```
 
 For a question that depends on a specialist's earlier work, [review one Bus assignment](skills/bus/SKILL.md#consult-a-returning-specialist).
-The mailbox owner can resume an exact native Codex request, inspect the private answer, then preview and approve their own attributed reply.
+The mailbox owner can resume an exact native Codex request with `nl-bus consult run` or reserve it with `nl-bus consult submit` on a compatible COM8 build. Retrieve the private answer with `result`, then preview and approve your own attributed reply.
 
 Or just ask in chat:
 - *"Check Nonlocally model status and spin up a Claude Code worker on `glm` to refactor X."*

@@ -207,9 +207,11 @@ Use `nl-bus consult` for one reviewed root DM that needs an earlier native Codex
 conversation. Read [the consultation procedure](references/consult.md) before
 running it. The original mailbox owner selects a scoped question, checks
 `result`, writes a new answer, reviews `preview` and approves the exact bytes
-for `post`. Only `run` starts a turn. A compatible COM8 installation and the
-original workspace are required. A delivered message does not start a model.
-Use `result` after interruption. Keep private handles and raw output off Bus.
+for `post`. Choose `run` to wait or `submit` to reserve one background turn.
+A compatible COM8 installation and the original workspace are required.
+A delivered message does not start a model. A reservation alone cannot
+confirm execution. Use `result` after interruption or a `running` status.
+Keep private handles and raw output off Bus.
 
 ### Direct `/v1` long-poll (`nl-bus listen` / `nl-bus watch`, without daemon)
 

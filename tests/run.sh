@@ -4991,7 +4991,7 @@ for skill in ("market", "models", "bus", "compute"):
         assert f"]({ref})" in body and "nl-bus consult" in body
         with open(os.path.join(os.path.dirname(p), ref), encoding="utf-8") as stream:
             guide = stream.read()
-        for op in ("run", "result", "preview", "post"):
+        for op in ("run", "submit", "result", "preview", "post"):
             assert f"nl-bus consult {op}" in guide, f"missing {op} in {ref}"
     fm = m.group(1)
     assert re.search(rf"^name:\s*{skill}\s*$", fm, re.M), f"name mismatch in {p}"
