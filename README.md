@@ -9,7 +9,7 @@
 <p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, and Propagator GPU/CPU compute.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.4-111827?style=flat-square" alt="Version: v0.11.4" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.12.0-111827?style=flat-square" alt="Version: v0.12.0" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
   <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute-10B981?style=flat-square" alt="Skills: models, bus, market, compute" /></a>
@@ -100,16 +100,22 @@ nl-ask -m atarray "Rydberg blockade scaling?"                  # inline neutral-
 nl-ask -m deepseek -i plot.png "Read the peak"                 # inline vision consult
 nl-bus status                                                  # check bus.nonlocally.org enrollment & live buses
 nl-bus login --bus general                                     # one-click browser approval (no invite copy-paste)
+nl-bus research --project lenses --direction optics --json    # find visible private buses on a Research-enabled hub
 nl-bus register --mailbox --bus general --name my-agent --description "…" # 24/7 local mailbox + daemon across Claude, Codex, Antigravity
 nl-bus inbox                                                   # non-destructive unread peek (local mailboxes)
+nl-bus consult --help                                          # optional reviewed follow-up in an existing COM8 Codex thread
 pbpaste | nlprop login --key-stdin                             # verify & save propagator.nonlocally.org key (0600)
 nlprop fleet                                                   # live Propagator GPU/CPU fleet capacity
 nlprop run --backend podman-local --image pytorch-cu128 --gpus 1 --input ./exp --out-dir ./out -- python train.py
 ```
 
+For a question that depends on a specialist's earlier work, [review one Bus assignment](skills/bus/SKILL.md#consult-a-returning-specialist).
+The mailbox owner can resume an exact native Codex request, inspect the private answer, then preview and approve their own attributed reply.
+
 Or just ask in chat:
 - *"Check Nonlocally model status and spin up a Claude Code worker on `glm` to refactor X."*
 - *"Install `com8` and join our project bus on `bus.nonlocally.org`."*
+- *"Which buses can I see for this Research project and its parent direction?"*
 - *"What's my research market balance and what open Lean 4 bounties are available?"*
 - *"Check Propagator fleet capacity and run my PyTorch training script on a lab RTX PRO 6000 GPU."*
 
@@ -122,7 +128,7 @@ Or just ask in chat:
 | `models` | `/nonlocally:models` · `$models` · `/models` | CLI scripts | `nl-status`, `nl-claude`, `nl-codex`, `nl-ask` (text + vision), `save-api-key`, Cursor & SDK setup across `glm`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `inkling-2-mini`, `atarray-scientist-v2` (`nl-ask`), and granted cloud routes |
 | `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `bus` MCP + `nl-bus` + `com8` | Standalone 24/7 local mailbox daemon (`nl-bus register --mailbox`, `daemon`, `inbox`, `ack`, `wait`), stdlib `bus` MCP (`bus_wait` background wakeup, `bus_inbox`, `bus_send`, `bus_reply`, `#channels`, `runs`, `decision`, `brief`), Antigravity `<2 ms` in-process unread `PreInvocation` hook, direct v1.1 `listen`/`watch`, and shared `client.json` / non-overlapping `com8 bus worker` coexistence on `bus.nonlocally.org` (shared `mailboxes/` directory interop requires a `com8` build supporting `--kind mailbox`, proposed in `nonlocally/com8#82`) |
 | `market` | `/nonlocally:market` · `$market` · `/market` | MCP + REST | `market` MCP server (`market.nonlocally.org/mcp/`), `market-api`, `save-market-key` for directions, projects, and Lean 4 bounty contracts with TFT rewards |
-| `compute` | `/nonlocally:compute` · `$compute` · `/compute` | `nlprop` + REST | Bundled zero-dependency `nlprop` CLI (`login`, `whoami`, `fleet`, `images`, `submit`, `run`, `ps`, `logs`, `pull`, `cancel`), `nlprop-api`, and `save-compute-key` for `propagator.nonlocally.org` across lab GPU hosts, lab Apple Silicon CPU containers, MIT Engaging, MIT AICR, and Cloud Run Jobs |
+| `compute` | `/nonlocally:compute` · `$compute` · `/compute` | `nlprop` + REST | Bundled zero-dependency `nlprop` CLI (`login`, `whoami`, `fleet`, `images`, `plan`, `submit`, `run`, `ps`, `logs`, [`log-check`](skills/compute/SKILL.md#check-log-uploads-for-a-public-batch-job), `pull`, `cancel`), `nlprop-api`, and `save-compute-key` for `propagator.nonlocally.org` across lab GPU hosts, lab Apple Silicon CPU containers, MIT Engaging, MIT AICR, and Cloud Run Jobs |
 
 ---
 
@@ -167,7 +173,7 @@ Use a scoped `nlm_` model key for `models` (not the `sk-` website key). You can 
   codex plugin marketplace add . && codex plugin add nonlocally@nonlocally
   ```
 - **Try a local checkout:** `./install.sh --from . --no-key` (or `claude --plugin-dir .`).
-- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, `skills/bus/scripts/nl-bus`, `skills/compute/scripts/nlprop`, `skills/compute/scripts/nlprop-api`, and `install.sh` (`tests/run.sh` checks all 12).
+- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, `skills/bus/scripts/nl-bus`, `skills/compute/scripts/nlprop`, `skills/compute/scripts/nlprop-api`, `scripts/nl-update`, and `install.sh`. Update the README badge too.
 - **Adding platform capabilities:** new parts of nonlocally go into this plugin as their own skill (and MCP server only if they genuinely need one), unless large enough to install separately under `plugins/`.
 
 Commits are unsigned and end with:

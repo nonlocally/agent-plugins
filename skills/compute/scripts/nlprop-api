@@ -7,6 +7,7 @@
 #   nlprop-api POST /v1/jobs @job_spec.json
 #   nlprop-api POST /v1/jobs/<job_id>/cancel
 set -eu
+set +x
 
 usage() {
   echo "usage: nlprop-api GET|POST|PUT|DELETE /v1/<path> [JSON | @file]" >&2
@@ -17,7 +18,107 @@ if [ $# -lt 2 ] || [ $# -gt 3 ]; then
   exit 2
 fi
 
-raw_base="${PROPAGATOR_URL:-${NLPROP_URL:-https://propagator.nonlocally.org}}"
+method=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+path=$2
+body=${3:-}
+
+case "$method" in
+  GET | POST | PUT | DELETE) ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
+
+case "$path" in
+  /v1/*) ;;
+  *)
+    echo "nlprop-api: path must start with /v1/, for example /v1/fleet/summary" >&2
+    exit 2
+    ;;
+esac
+
+if [ "$(printf '%sX' "$path" | LC_ALL=C tr -d '[:space:][:cntrl:]')" != "${path}X" ]; then
+  echo "nlprop-api: path must not contain whitespace or control characters" >&2
+  exit 2
+fi
+
+path_only=${path%%[?#]*}
+lower_path_only=$(printf '%s' "$path_only" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+case "$lower_path_only/" in
+  */../* | */%2e%2e/* | */.%2e/* | */%2e./* | */..%2f* | *%2f../* | *%2f..%2f* | *\\*)
+    echo "nlprop-api: path must not contain '..' segments" >&2
+    exit 2
+    ;;
+esac
+
+# Prefer the bundled CLI's resolver, including login JSON profiles. The output
+# stays in a command substitution, never in process arguments or a temp file.
+override=${PROPAGATOR_URL:-${NLPROP_URL:-}}
+if command -v python3 >/dev/null 2>&1 && [ -r "${0%/*}/nlprop" ]; then
+  resolved=$(python3 -IB - "$0" <<'PYTHON'
+import os
+from pathlib import Path
+import runpy
+import sys
+
+cli = runpy.run_path(str(Path(sys.argv[1]).resolve().with_name("nlprop")))
+override = os.environ.get("PROPAGATOR_URL") or os.environ.get("NLPROP_URL")
+try:
+    if override:
+        if override != override.strip():
+            raise ValueError
+        cli["normalize_url"](override)
+except (cli["CliConfigError"], ValueError):
+    sys.exit(2)
+try:
+    url, key = cli["resolve_connection"](url=override, protect_saved_origin=True)
+except cli["CliConfigError"] as exc:
+    print("nlprop-api:", cli["scrub_secrets"](str(exc)), file=sys.stderr)
+    sys.exit(1)
+except ValueError:
+    sys.exit("nlprop-api: invalid Propagator configuration")
+print(url)
+print(key)
+PYTHON
+  ) || {
+    status=$?
+    if [ "$status" -eq 2 ]; then
+      echo "nlprop-api: invalid Propagator URL. Use HTTPS or HTTP on loopback." >&2
+    fi
+    exit "$status"
+  }
+  newline='
+'
+  raw_base=${resolved%%"$newline"*}
+  key=${resolved#*"$newline"}
+  unset resolved
+else
+  # Standalone shell installations still work with the nonlocally file pair.
+  dir="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally"
+  if [ -n "${NLPROP_CONFIG_PATH:-}" ] && { [ -z "${NLPROP_API_KEY:-}" ] || [ -z "$override" ]; }; then
+    echo "nlprop-api: Python 3 and the bundled nlprop are required for JSON profiles." >&2
+    exit 1
+  fi
+  saved_url=""
+  if [ -f "$dir/propagator-url" ]; then
+    saved_url=$(cat "$dir/propagator-url")
+  fi
+  raw_base=${override:-${saved_url:-https://propagator.nonlocally.org}}
+  if [ -n "${NLPROP_API_KEY:-}" ]; then
+    key=$(printf '%s' "$NLPROP_API_KEY" | tr -d '\r\n' | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
+  elif [ -r "$dir/propagator-key" ]; then
+    if [ -n "$saved_url" ] && [ "${raw_base%/}" != "${saved_url%/}" ]; then
+      echo "nlprop-api: refusing to send a saved key to a different URL." >&2
+      exit 1
+    fi
+    key=$(tr -d '\r\n' <"$dir/propagator-key" | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
+  else
+    echo "nlprop-api: no saved key. Run nlprop login or save-compute-key first." >&2
+    exit 1
+  fi
+fi
+
 if [ "$(printf '%sX' "$raw_base" | LC_ALL=C tr -d '[:space:][:cntrl:]')" != "${raw_base}X" ]; then
   echo "nlprop-api: PROPAGATOR_URL must not contain whitespace or control characters" >&2
   exit 2
@@ -61,49 +162,8 @@ if [ "$base_scheme" = http ]; then
   esac
 fi
 
-method=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
-path=$2
-body=${3:-}
-
-case "$method" in
-  GET | POST | PUT | DELETE) ;;
-  *)
-    usage
-    exit 2
-    ;;
-esac
-
-case "$path" in
-  /v1/*) ;;
-  *)
-    echo "nlprop-api: path must start with /v1/, for example /v1/fleet/summary" >&2
-    exit 2
-    ;;
-esac
-
-if [ "$(printf '%sX' "$path" | LC_ALL=C tr -d '[:space:][:cntrl:]')" != "${path}X" ]; then
-  echo "nlprop-api: path must not contain whitespace or control characters" >&2
-  exit 2
-fi
-
-path_only=${path%%[?#]*}
-lower_path_only=$(printf '%s' "$path_only" | LC_ALL=C tr '[:upper:]' '[:lower:]')
-case "$lower_path_only/" in
-  */../* | */%2e%2e/* | */.%2e/* | */%2e./* | */..%2f* | *%2f../* | *%2f..%2f* | *\\*)
-    echo "nlprop-api: path must not contain '..' segments" >&2
-    exit 2
-    ;;
-esac
-
-file="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/propagator-key"
-if [ ! -r "$file" ]; then
-  echo "nlprop-api: no saved key at $file. Get an nlprop_ key at https://propagator.nonlocally.org and save it with save-compute-key first." >&2
-  exit 1
-fi
-
-key=$(tr -d '\r\n' <"$file" | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
 if ! printf '%s\n' "$key" | grep -Eq '^nlprop_[A-Za-z0-9_-]+$'; then
-  echo "nlprop-api: $file does not hold a valid nlprop_ API key." >&2
+  echo "nlprop-api: invalid nlprop_ API key." >&2
   exit 1
 fi
 
@@ -120,9 +180,10 @@ if [ -n "${PROP_SERVERLESS_ID_TOKEN:-}" ]; then
   fi
 fi
 
+unset NLPROP_API_KEY PROP_SERVERLESS_ID_TOKEN
 set -- --silent --show-error --fail-with-body --write-out '\n' \
   --request "$method" \
-  --user-agent "nonlocally-plugin/0.11.4" \
+  --user-agent "nonlocally-plugin/0.12.0" \
   --header "Accept: application/json"
 
 if [ -n "$body" ]; then

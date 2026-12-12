@@ -79,6 +79,9 @@ put_compute_key() { # write a Propagator compute key file the way save-compute-k
   chmod 600 "$(compute_key_file)"
 }
 
+check "Market: distinguish contract creation fields and review routes" python3 -IB "$ROOT/skills/market/tests/test_capabilities.py"
+check "Market: preserve catalog settings during a body edit" python3 -IB "$ROOT/skills/market/tests/test_edit.py"
+
 # ── market-headers: what Claude Code's MCP server sends ──────────────────────────────────────
 
 fresh_home
@@ -820,6 +823,11 @@ for alias, canonical in cases:
 
 # ── nl-bus: bus.nonlocally.org / COM8 /v1 CLI ────────────────────────────────────────────────
 
+check "nl-bus: reviewed consultations and recovery without a provider or broker" \
+  python3 -IB "$ROOT/tests/test_bus_consult.py"
+check "nl-bus: native ownership, identity and interrupted consultation controls" \
+  python3 -IB "$ROOT/tests/test_consult_review.py"
+
 BUS_T=$(mktemp -d)
 python3 "$ROOT/tests/mock_bus.py" "$BUS_T/port" "$BUS_T/log" &
 mock_bus=$!
@@ -981,6 +989,23 @@ check "nl-bus: use rejects unconnected hub" test $? -ne 0
 out=$("$NL_BUS" list --json)
 check "nl-bus: list returns visible buses" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); names=[b["name"] for b in d["buses"]]; assert names==["general","research"]' "$out"
+
+check "nl-bus: strict direct and mailbox reply attribution, legacy fallback and printed acknowledgements" \
+  python3 -B "$ROOT/tests/test_bus_replies.py"
+check "nl-bus: Research matching, visibility, validation and unsupported versions" \
+  python3 -B "$ROOT/tests/test_bus_research.py"
+out=$("$NL_BUS" research --hub "$MOCK_BUS_URL" --project lenses --direction optics --bus research --json)
+check "nl-bus: Research uses only an authenticated opt-in snapshot and projects safe fields" \
+  python3 -c '
+import json, sys
+d, hub = json.loads(sys.argv[1]), sys.argv[2]
+request = json.loads(open(sys.argv[3]).read().splitlines()[-1])
+assert request["path"] == "/v1" and json.loads(request["body"]) == {"op": "snapshot", "include_research": True}
+assert d == {"ok": True, "hub": hub, "research_version": 1, "matches": [{
+    "bus": "research", "match": "project", "project_id": "lenses", "direction_id": "optics",
+    "research_url": "https://research.nonlocally.org/p/lenses", "bus_url": hub + "/b/research",
+}]}, d
+' "$out" "$MOCK_BUS_URL" "$MOCK_BUS_LOG"
 
 # Blocker 1: hostile hub returning path-traversal agent id is rejected and leaves victim untouched
 mkdir -p "$HOME/victim-dir"
@@ -1706,6 +1731,10 @@ UNSUP_DEC_R=$("$NL_BUS" decision resolve dec_000000000000000000000001 --bus rese
 UNSUP_DEC_R_RC=$?
 UNSUP_BRIEF=$("$NL_BUS" brief --bus research --hub "$LEGACY_BUS_URL" --json 2>"$T/unsup9.err")
 UNSUP_BRIEF_RC=$?
+UNSUP_RESEARCH=$("$NL_BUS" research --hub "$LEGACY_BUS_URL" --json)
+UNSUP_RESEARCH_RC=$?
+check "nl-bus: Research reports unsupported_hub when a legacy hub ignores include_research" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert sys.argv[2]=="1" and d["code"]=="unsupported_hub" and "matches" not in d' "$UNSUP_RESEARCH" "$UNSUP_RESEARCH_RC"
 kill "$mock_legacy" 2>/dev/null || true
 wait "$mock_legacy" 2>/dev/null || true
 rm -rf "$LEGACY_T"
@@ -2846,7 +2875,7 @@ print("OK")
 check "nl-bus: wait fails immediately with code=retired on already-retired and live-retired mailboxes" \
   test "$WAIT_RETIRED_RES" = "OK"
 
-# 6. scripts/bus-mcp JSON-RPC 2.0 protocol, all 14 tools, normal bus_wait ack, and cancel-before-ack safety!
+# 6. scripts/bus-mcp JSON-RPC 2.0 protocol, all tools, normal bus_wait ack, and cancel-before-ack safety!
 BUS_MCP_OUT=$(python3 -c '
 import json, subprocess, sys, time
 bus_mcp, nl_bus, sender_id = sys.argv[1:4]
@@ -2914,6 +2943,13 @@ try:
     r_rep = read_rpc()
     send_rpc({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "bus_agents", "arguments": {"bus": "research"}}})
     r_ags = read_rpc()
+    send_rpc({"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "bus_research", "arguments": {"bus": "research", "project": "lenses", "direction": "optics"}}})
+    r_research = read_rpc()
+    links = json.loads(r_research["result"]["content"][0]["text"])
+    assert links["research_version"] == 1 and links["matches"] == [{
+        "bus": "research", "match": "project", "project_id": "lenses", "direction_id": "optics",
+        "research_url": "https://research.nonlocally.org/p/lenses", "bus_url": links["hub"] + "/b/research",
+    }], links
     send_rpc({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "bus_channel_post", "arguments": {"channel": "mb-room", "from": bot_id, "bus": "research", "message": "mcp channel hello"}}})
     r_chp = read_rpc()
     send_rpc({"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "bus_channel_read", "arguments": {"channel": "mb-room", "bus": "research", "limit": 5}}})
@@ -2974,12 +3010,12 @@ finally:
         p.terminate()
         p.wait(timeout=5)
 ' "$BUS_MCP" "$NL_BUS" "$RES_ID")
-check "bus-mcp: initialize, all 18 tools, default mailbox register, send, cancel-safe bus_wait, inbox, ack, channels, runs, decisions, brief, retire" \
+check "bus-mcp: initialize, all 19 tools, Research discovery, default mailbox register, send, cancel-safe bus_wait, inbox, ack, channels, runs, decisions, brief, retire" \
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 expected_tools = sorted([
-    "bus_status", "bus_agents", "bus_register", "bus_inbox", "bus_wait", "bus_ack",
+    "bus_status", "bus_agents", "bus_research", "bus_register", "bus_inbox", "bus_wait", "bus_ack",
     "bus_send", "bus_reply", "bus_channel_list", "bus_channel_post", "bus_channel_read",
     "bus_runs_list", "bus_runs_get", "bus_decision_create", "bus_decision_list",
     "bus_decision_resolve", "bus_brief", "bus_retire",
@@ -3073,6 +3109,10 @@ try:
         ("bus_decision_create", {"bus": "research", "title": "bad\x00nul"}),
         ("bus_decision_create", {"bus": "research", "title": "ok", "from": ""}),
         ("bus_brief", {"bus": "-flag"}),
+        ("bus_research", {"direction_id": "optics"}),
+        ("bus_research", {"project": ""}),
+        ("bus_research", {"bus": "bad\x00name"}),
+        ("bus_research", {"hub": "--help"}),
     ], start=20):
         send_rpc({"jsonrpc": "2.0", "id": rid_i, "method": "tools/call", "params": {"name": tname, "arguments": targs}})
         r_bad = read_rpc()
@@ -3636,6 +3676,8 @@ last_compute() { tail -1 "$MOCK_COMPUTE_LOG" | python3 -c "import json,sys; r=js
 
 # 3. nlprop-api tests
 fresh_home
+check "nlprop-api: login, origin and profile parity plus single-job lookup beyond ps" \
+  python3 -IB "$ROOT/tests/test_compute_config.py"
 out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
 check "nlprop-api: missing key file fails and points to propagator.nonlocally.org" \
   bash -c 'test "$1" -ne 0 && grep -q "propagator.nonlocally.org" "$2"' _ "$?" "$T/err"
@@ -3888,6 +3930,9 @@ check "nlprop: run streams SSE logs, downloads & SHA-256 verifies output tar.gz,
 check "nlprop: run exits with remote job non-zero exit_code (42)" test $? -eq 42
 
 # ps, logs (-f with SSE reconnect + Last-Event-ID dedup), cancel
+check "nlprop: log-check validates terminal lease observations offline" \
+  python3 -IB "$ROOT/tests/test_compute_log_check.py"
+
 PS_OUT=$("$NLPROP" ps --limit 10)
 check "nlprop: ps lists submitted jobs" grep -q "job_mock_001" <<<"$PS_OUT"
 
@@ -4090,6 +4135,9 @@ class _FakeClient:
         if self._err is not None:
             raise self._err
         return self._summary
+
+    def whoami(self, *, timeout=None):
+        return {}
 
 
 # Blocker 1: default auto-router stays strictly inside lab-vetted (never leaks into bound slurm-* workers)
@@ -4492,6 +4540,10 @@ assert mod._auto_select_zone_and_backend(
 ) == ("lab-vetted", "podman-local", False)
 PY
 check "nlprop: auto-router enforces lab-vetted scope, online/zone/arch/GPU-model/held/max-GPU/image-support filters, and safe fleet fallback" test $? -eq 0
+check "nlprop: dry-run specs respect live image pins, account eligibility and backend zones" \
+  python3 -IB "$ROOT/tests/test_compute_routing.py"
+check "nlprop: route plans match submission choices without uploads or job creation" \
+  python3 -IB "$ROOT/tests/test_compute_plan.py"
 
 # 5. install.sh compute integration tests (non-blocking default, shims, --compute-key-stdin, --no-compute-key)
 fresh_home
@@ -4931,6 +4983,16 @@ for skill in ("market", "models", "bus", "compute"):
     text = open(p).read()
     m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
     assert m, f"missing frontmatter in {p}"
+    # Antigravity 1.5.29 truncates the body of a skill at 24,000 UTF-8 bytes.
+    body = text[m.end():]
+    assert len(body.encode("utf-8")) <= 24000, f"Antigravity will truncate {p}"
+    if skill == "bus":
+        ref = "references/consult.md"
+        assert f"]({ref})" in body and "nl-bus consult" in body
+        with open(os.path.join(os.path.dirname(p), ref), encoding="utf-8") as stream:
+            guide = stream.read()
+        for op in ("run", "result", "preview", "post"):
+            assert f"nl-bus consult {op}" in guide, f"missing {op} in {ref}"
     fm = m.group(1)
     assert re.search(rf"^name:\s*{skill}\s*$", fm, re.M), f"name mismatch in {p}"
     assert re.search(r"^description:\s*.{20,}", fm, re.M), f"short description in {p}"
@@ -4998,7 +5060,7 @@ for srv_name in ("market", "bus"):
 mc = json.load(open(os.path.join(plugin_dir, "mcp_config.json")))
 bus_mc = mc["mcpServers"]["bus"]
 assert bus_mc["timeoutSeconds"] == -1 and bus_mc["tools"]["bus_wait"] == {"eager": True, "background": "always"}, bus_mc
-for lazy_tool in ("bus_decision_create", "bus_decision_list", "bus_decision_resolve", "bus_brief"):
+for lazy_tool in ("bus_decision_create", "bus_decision_list", "bus_decision_resolve", "bus_brief", "bus_research"):
     assert not bus_mc["tools"].get(lazy_tool, {}).get("eager", False), (lazy_tool, bus_mc["tools"])
 hj = json.load(open(os.path.join(plugin_dir, "hooks.json")))
 assert "bus-unread-mailbox" in hj and hj["bus-unread-mailbox"]["PreInvocation"][0]["type"] == "command", hj

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency stdlib CLI for nonlocally/propagator (nlprop).
 
-Supports login, whoami, fleet, images, submit, run, ps, logs, pull, and cancel
+Supports login, whoami, fleet, images, plan, submit, run, ps, logs, log-check, pull, and cancel
 using only the Python 3 standard library.
 """
 
@@ -32,7 +32,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.11.4"
+VERSION = "0.12.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_URL = "https://propagator.nonlocally.org"
 
@@ -377,6 +377,7 @@ def resolve_connection(
     url: str | None = None,
     require_auth: bool = True,
     environ: Mapping[str, str] | None = None,
+    protect_saved_origin: bool = False,
 ) -> tuple[str, str | None]:
     """Resolve (base_url, api_key) with precedence: CLI > env > saved files > default URL."""
     env = os.environ if environ is None else environ
@@ -407,6 +408,22 @@ def resolve_connection(
 
     env_key = _strip_key_ws(env.get(ENV_API_KEY, ""))
     raw_key = env_key or file_key or None
+    if protect_saved_origin and not env_key and file_key:
+        # The REST wrapper can call any /v1 path. Do not borrow a credential or
+        # destination from a different profile when one field is missing.
+        if explicit_cfg_env and not legacy_key:
+            raise CliConfigError("NLPROP_CONFIG_PATH has no API key. Run 'nlprop login' for this profile.")
+        bound_url = legacy_url if explicit_cfg_env or not saved_key else saved_url
+        if not bound_url and file_url:
+            raise CliConfigError("Saved key and URL belong to different profiles. Run 'nlprop login'.")
+        if bound_url:
+            bound = urllib.parse.urlsplit(normalize_url(bound_url))
+            target = urllib.parse.urlsplit(normalized_url)
+            if (bound.scheme, bound.netloc.lower()) != (target.scheme, target.netloc.lower()):
+                raise CliConfigError(
+                    "Refusing to use a saved Propagator key on another origin. "
+                    "Run 'nlprop login' for the target or set NLPROP_API_KEY explicitly."
+                )
     if raw_key is not None:
         raw_key = validate_api_key(raw_key)
     elif require_auth:
@@ -980,6 +997,58 @@ def _validate_job_id(job_id: str) -> str:
     return cleaned
 
 
+_LOG_CHECK_REASONS = {
+    "match": ("same_chunks",),
+    "mismatch": ("sequence", "content", "invalid_row"),
+    "unavailable": (
+        "ineligible", "no_terminal_completion", "truncated", "missing",
+        "ambiguous", "invalid_declaration", "wrong_lease",
+    ),
+}
+_EMPTY_LOG_SHA256 = hashlib.sha256(b"nlprop-log-commitment-v1\x00").hexdigest()
+
+
+def _decode_log_check(raw: bytes) -> dict[str, Any]:
+    """Accept only unambiguous v1 terminal-lease observations, even in JSON mode."""
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate log-check field")
+        return fields
+
+    result = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(result, dict) or result.get("scope") != "terminal_lease":
+        raise ValueError("Expected a terminal-lease log check")
+    status = result.get("status")
+    if (
+        type(result.get("version")) is not int
+        or result["version"] != 1
+        or result.get("execution_verified") is not False
+        or not isinstance(status, str)
+        or result.get("reason") not in _LOG_CHECK_REASONS.get(status, ())
+    ):
+        raise ValueError("Invalid log-check result")
+    expected = {"version", "scope", "execution_verified", "status", "reason"}
+    if status == "match":
+        expected.update(("chunks", "bytes", "sha256"))
+        chunks, size, digest = result.get("chunks"), result.get("bytes"), result.get("sha256")
+        # An empty sanitized chunk still contributes a frame. A truncated job
+        # cannot match under v1's 64 KiB per chunk and 16 MiB per job limits.
+        if (
+            type(chunks) is not int
+            or not 0 <= chunks < (1 << 63)
+            or type(size) is not int
+            or not 0 <= size <= min(chunks * 65_536, 16 * 1024**2)
+            or not isinstance(digest, str)
+            or not _SHA256_HEX_RE.fullmatch(digest)
+            or (chunks == 0) != (digest == _EMPTY_LOG_SHA256)
+        ):
+            raise ValueError("Invalid log-check statistics")
+    if result.keys() != expected:
+        raise ValueError("Unexpected log-check fields")
+    return result
+
+
 class PropagatorClient:
     """Zero-dependency HTTP client for Propagator /v1/* and blob transfers."""
 
@@ -1060,7 +1129,7 @@ class PropagatorClient:
         if text:
             try:
                 payload = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 scrubbed = scrub_secrets(text, secrets)[:300]
                 message = f"HTTP {status}: {scrubbed}"
             else:
@@ -1095,12 +1164,15 @@ class PropagatorClient:
         headers: dict[str, str],
         body: bytes | None = None,
         timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with _OPENER.open(req, timeout=timeout or self._timeout) as resp:
                 status = getattr(resp, "status", 200)
-                data = resp.read()
+                data = resp.read() if max_bytes is None else resp.read(max_bytes + 1)
+                if max_bytes is not None and len(data) > max_bytes:
+                    raise ValueError("Response too large")
                 return status, resp.headers, data
         except urllib.error.HTTPError as exc:
             err_body = b""
@@ -1362,6 +1434,35 @@ class PropagatorClient:
                 "Invalid /v1/jobs/{job_id}/cancel response", code="bad_gateway", http_status=502
             )
         return data
+
+    def get_log_check(self, job_id: str) -> dict[str, Any]:
+        if (
+            job_id in (".", "..")
+            or not _JOB_ID_RE.fullmatch(job_id)
+            or job_id.startswith(("nlm_", "bnty_", "sk-"))
+            or _NLPROP_TOKEN_RE.search(job_id)
+            or any(token in job_id for token in self._configured_secrets())
+        ):
+            raise PropagatorClientError("Invalid job ID", code="invalid_job_id", http_status=400)
+        status, headers, raw = self._request_raw(
+            "GET",
+            f"{self.base_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}/log-check",
+            headers=self._api_headers(),
+            max_bytes=_MAX_ERROR_BODY_BYTES,
+        )
+        if not 200 <= status < 300:
+            raise PropagatorApiError("Log check failed", http_status=status)
+        media_type = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if status != 200 or media_type != "application/json":
+            raise ValueError("Expected a JSON log-check response")
+        length = headers.get("Content-Length")
+        if length is not None and int(length) != len(raw):
+            raise ValueError("Incomplete log-check response")
+        result = _decode_log_check(raw)
+        encoded = json.dumps(result)
+        if scrub_secrets(encoded, self._configured_secrets()) != encoded:
+            raise ValueError("Unexpected credentials in response")
+        return result
 
     def get_logs(
         self,
@@ -1719,6 +1820,41 @@ def _worker_matches_gpu_model(gpus: list[Any], wanted: str | None) -> bool:
     return False
 
 
+def _is_routing_pin(ref: str) -> bool:
+    return bool(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", ref)) and not _is_placeholder_digest(ref)
+
+
+def _routing_hints(
+    client: PropagatorClient, workers: list[dict[str, Any]], image: str, *, match_pins: bool
+) -> tuple[set[str], str | None]:
+    """Match the submitted image against live worker hints without rewriting the job."""
+    names = {image}
+    claims = (w.get("supported_images") for w in workers)
+    needs_pin = match_pins and (
+        "@sha256:" in image
+        # Even a literal match can be an alias of an amd64-only image.
+        or (image not in _AMD64_ONLY_IMAGES and any(w["backend_kind"] == "apple-container" for w in workers))
+        or any(isinstance(items, list) and items and image not in items for items in claims)
+    )
+    # Ordinary fleet responses are already filtered. Admin responses can include
+    # workers whose leases are restricted to a different set of accounts.
+    if not needs_pin and all(w.get("allowed_account_ids") is None for w in workers):
+        return names, None
+    try:
+        who = client.whoami(timeout=5.0)
+    except (PropagatorError, OSError):
+        return names, None
+
+    account = who.get("account_id")
+    if needs_pin:
+        registry = _server_images(who.get("curated_images"))
+        ref = registry.get(image, image)
+        if _is_routing_pin(ref):
+            names.add(ref)
+            names.update(alias for alias, pin in registry.items() if pin == ref)
+    return names, account if isinstance(account, str) and account else None
+
+
 def _auto_select_zone_and_backend(
     client: PropagatorClient,
     *,
@@ -1727,6 +1863,7 @@ def _auto_select_zone_and_backend(
     image: str,
     gpus: int,
     gpu_model: str | None,
+    trace: dict[str, Any] | None = None,
 ) -> tuple[str, str, bool]:
     """Auto-select (trust_zone, backend_kind, routed_from_fleet) using live /v1/fleet/summary.
 
@@ -1748,31 +1885,44 @@ def _auto_select_zone_and_backend(
     elif required_zone is None:
         required_zone = "lab-vetted"
 
-    if required_zone != "lab-vetted":
+    def default_route(reason: str) -> tuple[str, str, bool]:
+        if trace is not None:
+            trace.update(route_source="zone_default" if reason == "zone_default" else "fallback", reason=reason)
         return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+
+    if required_zone != "lab-vetted":
+        return default_route("zone_default")
 
     try:
         summary = client.fleet_summary()
     except (PropagatorError, OSError):
-        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+        return default_route("fleet_unavailable")
 
     workers = summary.get("workers")
     if not isinstance(workers, list) or not workers:
-        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+        return default_route("no_workers")
 
-    amd64_only = image in _AMD64_ONLY_IMAGES
-    scored: list[tuple[int, str, str]] = []
-    for w in workers:
-        if not isinstance(w, dict):
+    candidates = [
+        w for w in workers
+        if isinstance(w, dict) and w.get("status") == "online"
+        and w.get("trust_zone") == required_zone
+        and str(w.get("backend_kind")) in ZONE_ALLOWED_BACKENDS[required_zone]
+    ]
+    if not candidates:
+        return default_route("no_online_candidates")
+
+    # Preserve literal image scoring for GPU jobs and sensitive classifications.
+    match_pins = gpus == 0 and classification in ("public", "mit_low_risk_research")
+    names, account = _routing_hints(client, candidates, image, match_pins=match_pins)
+    pinned_cpu = match_pins and any(_is_routing_pin(name) for name in names)
+    amd64_only = not names.isdisjoint(_AMD64_ONLY_IMAGES)
+    scored: list[tuple[int, str, str, str, str]] = []
+    skipped: set[str] = set()
+    for w in candidates:
+        allowed = w.get("allowed_account_ids")
+        if allowed is not None and (not isinstance(allowed, list) or not account or account not in allowed):
             continue
-        if w.get("status") != "online":
-            continue
-        w_zone = str(w.get("trust_zone") or "")
-        w_backend = str(w.get("backend_kind") or "")
-        if w_zone not in TRUST_ZONES or w_backend not in BACKEND_KINDS:
-            continue
-        if w_zone != required_zone:
-            continue
+        w_backend = w["backend_kind"]
         if amd64_only and w_backend == "apple-container":
             continue
 
@@ -1806,11 +1956,19 @@ def _auto_select_zone_and_backend(
         score = 0
         supported = w.get("supported_images")
         if isinstance(supported, list) and supported:
-            if image in supported:
+            if any(name in supported for name in names):
+                hint = "matches"
                 score += 1000
+            elif pinned_cpu:
+                # Don't infer support for a pin from a disjoint list. Older
+                # servers may omit the list, which retains the existing score.
+                skipped.add(w_backend)
+                continue
             else:
+                hint = "disjoint"
                 score -= 250
         else:
+            hint = "unlisted"
             score += 500
 
         if gpus > 0:
@@ -1836,14 +1994,18 @@ def _auto_select_zone_and_backend(
             }.get(w_backend, 0)
             score += backend_bonus + min(slots_idle, 20)
 
-        scored.append((score, w_zone, w_backend))
+        scored.append((score, required_zone, w_backend, hint, "idle" if slots_idle else "busy"))
 
+    if trace is not None:
+        trace["skipped_disjoint"] = sorted(skipped)
     if scored:
         scored.sort(key=lambda item: item[0], reverse=True)
-        _, best_zone, best_backend = scored[0]
+        _, best_zone, best_backend, image_hint, slot_hint = scored[0]
+        if trace is not None:
+            trace.update(route_source="fleet", reason="best_score", image_hint=image_hint, slot_hint=slot_hint)
         return best_zone, best_backend, True
 
-    return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+    return default_route("no_scored_candidates")
 
 
 def _resolve_zone_and_backend(
@@ -1868,6 +2030,7 @@ def _build_job_spec(
     args: argparse.Namespace,
     *,
     client: PropagatorClient | None = None,
+    trace: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path | None, bool]:
     image, input_path, command = _resolve_image_input_and_command(args)
     if not command:
@@ -1945,9 +2108,13 @@ def _build_job_spec(
             image=image,
             gpus=gpus,
             gpu_model=gpu_model,
+            trace=trace,
         )
     else:
         resolved_zone, resolved_backend = _resolve_zone_and_backend(args.trust_zone, args.backend)
+        if trace is not None:
+            source = "zone_default" if args.backend in (None, "auto") else "explicit"
+            trace.update(route_source=source, reason=source)
 
     # Client-side fail-closed guard so NDA/restricted inputs never leave lab-vetted hosts.
     if args.classification in ("lab_private_nda", "restricted") and resolved_zone != "lab-vetted":
@@ -2234,6 +2401,20 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
     return 0
 
 
+def _server_images(images: Any) -> dict[str, str]:
+    if isinstance(images, dict):
+        pairs = images.items()
+    elif isinstance(images, list):
+        pairs = ((i.get("alias"), i.get("ref")) for i in images if isinstance(i, dict))
+    else:
+        return {}
+    return {
+        alias.strip(): ref.strip()
+        for alias, ref in pairs
+        if isinstance(alias, str) and isinstance(ref, str) and alias.strip() and ref.strip()
+    }
+
+
 def _cmd_images(args: argparse.Namespace) -> int:
     registry: dict[str, str] = {}
     allowed_prefixes = list(DEFAULT_ALLOWED_IMAGE_PREFIXES)
@@ -2252,22 +2433,7 @@ def _cmd_images(args: argparse.Namespace) -> int:
         except (PropagatorError, OSError):
             fallback_reason = "could not reach /v1/whoami"
         else:
-            srv_images = who.get("curated_images")
-            parsed_srv: dict[str, str] = {}
-            if isinstance(srv_images, dict):
-                for k, v in srv_images.items():
-                    if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
-                        parsed_srv[k.strip()] = v.strip()
-            elif isinstance(srv_images, list):
-                for item in srv_images:
-                    if (
-                        isinstance(item, dict)
-                        and isinstance(item.get("alias"), str)
-                        and isinstance(item.get("ref"), str)
-                        and item["alias"].strip()
-                        and item["ref"].strip()
-                    ):
-                        parsed_srv[item["alias"].strip()] = item["ref"].strip()
+            parsed_srv = _server_images(who.get("curated_images"))
             if parsed_srv:
                 registry.update(parsed_srv)
                 source = "server"
@@ -2389,6 +2555,47 @@ def _format_routing_note(spec: Mapping[str, Any]) -> str:
     )
 
 
+def _cmd_plan(args: argparse.Namespace) -> int:
+    """Use the submit scorer without assembling a blob, sending a job or reserving capacity."""
+    client = None
+    if args.backend in (None, "auto") and args.trust_zone in (None, "lab-vetted"):
+        url, key = resolve_connection(url=args.url, require_auth=True)
+        client = PropagatorClient(url, key)
+    trace: dict[str, Any] = {"image_hint": "unchecked", "slot_hint": "unchecked", "skipped_disjoint": []}
+    spec, _, _ = _build_job_spec(args, client=client, trace=trace)
+    # Keep job contents, worker names and account membership out of the result.
+    fields = ("cpu_cores", "memory_gib", "disk_gib", "shm_size_gib", "gpu_count", "walltime_s")
+    resources = {name: spec["resources"][name] for name in fields}
+    plan = {
+        "version": 1, "submitted": False, "admission": "not_tested",
+        "backend_kind": spec["backend_kind"], "trust_zone": spec["trust_zone"],
+        "resources": resources, **trace,
+    }
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        source = trace["route_source"]
+        why = {
+            "explicit": "selected explicitly",
+            "zone_default": "default for this trust zone",
+            "best_score": "highest fleet score",
+            "fleet_unavailable": "could not read fleet",
+            "no_workers": "no workers reported",
+            "no_online_candidates": "no online workers in the selected zone",
+            "no_scored_candidates": "no worker passed the routing filters",
+        }[trace["reason"]]
+        print(f"{spec['backend_kind']} in {spec['trust_zone']} ({source}, {why})")
+        print(f"Requested {resources['cpu_cores']} CPU, {resources['memory_gib']} GiB RAM, "
+              f"{resources['gpu_count']} GPU, {resources['walltime_s']} s")
+        if source == "fleet":
+            print(f"The highest-scoring row reports image {trace['image_hint']} and slots {trace['slot_hint']}.")
+        if trace["skipped_disjoint"]:
+            names = ", ".join(trace["skipped_disjoint"])
+            print(f"Some workers had no matching image in a nonempty list ({names}).")
+        print("No job submitted. Resource fit, image availability and admission remain untested.")
+    return 0
+
+
 def _cmd_submit(args: argparse.Namespace) -> int:
     url, key = resolve_connection(url=args.url, require_auth=True)
     client = PropagatorClient(url, key)
@@ -2508,6 +2715,66 @@ def _cmd_logs(args: argparse.Namespace) -> int:
                 sys.stdout.write(text)
         sys.stdout.flush()
     return 0
+
+
+def _log_check_error(args: argparse.Namespace, reason: str) -> int:
+    # Never echo request URLs, job IDs, exceptions or remote error bodies.
+    if args.json:
+        print(json.dumps({"status": "error", "reason": reason, "execution_verified": False}))
+    else:
+        message = {
+            "configuration": "Check the Propagator URL and login credentials.",
+            "invalid_job_id": "Provide a single valid job ID.",
+            "network_error": "The Propagator request failed.",
+            "unauthorized": "Authentication failed (HTTP 401).",
+            "forbidden": "Read access denied (HTTP 403).",
+            "unsupported_or_not_found": "The server may lack log-check or the job may be missing (HTTP 404).",
+            "unsupported": "This server does not support log-check.",
+            "http_error": "The server returned an HTTP error.",
+            "invalid_response": "The server returned an invalid or unsupported log-check response.",
+        }[reason]
+        print(f"Log check failed. {message} Execution is unverified.", file=sys.stderr)
+    return 1
+
+
+def _cmd_log_check(args: argparse.Namespace) -> int:
+    try:
+        url, key = resolve_connection(url=args.url, require_auth=True)
+        client = PropagatorClient(url, key)
+    except (PropagatorError, ValueError, RuntimeError, OSError):
+        return _log_check_error(args, "configuration")
+    try:
+        result = client.get_log_check(args.job_id)
+    except PropagatorClientError:
+        return _log_check_error(args, "invalid_job_id")
+    except PropagatorNetworkError:
+        return _log_check_error(args, "network_error")
+    except PropagatorApiError as exc:
+        reason = {
+            401: "unauthorized", 403: "forbidden", 404: "unsupported_or_not_found",
+            405: "unsupported", 501: "unsupported",
+        }.get(exc.http_status, "http_error")
+        return _log_check_error(args, reason)
+    except (ValueError, RecursionError):
+        return _log_check_error(args, "invalid_response")
+
+    status = result["status"]
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Terminal lease log upload check ({status}, {result['reason']}). Execution is unverified.")
+        if status == "match":
+            print(
+                f"Worker and store agree on {result['chunks']} sanitized chunks "
+                f"({result['bytes']} bytes)."
+            )
+        elif status == "mismatch":
+            print("Preserve the job and investigate the transfer before relying on its logs.")
+        elif result["reason"] == "no_terminal_completion":
+            print("Check the job state before trying again.")
+        else:
+            print("There is insufficient evidence to compare the uploads.")
+    return {"match": 0, "mismatch": 3, "unavailable": 4}[status]
 
 
 def _cmd_pull(args: argparse.Namespace) -> int:
@@ -2736,6 +3003,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_images.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_images.set_defaults(func=_cmd_images)
 
+    p_plan = sub.add_parser("plan", help="Explain a job route without uploading inputs or submitting.")
+    _add_job_options(p_plan, include_out_dir=False)
+    p_plan.set_defaults(func=_cmd_plan)
+
     p_submit = sub.add_parser("submit", help="Submit an ephemeral compute job asynchronously.")
     _add_job_options(p_submit, include_out_dir=False)
     p_submit.set_defaults(func=_cmd_submit)
@@ -2761,6 +3032,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--json", action="store_true", help="Emit JSON / NDJSON output.")
     p_logs.add_argument("job_id", help="Target job ID.")
     p_logs.set_defaults(func=_cmd_logs)
+
+    p_log_check = sub.add_parser(
+        "log-check",
+        help="Check terminal lease log uploads. Execution stays unverified.",
+        description="Compare a public batch worker's declared log chunks with the stored final "
+        "lease. Execution stays unverified. Exit 0 for match, 3 for mismatch, "
+        "4 for unavailable, 1 for a request or response error.",
+    )
+    _add_url_option(p_log_check)
+    p_log_check.add_argument("--json", action="store_true", help="Emit one JSON result or error.")
+    p_log_check.add_argument("job_id", metavar="JOB_ID", help="Target job ID.")
+    p_log_check.set_defaults(func=_cmd_log_check)
 
     p_pull = sub.add_parser(
         "pull",

@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Prepare a Market body edit from a saved schema and ordinary detail GET. Never send it."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlsplit
+
+COMMON = {"title", "summary", "position", "body", "archived"}
+PROJECT = {"direction_id", "links", "status"}
+PROJECT_SETTINGS = ("lean_required", "default_bus", "project_kind")
+
+
+class EditError(ValueError):
+    """Safe to print without the input data."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise EditError(reason)
+
+
+def reject_number(_):
+    raise EditError("invalid JSON number")
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate JSON key")
+    return result
+
+
+def read(path):
+    value = json.loads(path.read_bytes().decode(), object_pairs_hook=unique, parse_constant=reject_number)
+    # Reject non-finite values and invalid surrogate escapes before constructing output.
+    json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+    return value
+
+
+def shapes(doc, kind):
+    key = kind + "_id"
+    route = doc["paths"]["/v1/" + kind + "s/{" + key + "}"]
+
+    def fields(body, suffix):
+        name = kind.title() + suffix
+        ref = body["content"]["application/json"]["schema"]
+        require(ref == {"$ref": "#/components/schemas/" + name}, "unknown route reference")
+        schema = doc["components"]["schemas"][name]
+        require(schema["type"] == "object" and schema["additionalProperties"] is False,
+                "unexpected catalog schema")
+        return set(schema["properties"].keys())
+
+    view = fields(route["get"]["responses"]["200"], "View")
+    save = fields(route["put"]["requestBody"], "Save")
+    record = fields(route["put"]["responses"]["200"], "Record")
+    if kind == "project":
+        base = COMMON | PROJECT
+        optional = PROJECT_SETTINGS
+        computed = {"direction_title", "solvers"}
+    else:
+        base = COMMON | {"tags"}
+        optional = ("default_bus",)
+        computed = {"projects", "projects_count"}
+    require(any(save == base | set(optional[:n]) for n in range(len(optional) + 1)),
+            "unrecognized writable fields")
+    require(view == (save - {"archived"}) | {key, "progress"} | computed
+            and record == save | {key, "created_at", "updated_at"},
+            "GET and PUT advertise different catalog fields")
+    return view, save
+
+
+def slug(text):
+    return (isinstance(text, str) and text != "none" and len(text) <= 64
+            and re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", text))
+
+
+def line(text, maximum):
+    return isinstance(text, str) and text.strip() and len(text) <= maximum and text.isprintable()
+
+
+def markdown(text):
+    return isinstance(text, str) and len(text) <= 20000 and "\0" not in text
+
+
+def snapshot(view, kind, identifier, shape):
+    keys, writable = shape
+    require(isinstance(view, dict) and set(view) == keys, "expected complete detail GET for this schema")
+    require(slug(identifier) and view[kind + "_id"] == identifier, "wrong catalog id")
+    require(line(view["title"], 200) and line(view["summary"], 300) and markdown(view["body"]),
+            "invalid catalog text")
+    require(type(view["position"]) is int and 0 <= view["position"] <= 1000000, "invalid position")
+    bus = view.get("default_bus")
+    require(bus is None or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", bus), "invalid default_bus")
+    if kind == "direction":
+        tags = view["tags"]
+        require(isinstance(tags, list) and len(set(tags)) == len(tags)
+                and set(tags) <= {"Open problem", "Autoformalization theory"}, "invalid tags")
+    else:
+        require(slug(view["direction_id"]) and view["status"] in ("active", "paused", "done"),
+                "invalid project metadata")
+        if "lean_required" in writable:
+            require(type(view["lean_required"]) is bool, "invalid lean_required")
+        if "project_kind" in writable:
+            require(view["project_kind"] in ("general", "paper", "foundation_library"),
+                    "invalid project_kind")
+        links = view["links"]
+        require(isinstance(links, list) and len(links) <= 20, "invalid links")
+        for link in links:
+            require(isinstance(link, dict) and set(link) == {"label", "url"}
+                    and line(link["label"], 100) and line(link["url"], 2000), "invalid link")
+            url = link["url"]
+            parts = urlsplit(url)
+            require(parts.scheme == "https" and parts.hostname and not any(c.isspace() for c in url),
+                    "invalid link URL")
+    # An archived item (or one under an archived parent) has no ordinary detail GET.
+    return {**{k: view[k] for k in writable if k != "archived"}, "archived": False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=("direction", "project"))
+    parser.add_argument("id", help="exact id used for the detail GET")
+    parser.add_argument("--schema", required=True, type=Path, help="saved /v1/openapi.json")
+    parser.add_argument("--current", required=True, type=Path, help="original detail GET JSON")
+    parser.add_argument("--body", required=True, type=Path, help="new Markdown file, UTF-8")
+    parser.add_argument("--recheck", type=Path, help="repeat detail GET to compare before use")
+    args = parser.parse_args()
+    shape = shapes(read(args.schema), args.kind)
+    current = snapshot(read(args.current), args.kind, args.id, shape)
+    if args.recheck is not None:
+        latest = snapshot(read(args.recheck), args.kind, args.id, shape)
+        require(latest == current, "record changed since review")
+    body = args.body.read_bytes().decode()
+    require(markdown(body), "invalid Markdown body")
+    current["body"] = body
+    print(json.dumps(current, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, RecursionError) as error:
+        reason = str(error) if isinstance(error, EditError) else "cannot read schema or detail"
+        sys.exit("market-edit: " + reason + ". Keep the draft local.")
