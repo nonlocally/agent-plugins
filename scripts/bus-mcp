@@ -4,13 +4,15 @@
 Wraps skills/bus/scripts/nl-bus for Antigravity (agy), Claude Code, and Codex.
 Supports concurrent tool execution, MCP notifications/cancelled, immediate
 in-flight cancellation on stdin EOF, and cancel-safe at-least-once mailbox
-waits via `nl-bus wait --ack-on-stdin`.
+waits and reply delivery via a post-flush stdin acknowledgement.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import json
+import math
+import select
 import signal
 import subprocess
 import sys
@@ -77,12 +79,14 @@ _inflight: dict[Any, _RequestState] = {}
 _early_cancelled: list[Any] = []
 
 
-def _emit(payload: Any) -> bool:
+def _emit(payload: Any, *, state: _RequestState | None = None) -> bool:
     try:
         line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
     except (ValueError, TypeError, UnicodeEncodeError):
         return False
     with _stdout_lock:
+        if state is not None and (state.cancelled.is_set() or _terminating.is_set()):
+            return False
         try:
             sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
@@ -266,117 +270,86 @@ def _handle_bus_wait(msg_id: Any, args: dict[str, Any], state: _RequestState) ->
     else:
         argv.append("--ack-on-stdin")
 
+    _relay_wait(msg_id, argv, state, no_ack=no_ack)
+
+
+def _relay_wait(
+    msg_id: Any,
+    argv: list[str],
+    state: _RequestState,
+    *,
+    no_ack: bool = False,
+    send_body: bytes | None = None,
+    timeout: float | None = None,
+) -> None:
+    """Keep the CLI's consumer lock until the MCP response reaches stdout."""
     cmd = [sys.executable, str(NL_BUS_PATH), *argv]
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if not state.attach(proc):
-        try:
-            if proc.stdin:
-                proc.stdin.close()
+    # A send may log an arbitrary number of local sender-policy refusals. Its
+    # machine-readable errors are on stdout, so keep stderr from filling a pipe.
+    stderr = subprocess.PIPE if send_body is None else subprocess.DEVNULL
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr) as proc:
+        if not state.attach(proc):
             proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:
-            pass
-        return
-
-    try:
-        assert proc.stdout is not None
-        assert proc.stdin is not None
-        raw_line = proc.stdout.readline()
-        if state.cancelled.is_set() or _terminating.is_set():
-            # Cancelled before emitting: close stdin WITHOUT writing ok\n so mail stays unacked!
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                pass
             return
-
-        if not raw_line:
-            rest_out = proc.stdout.read().decode("utf-8", errors="replace")
-            rest_err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            rc = proc.wait(timeout=5)
-            result = _format_cli_result(rc, rest_out, rest_err)
-            if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
-                _emit({"jsonrpc": "2.0", "id": msg_id, "result": result})
-            return
-
-        line_str = raw_line.decode("utf-8", errors="replace").strip()
+        assert proc.stdout is not None and proc.stdin is not None
         try:
-            parsed = json.loads(line_str)
-        except ValueError:
-            rest_out = proc.stdout.read().decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(line_str + "\n" + rest_out)
-            except ValueError:
-                parsed = {"ok": False, "error": line_str or "invalid nl-bus wait output"}
-
-        is_error = isinstance(parsed, dict) and parsed.get("ok") is False
-        needs_stdin_ack = (
-            not no_ack
-            and not is_error
-            and isinstance(parsed, dict)
-            and parsed.get("timed_out") is not True
-            and (bool(parsed.get("messages")) or bool(parsed.get("channels_dirty")))
-        )
-
-        # Hold _stdout_lock while checking cancellation AND flushing response so we NEVER
-        # write ok\n to nl-bus wait if the request was cancelled or stdout broke!
-        flushed = False
-        with _stdout_lock:
-            if state.cancelled.is_set() or _terminating.is_set():
-                flushed = False
-            elif msg_id is not None:
-                payload = {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": _tool_json_result(parsed, is_error=is_error),
-                }
+            if send_body is not None:
+                # The byte count separates the original body from the later ok.
                 try:
-                    encoded = (json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
-                    sys.stdout.buffer.write(encoded)
-                    sys.stdout.buffer.flush()
-                    flushed = True
-                except (BrokenPipeError, OSError, ValueError, TypeError, UnicodeEncodeError):
-                    flushed = False
-            else:
-                flushed = True
+                    proc.stdin.write(send_body)
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    # A cancellation or early CLI refusal may already have closed stdin.
+                    pass
+            if timeout is not None and not select.select([proc.stdout], [], [], timeout)[0]:
+                proc.terminate()
+                result = _format_cli_result(124, "", "command timed out")
+                _emit({"jsonrpc": "2.0", "id": msg_id, "result": result}, state=state)
+                return
 
-        if needs_stdin_ack and flushed and not state.cancelled.is_set() and not _terminating.is_set():
+            raw = proc.stdout.read() if no_ack else proc.stdout.readline()
+            if state.cancelled.is_set() or _terminating.is_set() or msg_id is None:
+                return
+            if not raw:
+                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                result = _format_cli_result(proc.wait(timeout=5), "", err)
+                _emit({"jsonrpc": "2.0", "id": msg_id, "result": result}, state=state)
+                return
             try:
-                proc.stdin.write(b"ok\n")
-                proc.stdin.flush()
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = {"ok": False, "error": "invalid nl-bus wait output"}
+
+            is_error = isinstance(parsed, dict) and parsed.get("ok") is False
+            needs_ack = False
+            if isinstance(parsed, dict) and not no_ack:
+                if send_body is not None:
+                    # A direct send can time out and still print unrelated messages.
+                    needs_ack = bool(parsed.get("reply") or parsed.get("other_messages"))
+                elif not is_error and parsed.get("timed_out") is not True:
+                    needs_ack = bool(parsed.get("messages") or parsed.get("channels_dirty"))
+
+            result = _tool_json_result(parsed, is_error=is_error)
+            flushed = _emit({"jsonrpc": "2.0", "id": msg_id, "result": result}, state=state)
+            if needs_ack and flushed and not state.cancelled.is_set() and not _terminating.is_set():
+                try:
+                    proc.stdin.write(b"ok\n")
+                    proc.stdin.flush()
+                except (OSError, ValueError):
+                    pass
+        finally:
+            try:
+                proc.stdin.close()
             except OSError:
                 pass
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
             try:
-                proc.wait(timeout=2)
-            except Exception:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
                 proc.kill()
-    finally:
-        state.detach()
+            state.detach()
 
 
-def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dict[str, Any]:
+def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dict[str, Any] | None:
     if name == "bus_status":
         hub = _req_str(args, "hub", required=False)
         argv = ["status", "--json"]
@@ -501,14 +474,18 @@ def _dispatch_tool(name: str, args: dict[str, Any], state: _RequestState) -> dic
             argv.append(f"--to={t}")
         if bus:
             argv.append(f"--bus={bus}")
-        if wait_s is not None and wait_s > 0:
-            argv.append(f"--wait={wait_s}")
+        if wait_s is None or not math.isfinite(wait_s) or wait_s < 0:
+            raise ValueError("argument 'wait' must be a non-negative number")
         if msg_id:
             argv.append(f"--id={msg_id}")
         if hub:
             argv.append(f"--hub={hub}")
-        timeout = (wait_s + 20.0) if (wait_s and wait_s > 0) else 60.0
-        rc, out, err = _run_nl_bus(argv, state, stdin_text=message, timeout=timeout)
+        if wait_s > 0:
+            body = message.encode("utf-8")
+            argv.extend([f"--wait={wait_s}", f"--mcp-message-bytes={len(body)}"])
+            _relay_wait(state.req_id, argv, state, send_body=body, timeout=wait_s + 20.0)
+            return None  # The response was flushed by _relay_wait.
+        rc, out, err = _run_nl_bus(argv, state, stdin_text=message)
         return _format_cli_result(rc, out, err)
 
     if name == "bus_reply":
@@ -923,7 +900,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "from": {"type": "string", "description": "Sender agent ID (a_...)."},
                 "message": {"type": "string", "description": "UTF-8 message body (max 32 KiB)."},
                 "bus": {"type": "string", "description": "Bus name (inferred from sender session if omitted; never defaults to general)."},
-                "wait": {"type": "number", "minimum": 0, "description": "Optional seconds to wait for a reply (single recipient only)."},
+                "wait": {"type": "number", "minimum": 0, "description": "Seconds to wait for a direct reply from the resolved agent (one recipient only)."},
                 "id": {"type": "string", "description": "Optional idempotency message ID (m_<32hex>)."},
                 "hub": {"type": "string", "description": "Optional hub origin or 'local'."},
             },
@@ -1162,7 +1139,7 @@ def _handle_tool_call(msg_id: Any, params: Any, state: _RequestState) -> None:
             return
 
         result = _dispatch_tool(name, tool_args, state)
-        if not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
+        if result is not None and not state.cancelled.is_set() and not _terminating.is_set() and msg_id is not None:
             _emit({"jsonrpc": "2.0", "id": msg_id, "result": result})
     except KeyError:
         _emit_error(msg_id, -32601, f"Unknown tool: {params.get('name') if isinstance(params, dict) else ''}")
