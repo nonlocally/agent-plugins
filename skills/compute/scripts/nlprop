@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency stdlib CLI for nonlocally/propagator (nlprop).
 
-Supports login, whoami, fleet, images, submit, run, ps, logs, pull, and cancel
+Supports login, whoami, fleet, images, submit, run, ps, logs, log-check, pull, and cancel
 using only the Python 3 standard library.
 """
 
@@ -980,6 +980,58 @@ def _validate_job_id(job_id: str) -> str:
     return cleaned
 
 
+_LOG_CHECK_REASONS = {
+    "match": ("same_chunks",),
+    "mismatch": ("sequence", "content", "invalid_row"),
+    "unavailable": (
+        "ineligible", "no_terminal_completion", "truncated", "missing",
+        "ambiguous", "invalid_declaration", "wrong_lease",
+    ),
+}
+_EMPTY_LOG_SHA256 = hashlib.sha256(b"nlprop-log-commitment-v1\x00").hexdigest()
+
+
+def _decode_log_check(raw: bytes) -> dict[str, Any]:
+    """Accept only unambiguous v1 terminal-lease observations, even in JSON mode."""
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate log-check field")
+        return fields
+
+    result = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(result, dict) or result.get("scope") != "terminal_lease":
+        raise ValueError("Expected a terminal-lease log check")
+    status = result.get("status")
+    if (
+        type(result.get("version")) is not int
+        or result["version"] != 1
+        or result.get("execution_verified") is not False
+        or not isinstance(status, str)
+        or result.get("reason") not in _LOG_CHECK_REASONS.get(status, ())
+    ):
+        raise ValueError("Invalid log-check result")
+    expected = {"version", "scope", "execution_verified", "status", "reason"}
+    if status == "match":
+        expected.update(("chunks", "bytes", "sha256"))
+        chunks, size, digest = result.get("chunks"), result.get("bytes"), result.get("sha256")
+        # An empty sanitized chunk still contributes a frame. A truncated job
+        # cannot match under v1's 64 KiB per chunk and 16 MiB per job limits.
+        if (
+            type(chunks) is not int
+            or not 0 <= chunks < (1 << 63)
+            or type(size) is not int
+            or not 0 <= size <= min(chunks * 65_536, 16 * 1024**2)
+            or not isinstance(digest, str)
+            or not _SHA256_HEX_RE.fullmatch(digest)
+            or (chunks == 0) != (digest == _EMPTY_LOG_SHA256)
+        ):
+            raise ValueError("Invalid log-check statistics")
+    if result.keys() != expected:
+        raise ValueError("Unexpected log-check fields")
+    return result
+
+
 class PropagatorClient:
     """Zero-dependency HTTP client for Propagator /v1/* and blob transfers."""
 
@@ -1060,7 +1112,7 @@ class PropagatorClient:
         if text:
             try:
                 payload = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 scrubbed = scrub_secrets(text, secrets)[:300]
                 message = f"HTTP {status}: {scrubbed}"
             else:
@@ -1095,12 +1147,15 @@ class PropagatorClient:
         headers: dict[str, str],
         body: bytes | None = None,
         timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with _OPENER.open(req, timeout=timeout or self._timeout) as resp:
                 status = getattr(resp, "status", 200)
-                data = resp.read()
+                data = resp.read() if max_bytes is None else resp.read(max_bytes + 1)
+                if max_bytes is not None and len(data) > max_bytes:
+                    raise ValueError("Response too large")
                 return status, resp.headers, data
         except urllib.error.HTTPError as exc:
             err_body = b""
@@ -1362,6 +1417,35 @@ class PropagatorClient:
                 "Invalid /v1/jobs/{job_id}/cancel response", code="bad_gateway", http_status=502
             )
         return data
+
+    def get_log_check(self, job_id: str) -> dict[str, Any]:
+        if (
+            job_id in (".", "..")
+            or not _JOB_ID_RE.fullmatch(job_id)
+            or job_id.startswith(("nlm_", "bnty_", "sk-"))
+            or _NLPROP_TOKEN_RE.search(job_id)
+            or any(token in job_id for token in self._configured_secrets())
+        ):
+            raise PropagatorClientError("Invalid job ID", code="invalid_job_id", http_status=400)
+        status, headers, raw = self._request_raw(
+            "GET",
+            f"{self.base_url}/v1/jobs/{urllib.parse.quote(job_id, safe='')}/log-check",
+            headers=self._api_headers(),
+            max_bytes=_MAX_ERROR_BODY_BYTES,
+        )
+        if not 200 <= status < 300:
+            raise PropagatorApiError("Log check failed", http_status=status)
+        media_type = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if status != 200 or media_type != "application/json":
+            raise ValueError("Expected a JSON log-check response")
+        length = headers.get("Content-Length")
+        if length is not None and int(length) != len(raw):
+            raise ValueError("Incomplete log-check response")
+        result = _decode_log_check(raw)
+        encoded = json.dumps(result)
+        if scrub_secrets(encoded, self._configured_secrets()) != encoded:
+            raise ValueError("Unexpected credentials in response")
+        return result
 
     def get_logs(
         self,
@@ -2510,6 +2594,66 @@ def _cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _log_check_error(args: argparse.Namespace, reason: str) -> int:
+    # Never echo request URLs, job IDs, exceptions or remote error bodies.
+    if args.json:
+        print(json.dumps({"status": "error", "reason": reason, "execution_verified": False}))
+    else:
+        message = {
+            "configuration": "Check the Propagator URL and login credentials.",
+            "invalid_job_id": "Provide a single valid job ID.",
+            "network_error": "The Propagator request failed.",
+            "unauthorized": "Authentication failed (HTTP 401).",
+            "forbidden": "Read access denied (HTTP 403).",
+            "unsupported_or_not_found": "The server may lack log-check or the job may be missing (HTTP 404).",
+            "unsupported": "This server does not support log-check.",
+            "http_error": "The server returned an HTTP error.",
+            "invalid_response": "The server returned an invalid or unsupported log-check response.",
+        }[reason]
+        print(f"Log check failed. {message} Execution is unverified.", file=sys.stderr)
+    return 1
+
+
+def _cmd_log_check(args: argparse.Namespace) -> int:
+    try:
+        url, key = resolve_connection(url=args.url, require_auth=True)
+        client = PropagatorClient(url, key)
+    except (PropagatorError, ValueError, RuntimeError, OSError):
+        return _log_check_error(args, "configuration")
+    try:
+        result = client.get_log_check(args.job_id)
+    except PropagatorClientError:
+        return _log_check_error(args, "invalid_job_id")
+    except PropagatorNetworkError:
+        return _log_check_error(args, "network_error")
+    except PropagatorApiError as exc:
+        reason = {
+            401: "unauthorized", 403: "forbidden", 404: "unsupported_or_not_found",
+            405: "unsupported", 501: "unsupported",
+        }.get(exc.http_status, "http_error")
+        return _log_check_error(args, reason)
+    except (ValueError, RecursionError):
+        return _log_check_error(args, "invalid_response")
+
+    status = result["status"]
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Terminal lease log upload check ({status}, {result['reason']}). Execution is unverified.")
+        if status == "match":
+            print(
+                f"Worker and store agree on {result['chunks']} sanitized chunks "
+                f"({result['bytes']} bytes)."
+            )
+        elif status == "mismatch":
+            print("Preserve the job and investigate the transfer before relying on its logs.")
+        elif result["reason"] == "no_terminal_completion":
+            print("Check the job state before trying again.")
+        else:
+            print("There is insufficient evidence to compare the uploads.")
+    return {"match": 0, "mismatch": 3, "unavailable": 4}[status]
+
+
 def _cmd_pull(args: argparse.Namespace) -> int:
     safe_id = _validate_job_id(args.job_id)
     target_dir = Path(args.out_dir) if args.out_dir else Path("outputs") / safe_id
@@ -2761,6 +2905,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--json", action="store_true", help="Emit JSON / NDJSON output.")
     p_logs.add_argument("job_id", help="Target job ID.")
     p_logs.set_defaults(func=_cmd_logs)
+
+    p_log_check = sub.add_parser(
+        "log-check",
+        help="Check terminal lease log uploads. Execution stays unverified.",
+        description="Compare a public batch worker's declared log chunks with the stored final "
+        "lease. Execution stays unverified. Exit 0 for match, 3 for mismatch, "
+        "4 for unavailable, 1 for a request or response error.",
+    )
+    _add_url_option(p_log_check)
+    p_log_check.add_argument("--json", action="store_true", help="Emit one JSON result or error.")
+    p_log_check.add_argument("job_id", metavar="JOB_ID", help="Target job ID.")
+    p_log_check.set_defaults(func=_cmd_log_check)
 
     p_pull = sub.add_parser(
         "pull",

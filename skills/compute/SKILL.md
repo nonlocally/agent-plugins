@@ -150,6 +150,23 @@ nlprop pull <job_id> --out-dir ./outputs/<job_id>
 nlprop cancel <job_id>
 ```
 
+### Check log uploads for a public batch job
+
+Run `nlprop log-check JOB_ID` after completion. The command makes one authenticated `GET /v1/jobs/{job_id}/log-check` and prints no log text. It compares the worker's declared sequence of sanitized chunks with the stored rows for the final lease. Earlier attempts can appear in `nlprop logs` and fall outside this check.
+
+**Execution stays unverified.** A failed job can match, even with zero chunks. A successful job can have missing uploads. The server's unsigned response cannot establish what happened before capture or validate a result.
+
+For scripts use `nlprop log-check JOB_ID --json`. Read the single object on stdout even on nonzero exit. All results include `execution_verified: false`. Server observations also carry `version: 1` and `scope: "terminal_lease"`.
+
+| Exit | Status | How to use it |
+| --- | --- | --- |
+| 0 | `match` | `same_chunks` reports agreement on `chunks`, `bytes` and the framed `sha256` digest. Check the job outcome separately. |
+| 3 | `mismatch` | Preserve the job and investigate the transfer. Inspect `reason` for `sequence`, `content` or `invalid_row`. |
+| 4 | `unavailable` | No comparison was possible. For `no_terminal_completion`, check job state first. Other reasons include truncation, an ineligible job or a missing declaration. |
+| 1 | `error` | Check `reason`. `forbidden` means HTTP 403. `unsupported_or_not_found` means HTTP 404 from an older server or a missing job. `unsupported` covers 405 and 501. `invalid_response` means the reply failed validation. |
+
+Invalid command syntax exits 2 with usage on stderr. Treat missing or unsupported evidence as unknown. A log check never changes job state or retries the job.
+
 ## Thin REST Fallback: `nlprop-api`
 
 For direct `/v1/*` REST calls (or shell pipelines without Python), use `<skill base directory>/scripts/nlprop-api` (or `nlprop-api` on `PATH`). It reads `~/.config/nonlocally/propagator-key` (or `$XDG_CONFIG_HOME/nonlocally/propagator-key`) and passes the `Authorization` header to `curl` via `-K -` on stdin so the key never appears in process listings (`ps`).
