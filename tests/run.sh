@@ -4982,6 +4982,16 @@ for skill in ("market", "models", "bus", "compute"):
     text = open(p).read()
     m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
     assert m, f"missing frontmatter in {p}"
+    # Antigravity 1.5.29 truncates the body of a skill at 24,000 UTF-8 bytes.
+    body = text[m.end():]
+    assert len(body.encode("utf-8")) <= 24000, f"Antigravity will truncate {p}"
+    if skill == "bus":
+        ref = "references/consult.md"
+        assert f"]({ref})" in body and "nl-bus consult" in body
+        with open(os.path.join(os.path.dirname(p), ref), encoding="utf-8") as stream:
+            guide = stream.read()
+        for op in ("run", "result", "preview", "post"):
+            assert f"nl-bus consult {op}" in guide, f"missing {op} in {ref}"
     fm = m.group(1)
     assert re.search(rf"^name:\s*{skill}\s*$", fm, re.M), f"name mismatch in {p}"
     assert re.search(r"^description:\s*.{20,}", fm, re.M), f"short description in {p}"
