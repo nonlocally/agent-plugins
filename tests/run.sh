@@ -4533,6 +4533,8 @@ PY
 check "nlprop: auto-router enforces lab-vetted scope, online/zone/arch/GPU-model/held/max-GPU/image-support filters, and safe fleet fallback" test $? -eq 0
 check "nlprop: dry-run specs respect live image pins, account eligibility and backend zones" \
   python3 -IB "$ROOT/tests/test_compute_routing.py"
+check "nlprop: route plans match submission choices without uploads or job creation" \
+  python3 -IB "$ROOT/tests/test_compute_plan.py"
 
 # 5. install.sh compute integration tests (non-blocking default, shims, --compute-key-stdin, --no-compute-key)
 fresh_home

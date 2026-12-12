@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency stdlib CLI for nonlocally/propagator (nlprop).
 
-Supports login, whoami, fleet, images, submit, run, ps, logs, pull, and cancel
+Supports login, whoami, fleet, images, plan, submit, run, ps, logs, pull, and cancel
 using only the Python 3 standard library.
 """
 
@@ -1779,6 +1779,7 @@ def _auto_select_zone_and_backend(
     image: str,
     gpus: int,
     gpu_model: str | None,
+    trace: dict[str, Any] | None = None,
 ) -> tuple[str, str, bool]:
     """Auto-select (trust_zone, backend_kind, routed_from_fleet) using live /v1/fleet/summary.
 
@@ -1800,17 +1801,22 @@ def _auto_select_zone_and_backend(
     elif required_zone is None:
         required_zone = "lab-vetted"
 
-    if required_zone != "lab-vetted":
+    def default_route(reason: str) -> tuple[str, str, bool]:
+        if trace is not None:
+            trace.update(route_source="zone_default" if reason == "zone_default" else "fallback", reason=reason)
         return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+
+    if required_zone != "lab-vetted":
+        return default_route("zone_default")
 
     try:
         summary = client.fleet_summary()
     except (PropagatorError, OSError):
-        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+        return default_route("fleet_unavailable")
 
     workers = summary.get("workers")
     if not isinstance(workers, list) or not workers:
-        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+        return default_route("no_workers")
 
     candidates = [
         w for w in workers
@@ -1819,14 +1825,15 @@ def _auto_select_zone_and_backend(
         and str(w.get("backend_kind")) in ZONE_ALLOWED_BACKENDS[required_zone]
     ]
     if not candidates:
-        return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+        return default_route("no_online_candidates")
 
     # Preserve literal image scoring for GPU jobs and sensitive classifications.
     match_pins = gpus == 0 and classification in ("public", "mit_low_risk_research")
     names, account = _routing_hints(client, candidates, image, match_pins=match_pins)
     pinned_cpu = match_pins and any(_is_routing_pin(name) for name in names)
     amd64_only = not names.isdisjoint(_AMD64_ONLY_IMAGES)
-    scored: list[tuple[int, str, str]] = []
+    scored: list[tuple[int, str, str, str, str]] = []
+    skipped: set[str] = set()
     for w in candidates:
         allowed = w.get("allowed_account_ids")
         if allowed is not None and (not isinstance(allowed, list) or not account or account not in allowed):
@@ -1866,14 +1873,18 @@ def _auto_select_zone_and_backend(
         supported = w.get("supported_images")
         if isinstance(supported, list) and supported:
             if any(name in supported for name in names):
+                hint = "matches"
                 score += 1000
             elif pinned_cpu:
                 # Don't infer support for a pin from a disjoint list. Older
                 # servers may omit the list, which retains the existing score.
+                skipped.add(w_backend)
                 continue
             else:
+                hint = "disjoint"
                 score -= 250
         else:
+            hint = "unlisted"
             score += 500
 
         if gpus > 0:
@@ -1899,14 +1910,18 @@ def _auto_select_zone_and_backend(
             }.get(w_backend, 0)
             score += backend_bonus + min(slots_idle, 20)
 
-        scored.append((score, required_zone, w_backend))
+        scored.append((score, required_zone, w_backend, hint, "idle" if slots_idle else "busy"))
 
+    if trace is not None:
+        trace["skipped_disjoint"] = sorted(skipped)
     if scored:
         scored.sort(key=lambda item: item[0], reverse=True)
-        _, best_zone, best_backend = scored[0]
+        _, best_zone, best_backend, image_hint, slot_hint = scored[0]
+        if trace is not None:
+            trace.update(route_source="fleet", reason="best_score", image_hint=image_hint, slot_hint=slot_hint)
         return best_zone, best_backend, True
 
-    return required_zone, ZONE_BACKEND_PAIRING[required_zone], False
+    return default_route("no_scored_candidates")
 
 
 def _resolve_zone_and_backend(
@@ -1931,6 +1946,7 @@ def _build_job_spec(
     args: argparse.Namespace,
     *,
     client: PropagatorClient | None = None,
+    trace: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path | None, bool]:
     image, input_path, command = _resolve_image_input_and_command(args)
     if not command:
@@ -2008,9 +2024,13 @@ def _build_job_spec(
             image=image,
             gpus=gpus,
             gpu_model=gpu_model,
+            trace=trace,
         )
     else:
         resolved_zone, resolved_backend = _resolve_zone_and_backend(args.trust_zone, args.backend)
+        if trace is not None:
+            source = "zone_default" if args.backend in (None, "auto") else "explicit"
+            trace.update(route_source=source, reason=source)
 
     # Client-side fail-closed guard so NDA/restricted inputs never leave lab-vetted hosts.
     if args.classification in ("lab_private_nda", "restricted") and resolved_zone != "lab-vetted":
@@ -2451,6 +2471,47 @@ def _format_routing_note(spec: Mapping[str, Any]) -> str:
     )
 
 
+def _cmd_plan(args: argparse.Namespace) -> int:
+    """Use the submit scorer without assembling a blob, sending a job or reserving capacity."""
+    client = None
+    if args.backend in (None, "auto") and args.trust_zone in (None, "lab-vetted"):
+        url, key = resolve_connection(url=args.url, require_auth=True)
+        client = PropagatorClient(url, key)
+    trace: dict[str, Any] = {"image_hint": "unchecked", "slot_hint": "unchecked", "skipped_disjoint": []}
+    spec, _, _ = _build_job_spec(args, client=client, trace=trace)
+    # Keep job contents, worker names and account membership out of the result.
+    fields = ("cpu_cores", "memory_gib", "disk_gib", "shm_size_gib", "gpu_count", "walltime_s")
+    resources = {name: spec["resources"][name] for name in fields}
+    plan = {
+        "version": 1, "submitted": False, "admission": "not_tested",
+        "backend_kind": spec["backend_kind"], "trust_zone": spec["trust_zone"],
+        "resources": resources, **trace,
+    }
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        source = trace["route_source"]
+        why = {
+            "explicit": "selected explicitly",
+            "zone_default": "default for this trust zone",
+            "best_score": "highest fleet score",
+            "fleet_unavailable": "could not read fleet",
+            "no_workers": "no workers reported",
+            "no_online_candidates": "no online workers in the selected zone",
+            "no_scored_candidates": "no worker passed the routing filters",
+        }[trace["reason"]]
+        print(f"{spec['backend_kind']} in {spec['trust_zone']} ({source}, {why})")
+        print(f"Requested {resources['cpu_cores']} CPU, {resources['memory_gib']} GiB RAM, "
+              f"{resources['gpu_count']} GPU, {resources['walltime_s']} s")
+        if source == "fleet":
+            print(f"The highest-scoring row reports image {trace['image_hint']} and slots {trace['slot_hint']}.")
+        if trace["skipped_disjoint"]:
+            names = ", ".join(trace["skipped_disjoint"])
+            print(f"Some workers had no matching image in a nonempty list ({names}).")
+        print("No job submitted. Resource fit, image availability and admission remain untested.")
+    return 0
+
+
 def _cmd_submit(args: argparse.Namespace) -> int:
     url, key = resolve_connection(url=args.url, require_auth=True)
     client = PropagatorClient(url, key)
@@ -2797,6 +2858,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_url_option(p_images)
     p_images.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_images.set_defaults(func=_cmd_images)
+
+    p_plan = sub.add_parser("plan", help="Explain a job route without uploading inputs or submitting.")
+    _add_job_options(p_plan, include_out_dir=False)
+    p_plan.set_defaults(func=_cmd_plan)
 
     p_submit = sub.add_parser("submit", help="Submit an ephemeral compute job asynchronously.")
     _add_job_options(p_submit, include_out_dir=False)

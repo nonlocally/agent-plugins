@@ -100,6 +100,21 @@ nlprop fleet --json
 nlprop images
 ```
 
+### Preview a route without submitting
+
+Use `nlprop plan` with the same job arguments as `submit` when placement matters. The automatic lab route reads the fleet and may query the server's image catalog. An explicit backend or a non-lab zone default needs no routing lookup. The planner can inspect a local path to infer a runner. It never packs or uploads inputs, reserves a slot or creates a job.
+
+```sh
+nlprop plan --classification public --image lean-physlib --gpus 0 --walltime 600 -- true
+nlprop plan --classification public --backend apple-container --image lean-physlib --json -- true
+```
+
+For example, an idle Apple worker listing only a different image can be skipped in favor of a busy Podman worker that lists the requested Lean image. The server might still admit an explicit Apple job. A zero-GPU request can occupy a slot on a GPU machine without using a GPU.
+
+In version 1 JSON, `route_source` distinguishes `fleet` scoring, a `fallback` after no usable score, a `zone_default`, and an `explicit` choice. The `reason` field distinguishes missing fleet data from a failed match. `image_hint` describes the highest-scoring worker's advertised list. Empty or missing lists are `unlisted`, an unrelated list is `disjoint` and a relevant name is `matches`. A match can be a literal alias. `slot_hint` describes worker slots, with no guarantee of available devices or sufficient memory. Both hints are `unchecked` when no worker was selected. `skipped_disjoint` names backends with at least one otherwise eligible worker skipped due to a conflicting list. Another worker on the same backend can still win.
+
+A successful plan always returns `submitted=false` and `admission="not_tested"`. The output omits user commands, paths, environment values, image references, account IDs and worker names. Keep track of the intended input image separately. A later submission scores the fleet again and can differ.
+
 ### Run a script or project synchronously (auto-routed, stream SSE logs & pull outputs)
 
 Pressing `Ctrl+C` while following logs detaches cleanly without cancelling the remote job. Passing a local `.py`, `.lean`, or `.sh` file directly automatically uploads that file, picks the right workspace & runner (`.lean` → `lean-physlib` + `physlib-lean`), applies workspace resource defaults, and auto-routes to an online compatible worker (`--input` also accepts either a single file or a directory):
