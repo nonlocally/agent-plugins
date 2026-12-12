@@ -167,11 +167,17 @@ class ConsultReview(unittest.TestCase):
         return self.step("run", *self.opts, body=question, ok=ok)
 
     def test_native_and_installed_mailbox_rows(self):
-        for field in ("target", "correlation_version", "in_reply_to"):
-            self.assertNotIn(field, self.row)
-        self.start()
-        current = dict(self.row, target=ME, correlation_version=1, in_reply_to=None)
+        # The 0.11.4 writer omitted routing fields that newer writers retain.
+        legacy = dict(seq=1, received_at=self.row["received_at"], kind="dm", msg_id=ROOT,
+                      bus="lab", hub=HUB, agent_id=ME, conversation_id=CONVERSATION,
+                      sender=self.envelope["sender"], message=MESSAGE, verified_user="reader",
+                      verified_device_id=OTHER, is_event_guest=False)
+        current = dict(legacy, target=ME, correlation_version=1, in_reply_to=None)
+        self.assertIn(self.row, (legacy, current))
         inbox = self.box / "inbox.jsonl"
+        inbox.write_text(json.dumps(legacy)+"\n")
+        self.start()
+        self.assertEqual(json.loads(inbox.read_text()), legacy)
         inbox.write_text(json.dumps(current)+"\n")
         before = {p: p.read_bytes() for p in self.box.iterdir() if p.is_file()}
         result = self.step("result")
