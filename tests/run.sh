@@ -79,6 +79,8 @@ put_compute_key() { # write a Propagator compute key file the way save-compute-k
   chmod 600 "$(compute_key_file)"
 }
 
+check "Market: distinguish contract creation fields and review routes" python3 -IB "$ROOT/skills/market/tests/test_capabilities.py"
+
 # ── market-headers: what Claude Code's MCP server sends ──────────────────────────────────────
 
 fresh_home
