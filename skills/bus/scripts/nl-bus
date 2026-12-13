@@ -3000,6 +3000,341 @@ def _cmd_reply(args: argparse.Namespace) -> int:
     return 0
 
 
+# A consult is an explicit one-shot consumer of a reviewed question. It does
+# not own a mailbox cursor, delegate the operator's Bus identity or install a hook.
+class _ConsultError(BusCliError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="consult_unconfirmed")
+
+
+def _consult_check(ok: Any, message: str = "unverified consultation") -> None:
+    if not ok:
+        raise _ConsultError(message)
+
+
+def _consult_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _consult_json(raw: bytes) -> dict[str, Any]:
+    def unique(pairs: list) -> dict:
+        obj = dict(pairs)
+        _consult_check(len(obj) == len(pairs))
+        return obj
+
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    _consult_check(isinstance(obj, dict))
+    return obj
+
+
+def _consult_select(conn: dict, args: argparse.Namespace, selection: dict) -> dict:
+    """Join one local DM to its current participants and the broker's direct root receipt."""
+    hub, agent, mid = _normalize_hub_origin(conn["url"]), args.agent, args.msg_id
+    sender, bus = selection["sender"], selection["bus"]
+    _consult_check(AGENT_ID_RE.fullmatch(sender) and sender != agent and BUS_NAME_RE.fullmatch(bus))
+    box = _resolve_single_mailbox(agent, conn["url"])
+    _consult_check(
+        box["meta"]["hub"] == hub and box["meta"]["agent_id"] == agent
+        and bus in box["meta"]["buses"] and not box["meta"].get("retired")
+    )
+    rows = [r for r in box["records"] if r.get("msg_id") == mid]
+    _consult_check(len(rows) == 1, "expected exactly one local assignment")
+    row = rows[0]
+    peer, conversation = row["sender"], row["conversation_id"]
+    # 0.11.4 mailbox rows omit target, reply_to, version and a null parent.
+    # Never treat a conflicting value as an omission. The receipt must supply v1.
+    _consult_check(
+        row["kind"] == "dm" and row["hub"] == hub and row["bus"] == bus
+        and row["agent_id"] == row.get("target", agent) == agent and peer["id"] == sender
+        and row.get("reply_to", mid) == mid and row.get("in_reply_to") is None
+        and type(row.get("correlation_version", 1)) is int and row.get("correlation_version", 1) == 1
+        and re.fullmatch(r"c_[0-9a-f]{32}", conversation)
+        and row["is_event_guest"] is False
+        and isinstance(row["verified_device_id"], str) and row["verified_device_id"].strip()
+        and row["verified_device_id"] == peer["device_id"]
+        and type(row["seq"]) is int and row["seq"] > 0
+        and type(row["received_at"]) in (int, float) and math.isfinite(row["received_at"])
+        and row["message"].strip() and hashlib.sha256(row["message"].encode()).hexdigest() == selection["sha256"],
+        "selected assignment does not match",
+    )
+    snapshot, _ = _v1_call(conn["url"], conn["token"], "snapshot")
+    _consult_check(snapshot.get("ok") is True)
+    (group,) = [g for g in snapshot["buses"] if g["name"] == bus]
+    (owner,) = [r for r in group["agents"] if r["id"] == agent]
+    (other,) = [r for r in group["agents"] if r["id"] == sender]
+    # Ordinary nl-bus mailboxes can also have kind=service. Only a fenced
+    # registration needs the adapter protocol and its generation selector.
+    _consult_check("fence_protocol" not in owner, "use the registered adapter for a fenced service")
+    _consult_check(
+        all(isinstance(r["user"], str) and r["user"].strip() for r in (owner, other))
+        and isinstance(owner["device_id"], str) and owner["device_id"].strip()
+        and snapshot["user"] == owner["user"]
+        and ("principal" in snapshot or "device_id" in snapshot)
+        and all(snapshot[k] == owner["device_id"] for k in ("principal", "device_id") if k in snapshot)
+        and row["verified_user"] == peer["user"] == other["user"]
+        and other.get("device_id", peer["device_id"]) == peer["device_id"],
+        "participant mismatch",
+    )
+    receipt, _ = _v1_call(conn["url"], conn["token"], "receipt", {"id": mid})
+    _consult_check(
+        receipt.get("ok") is True and receipt["id"] == mid and receipt["status"] == "delivered"
+        and receipt["conversation_id"] == conversation and receipt["in_reply_to"] is None
+        and type(receipt["correlation_version"]) is int and receipt["correlation_version"] == 1
+        and all(type(receipt[k]) in (int, float) and math.isfinite(receipt[k]) for k in ("created_at", "expires_at"))
+        and receipt["created_at"] <= time.time() < receipt["expires_at"],
+        "expected a delivered, unexpired root assignment",
+    )
+    return {
+        "bus": bus, "sender": sender, "sha256": selection["sha256"], "conversation": conversation,
+        "created": receipt["created_at"], "expires": receipt["expires_at"],
+        "participants": _consult_digest([owner["user"], owner.get("device_id"), peer["user"], peer["device_id"]]),
+    }
+
+
+def _consult_native(native: dict, action: str, key: str, question: bytes = b"", *, missing: bool = False) -> dict:
+    """Only the explicit run takes operator text. Never pass mailbox fields or broker settings."""
+    cmd = [native["com8"], "native", "codex", action, "--request-id", key]
+    if action == "run":
+        cmd += [
+            "--dir", native["dir"], "--resume", native["resume"], "--timeout", "150",
+            "--stdin", "--stdin-bytes", str(len(question)),
+        ]
+        for option in ("model", "effort"):
+            if native[option]:
+                cmd += ["--" + option, native[option]]
+    keep = ("HOME", "USER", "PATH", "TMPDIR", "LANG", "LC_ALL", "CODEX_HOME", "COMM_CODEX_PATH", "COMMUNICATE_DATA")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.update(COMM_STATE=native["state"], PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
+    proc = subprocess.run(
+        cmd, input=question, cwd=native["dir"], env=env, stdout=subprocess.PIPE, check=False,
+        stderr=subprocess.DEVNULL, timeout=185 if action == "run" else 20,
+    )
+    if missing:
+        # A lock conflict is the only retryable native refusal. Check that it
+        # really left this ID unreserved before attempting the same turn.
+        expected = {"request_id": key, "status": "failed", "ok": False, "error": "unknown request ID"}
+        _consult_check(
+            action == "result" and proc.returncode == 1
+            and _consult_digest(_consult_json(proc.stdout)) == _consult_digest(expected),
+            "native request may already exist, reconcile independently",
+        )
+        return expected
+    if action == "run" and proc.returncode == 1:
+        error = _consult_json(proc.stdout)
+        supplied = {"requested_" + k: native[k] for k in ("model", "effort") if native[k] is not None}
+        if (
+            error.get("error_code") == "resume_busy" and error.get("ok") is False
+            and isinstance(error.get("error"), str) and error["error"].strip()
+            and error == {
+                "request_id": key, "ok": False, "status": "failed", "error_code": "resume_busy",
+                "error": error["error"], "dir": native["dir"], "resume": native["resume"], **supplied,
+            }
+        ):
+            return error
+    _consult_check(
+        proc.returncode == 0,
+        "check COM8 native ownership and compatibility" if key == native["resume"]
+        else "native completion unconfirmed, use consult result only",
+    )
+    value = _consult_json(proc.stdout)
+    _consult_check(
+        value.get("ok") is True and value["request_id"] == key and value["dir"] == native["dir"]
+        and str(uuid.UUID(value["thread_id"])) == value["thread_id"]
+        and "error" not in value and "error_code" not in value and "pending_request_id" not in value
+    )
+    if action == "owner":
+        _consult_check(
+            value["status"] == "ownership" and value["owner"] == "native"
+            and value["head_request_id"] == key and value["workspace_bound"] is True,
+            "expected the latest native-owned request in the same workspace",
+        )
+    else:
+        _consult_check(
+            value["status"] == "completed" and value["resume"] == native["resume"]
+            and value["thread_id"] == native["thread"]
+            and isinstance(value["reply"], str) and value["reply"].strip()
+            and value["reply"].encode("utf-8") and "\0" not in value["reply"]
+            and all(value.get("requested_" + k) == native[k] for k in ("model", "effort")),
+            "consultant result does not match the requested turn",
+        )
+    return value
+
+
+def _consult_result(native: dict) -> dict:
+    key = native["request"]
+    answer = _consult_native(native, "result", key)
+    _consult_check(_consult_native(native, "owner", key)["thread_id"] == native["thread"])
+    return answer
+
+
+def _consult_start(args: argparse.Namespace, question: str) -> dict:
+    executable = args.com8 or shutil.which("com8")
+    _consult_check(executable and os.path.isabs(executable), "a compatible local COM8 executable is required")
+    _consult_check(
+        os.path.isabs(args.dir) and (not args.native_state or os.path.isabs(args.native_state))
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", args.resume)
+        and (args.model is None or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", args.model)),
+        "use an absolute workspace and the previous native request ID",
+    )
+    return {
+        "com8": str(Path(executable).resolve(strict=True)),
+        "state": str(Path(args.native_state or _state_root()).resolve(strict=True)),
+        "dir": str(Path(args.dir).resolve(strict=True)),
+        "resume": args.resume,
+        "model": args.model, "effort": args.effort, "question": _consult_digest(question),
+    }
+
+
+def _consult_post(conn: dict, args: argparse.Namespace, row: dict, body: str, key: str) -> dict:
+    """The mailbox recipient replies in the original conversation. No worker registration."""
+    result, _ = _v1_call(conn["url"], conn["token"], "reply", {
+        "sender": args.agent, "id": args.msg_id, "message": body, "request_id": "consult-" + key[:48],
+    })
+    _consult_check(
+        result.get("ok") is True and CLIENT_MSG_ID_RE.fullmatch(result["id"]) and result["id"] != args.msg_id
+        and result["target"] == row["sender"] and result["in_reply_to"] == args.msg_id
+        and result["conversation_id"] == row["conversation"]
+        and type(result["correlation_version"]) is int and result["correlation_version"] == 1
+        and result["conversation_expires_at"] == row["expires"]
+        and type(result.get("duplicate", False)) is bool and result["status"] in ("accepted", "delivered"),
+        "reply unconfirmed, reconcile with the requester before any further action",
+    )
+    return {"reply_id": result["id"], "status": result["status"], "duplicate": result.get("duplicate", False)}
+
+
+def _consult_locked(args: argparse.Namespace, conn: dict, key: str, path: Path, text: str) -> dict:
+    """One journal per received root. No prompt, reply, access token or transcript in it."""
+    def save(stage: str) -> None:
+        record["stage"] = stage
+        _write_private_json(path, {"record": record, "sha256": _consult_digest(record)})
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    op = args.consult_op
+    record = {}
+    if os.path.lexists(path):
+        with os.fdopen(_safe_open(path, os.O_RDONLY), "rb") as source:
+            info = os.fstat(source.fileno())
+            _consult_check(info.st_uid == os.getuid() and info.st_nlink == 1 and not info.st_mode & 0o077)
+            saved = _consult_json(_read_bounded_bytes(source, 65536, "consultation record"))
+        record = saved["record"]
+        _consult_check(
+            saved["sha256"] == _consult_digest(record) and record["key"] == key and record["version"] == 1,
+            "different consultation record",
+        )
+        _consult_check(
+            record["stage"] != "sending", "reply outcome uncertain, check with the requester before any further action"
+        )
+    if op == "run":
+        _consult_check(not record or record["stage"] == "busy", "assignment already reserved, use consult result")
+        root = _consult_select(conn, args, {"sender": args.sender, "bus": args.bus, "sha256": args.sha256})
+        native = _consult_start(args, text)
+        if record:
+            prior = record["native"]
+            _consult_check(
+                root == record["root"] and all(prior[k] == v for k, v in native.items()),
+                "a busy retry must repeat the identical assignment and native options",
+            )
+            native["request"] = prior["request"]
+            _consult_native(native, "result", native["request"], missing=True)
+        else:
+            native["request"] = "consult-" + uuid.uuid4().hex
+        native["thread"] = _consult_native(native, "owner", args.resume)["thread_id"]
+        _consult_check(not record or native == record["native"], "native conversation changed")
+        record = {"version": 1, "key": key, "root": root, "native": native}
+        save("pending")
+        _consult_check(time.time() < root["expires"], "assignment expired")
+        answer = _consult_native(native, "run", native["request"], text.encode())
+        if answer.get("error_code") == "resume_busy":
+            save("busy")
+            raise _ConsultError("native session busy, repeat this exact run when it is free")
+        record["result"] = _consult_digest(answer)
+        save("returned")
+        _consult_check(answer == _consult_result(native), "different saved consultant result")
+        return {"stage": "ready"}
+
+    _consult_check(record, "no local consultation for this assignment")
+    stage, root, native = record["stage"], record["root"], record["native"]
+
+    def current() -> None:
+        _consult_check(_consult_select(conn, args, root) == root, "selected assignment changed")
+
+    if op == "result":
+        if stage == "sent":
+            return {"stage": "sent", "request_id": native["request"], **record["receipt"]}
+        _consult_check(stage in ("pending", "returned", "reviewed", "previewed"))
+        current()
+        answer = _consult_result(native)
+        digest = _consult_digest(answer)
+        _consult_check(stage == "pending" or record["result"] == digest, "changed consultant result")
+        record["result"] = digest
+        review = _consult_digest([key, root, native, digest])
+        if stage in ("pending", "returned"):
+            save("reviewed")
+        return {
+            "stage": "private_review", "request_id": native["request"], "reply": answer["reply"],
+            "review_sha256": review,
+        }
+
+    _consult_check(stage in ("reviewed", "previewed", "sent"), "review the private result first")
+    review = _consult_digest([key, root, native, record["result"]])
+    body = "I consulted a resumed Codex session. This is my reviewed reply.\n\n" + text
+    _consult_check(len(body.encode()) <= MAX_MESSAGE_BYTES, "reply including attribution exceeds the Bus limit")
+    body_hash = hashlib.sha256(body.encode()).hexdigest()
+    preview = _consult_digest([review, body_hash])
+    if op == "preview":
+        _consult_check(stage != "sent" and args.review == review, "review digest mismatch or already sent")
+        record["preview"] = preview
+        save("previewed")
+        return {"stage": "preview", "preview": body, "preview_sha256": preview, "body_sha256": body_hash}
+
+    _consult_check(
+        op == "post" and stage in ("previewed", "sent") and args.approve == record["preview"] == preview,
+        "approval must match the latest preview and the exact answer bytes",
+    )
+    if stage != "sent":
+        current()
+        save("sending")
+        _consult_check(time.time() < root["expires"], "assignment expired")
+        record["receipt"] = _consult_post(conn, args, root, body, key)
+        save("sent")
+    return {"stage": "sent", "replayed": stage == "sent", "body_sha256": body_hash, **record["receipt"]}
+
+
+def _cmd_consult(args: argparse.Namespace) -> int:
+    try:
+        _consult_check(AGENT_ID_RE.fullmatch(args.agent) and CLIENT_MSG_ID_RE.fullmatch(args.msg_id))
+        text = "" if args.consult_op == "result" else _read_message_input(args)
+        _consult_check(args.consult_op == "result" or (text.strip() and "\0" not in text), "invalid operator input")
+        conn = _get_connection(args.hub)
+        hub = _normalize_hub_origin(conn["url"])
+        _consult_check(args.hub == "local" or _normalize_hub_origin(args.hub) == hub, "unexpected hub alias")
+        key = _consult_digest(["consult-v1", hub, args.agent, args.msg_id])
+        folder = _ensure_safe_dir(_bus_dir(create=True) / "consult", "consultation directory", create=True)
+        with _file_flock(folder / (key + ".lock")):
+            report = _consult_locked(args, conn, key, folder / (key + ".json"), text)
+    except _ConsultError:
+        raise
+    except (BusCliError, OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError,
+            RuntimeError, subprocess.SubprocessError):
+        # Never print provider errors, malformed input, broker bodies or private paths.
+        raise _ConsultError("consultation unconfirmed, check the saved turn or receipt before retrying") from None
+    try:
+        _print_json({"ok": True, **report})
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # Journal first. A second flush at interpreter exit must not expose
+        # a traceback or turn a confirmed post into a second send attempt.
+        if sys.stdout is sys.__stdout__:
+            with open(os.devnull, "w") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+        return 141
+    return 0
+
+
 def _cmd_acl(args: argparse.Namespace) -> int:
     conn = _get_connection(args.hub)
     res, _ = _v1_call(conn["url"], conn["token"], "bus_acl_summary", {"bus": args.bus})
@@ -7127,6 +7462,37 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--json", action="store_true", help="Print JSON output (place before --)")
     _add_message_input_args(p_rep)
     p_rep.set_defaults(func=_cmd_reply)
+
+    p_consult = sub.add_parser("consult", help="Review one Bus assignment with an existing native Codex thread")
+    steps = p_consult.add_subparsers(dest="consult_op", required=True)
+    for op, purpose in (
+        ("run", "Resume with your question on stdin. Does not send a Bus reply."),
+        ("result", "Recover the private consultant response. Never launches a new turn."),
+        ("preview", "Prepare your attributed answer from stdin without sending."),
+        ("post", "Reply once using the approved preview and identical stdin."),
+    ):
+        step = steps.add_parser(op, help=purpose, description=purpose, allow_abbrev=False)
+        step.add_argument("msg_id", help="Exact root assignment ID")
+        step.add_argument("--hub", required=True, help="Explicit hub origin or local")
+        step.add_argument("--agent", required=True, help="Your recipient registration ID")
+        step.add_argument("--json", action="store_true", help="Emit JSON (always used for consultations)")
+        if op != "result":
+            step.add_argument("--stdin", action="store_true", required=True, help="Read reviewed UTF-8 text")
+        if op == "run":
+            step.add_argument("--bus", required=True, help="Exact bus name")
+            step.add_argument("--sender", required=True, help="Exact original sender ID")
+            step.add_argument("--sha256", required=True, help="SHA-256 of the original UTF-8 mailbox message")
+            step.add_argument("--resume", required=True, help="Latest completed native Codex request ID")
+            step.add_argument("--dir", required=True, help="Original absolute workspace path")
+            step.add_argument("--com8", help="Absolute compatible COM8 executable (default: PATH)")
+            step.add_argument("--native-state", help="Separate absolute COMM_STATE for native calls")
+            step.add_argument("--model", help="Requested Codex model for this turn")
+            step.add_argument("--effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
+        if op == "preview":
+            step.add_argument("--review", required=True, help="review_sha256 from consult result")
+        if op == "post":
+            step.add_argument("--approve", required=True, help="preview_sha256 from consult preview")
+        step.set_defaults(func=_cmd_consult)
 
     p_acl = sub.add_parser("acl", help="Inspect bus ACL summary and acl_version (/v1 bus_acl_summary)")
     p_acl.add_argument("bus", help="Bus name")
