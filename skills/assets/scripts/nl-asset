@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.11.4"
+VERSION = "0.11.5"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_ASSETS_URL = "https://assets.nonlocally.org"
 DEFAULT_MARKET_URL = "https://market.nonlocally.org"
@@ -47,7 +47,38 @@ UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _NLM_SECRET_RE = re.compile(r"nlm_[A-Za-z0-9._-]+")
 _BNTY_SECRET_RE = re.compile(r"bnty_[A-Za-z0-9_-]+")
 _BEARER_SECRET_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-_URL_QUERY_SECRET_RE = re.compile(r"(https?://[^\s\"'<>?]+)\?[^\s\"'<>]+")
+# Strictly linear O(n) tokenization for redacting URL query strings without backtracking.
+_URL_QUERY_SECRET_RE = re.compile(r"[^\s\"'<>]+")
+
+# Exact ProjectSave fields accepted by PUT /v1/projects/{project_id} on market.nonlocally.org.
+KNOWN_PROJECT_SAVE_FIELDS: frozenset[str] = frozenset(
+    (
+        "direction_id",
+        "title",
+        "summary",
+        "body",
+        "links",
+        "status",
+        "position",
+        "archived",
+        "lean_required",
+        "default_bus",
+        "project_kind",
+    )
+)
+# Known read-only fields returned on GET /v1/projects/{project_id} (ProjectView / ProjectSummary / ProjectRecord).
+KNOWN_PROJECT_READONLY_FIELDS: frozenset[str] = frozenset(
+    (
+        "project_id",
+        "id",
+        "direction_title",
+        "progress",
+        "solvers",
+        "created_at",
+        "updated_at",
+        "created_by",
+    )
+)
 
 STATUSES: tuple[str, ...] = (
     "preliminary",
@@ -107,6 +138,7 @@ _CHUNK_SIZE = 65_536
 _MAX_KEY_FILE_BYTES = 4096
 _MAX_SUMMARY_FILE_BYTES = 131_072
 _MAX_ERROR_BODY_BYTES = 65_536
+_MAX_ERROR_SCRUB_CHARS = 4096
 _DEFAULT_TIMEOUT = 60.0
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -140,8 +172,27 @@ class AssetApiError(AssetCliError):
         self.detail = detail
 
 
+def _redact_url_query_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if "?" not in token:
+        return token
+    low = token.lower()
+    pos = -1
+    for scheme in ("https://", "http://"):
+        idx = low.find(scheme)
+        if idx != -1 and (pos == -1 or idx < pos):
+            pos = idx
+    if pos == -1:
+        return token
+    scheme_end = pos + (8 if low.startswith("https://", pos) else 7)
+    q_idx = token.find("?", scheme_end)
+    if q_idx <= scheme_end or q_idx >= len(token) - 1:
+        return token
+    return f"{token[:q_idx]}?[REDACTED]"
+
+
 def scrub_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
-    """Redact API keys, Bearer tokens, and signed URL query strings."""
+    """Redact API keys, Bearer tokens, and signed URL query strings in O(n) time."""
     cleaned = text
     for secret in sorted(
         {s for s in extra_secrets if isinstance(s, str) and len(s) >= 6},
@@ -153,7 +204,8 @@ def scrub_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     cleaned = _NLM_SECRET_RE.sub("[REDACTED]", cleaned)
     cleaned = _BNTY_SECRET_RE.sub("[REDACTED]", cleaned)
     cleaned = _BEARER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _URL_QUERY_SECRET_RE.sub(r"\1?[REDACTED]", cleaned)
+    if "?" in cleaned:
+        cleaned = _URL_QUERY_SECRET_RE.sub(_redact_url_query_token, cleaned)
     return cleaned
 
 
@@ -682,12 +734,12 @@ def _parse_error_detail(
     try:
         parsed = json.loads(text)
     except ValueError:
-        return "", scrub_secrets(text, secrets)[:400]
+        return "", scrub_secrets(text[:_MAX_ERROR_SCRUB_CHARS], secrets)[:400]
     if isinstance(parsed, dict):
         err = parsed.get("error")
         if isinstance(err, dict):
-            code = str(err.get("code") or "").strip()
-            msg = str(err.get("message") or "").strip()
+            code = str(err.get("code") or "").strip()[:_MAX_ERROR_SCRUB_CHARS]
+            msg = str(err.get("message") or "").strip()[:_MAX_ERROR_SCRUB_CHARS]
             return scrub_secrets(code, secrets), scrub_secrets(msg, secrets)[:400]
         detail_val = parsed.get("detail")
         if isinstance(detail_val, list) and detail_val:
@@ -698,15 +750,19 @@ def _parse_error_detail(
                     msg = str(item.get("msg") or "")
                     parts.append(f"{loc}: {msg}" if loc else msg)
             if parts:
-                return "", scrub_secrets("; ".join(parts), secrets)[:400]
-        code = str(parsed.get("code") or "").strip()
+                joined = "; ".join(parts)[:_MAX_ERROR_SCRUB_CHARS]
+                return "", scrub_secrets(joined, secrets)[:400]
+        code = str(parsed.get("code") or "").strip()[:_MAX_ERROR_SCRUB_CHARS]
         for key in ("detail", "message", "error"):
             val = parsed.get(key)
             if isinstance(val, str) and val.strip():
-                return scrub_secrets(code, secrets), scrub_secrets(val.strip(), secrets)[:400]
+                return (
+                    scrub_secrets(code, secrets),
+                    scrub_secrets(val.strip()[:_MAX_ERROR_SCRUB_CHARS], secrets)[:400],
+                )
     elif isinstance(parsed, str) and parsed.strip():
-        return "", scrub_secrets(parsed.strip(), secrets)[:400]
-    return "", scrub_secrets(text, secrets)[:400]
+        return "", scrub_secrets(parsed.strip()[:_MAX_ERROR_SCRUB_CHARS], secrets)[:400]
+    return "", scrub_secrets(text[:_MAX_ERROR_SCRUB_CHARS], secrets)[:400]
 
 
 class AssetsClient:
@@ -794,7 +850,8 @@ class AssetsClient:
         except AssetCliError:
             raise
         except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-            detail = scrub_secrets(str(exc).strip() or type(exc).__name__, self._secrets())
+            raw_detail = (str(exc).strip() or type(exc).__name__)[:_MAX_ERROR_SCRUB_CHARS]
+            detail = scrub_secrets(raw_detail, self._secrets())
             raise AssetApiError(
                 f"Request to {path} failed ({type(exc).__name__}): {detail}"
             ) from None
@@ -864,7 +921,8 @@ class AssetsClient:
         except AssetCliError:
             raise
         except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-            detail = scrub_secrets(str(exc).strip() or type(exc).__name__, self._secrets())
+            raw_detail = (str(exc).strip() or type(exc).__name__)[:_MAX_ERROR_SCRUB_CHARS]
+            detail = scrub_secrets(raw_detail, self._secrets())
             raise AssetApiError(
                 f"Upload PUT failed for '{entry.manifest_path}' ({type(exc).__name__}): {detail}"
             ) from None
@@ -904,9 +962,10 @@ def _market_request_json(
         msg = f"HTTP {exc.code}: {detail}" if detail else f"HTTP {exc.code}"
         return exc.code, None, msg
     except AssetCliError as exc:
-        return 0, None, scrub_secrets(str(exc), (market_key,))
+        return 0, None, scrub_secrets(str(exc)[:_MAX_ERROR_SCRUB_CHARS], (market_key,))
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-        detail = scrub_secrets(str(exc).strip() or type(exc).__name__, (market_key,))
+        raw_detail = (str(exc).strip() or type(exc).__name__)[:_MAX_ERROR_SCRUB_CHARS]
+        detail = scrub_secrets(raw_detail, (market_key,))
         return 0, None, f"network error: {detail}"
 
     if not raw.strip():
@@ -915,6 +974,35 @@ def _market_request_json(
         return status, json.loads(raw.decode("utf-8")), ""
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         return status, None, f"invalid JSON from market: {exc}"
+
+
+def _extract_project_payload(data: Any) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("project"), dict) and "direction_id" not in data:
+        return data["project"]
+    return data
+
+
+def _build_project_put_body(
+    proj: dict[str, Any],
+    new_links: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a strict ProjectSave payload preserving every known editable field."""
+    put_body: dict[str, Any] = {}
+    for field in KNOWN_PROJECT_SAVE_FIELDS:
+        if field == "links" or field not in proj:
+            continue
+        val = proj[field]
+        if field in ("archived", "lean_required"):
+            if isinstance(val, bool):
+                put_body[field] = val
+        elif field in ("default_bus", "project_kind"):
+            put_body[field] = val
+        elif val is not None:
+            put_body[field] = val
+    put_body["links"] = new_links
+    return put_body
 
 
 def _auto_link_research_project(
@@ -936,45 +1024,66 @@ def _auto_link_research_project(
         return "failed", str(exc)
 
     proj_url = f"{market_base}/v1/projects/{urllib.parse.quote(project_id, safe='')}"
-    status, data, err = _market_request_json("GET", proj_url, market_key, timeout=timeout)
-    if status < 200 or status >= 300 or not isinstance(data, dict):
-        return "failed", err or f"HTTP {status}"
+    clean_label = " ".join(label.split())[:100] or project_id
+    known_fields = KNOWN_PROJECT_SAVE_FIELDS | KNOWN_PROJECT_READONLY_FIELDS
 
-    proj = (
-        data["project"]
-        if isinstance(data.get("project"), dict) and "direction_id" not in data
-        else data
-    )
-    existing_links = proj.get("links")
-    if existing_links is None:
-        links_list: list[dict[str, Any]] = []
-    elif isinstance(existing_links, list):
-        links_list = [item for item in existing_links if isinstance(item, dict)]
-    else:
-        return "failed", "unexpected links format in project response"
+    def _fetch_project() -> tuple[dict[str, Any] | None, str | None]:
+        st, raw, err = _market_request_json("GET", proj_url, market_key, timeout=timeout)
+        if st < 200 or st >= 300:
+            return None, err or f"HTTP {st}"
+        obj = _extract_project_payload(raw)
+        if obj is None:
+            return None, "unexpected project response format"
+        return obj, None
 
-    if any(item.get("url") == published_url for item in links_list):
-        return "already_linked", None
+    def _has_link(links_val: Any) -> bool:
+        return isinstance(links_val, list) and any(
+            isinstance(item, dict) and item.get("url") == published_url
+            for item in links_val
+        )
 
-    new_links = list(links_list) + [{"label": label, "url": published_url}]
-    put_body: dict[str, Any] = {}
-    for field in ("direction_id", "title", "summary", "body", "status", "position"):
-        if field in proj and proj[field] is not None:
-            put_body[field] = proj[field]
-    if "archived" in proj and isinstance(proj["archived"], bool):
-        put_body["archived"] = proj["archived"]
-    put_body["links"] = new_links
+    for attempt in range(2):
+        proj, get_err = _fetch_project()
+        if proj is None:
+            return "failed", get_err or "failed to fetch project"
 
-    put_status, _, put_err = _market_request_json(
-        "PUT",
-        proj_url,
-        market_key,
-        json_body=put_body,
-        timeout=timeout,
-    )
-    if put_status < 200 or put_status >= 300:
-        return "failed", put_err or f"HTTP {put_status}"
-    return "linked", None
+        unknown_fields = sorted(set(proj.keys()) - known_fields)
+        if unknown_fields:
+            return "skipped_unknown_fields", ", ".join(unknown_fields)
+
+        existing_links = proj.get("links")
+        if existing_links is None:
+            links_list: list[dict[str, Any]] = []
+        elif isinstance(existing_links, list):
+            links_list = [item for item in existing_links if isinstance(item, dict)]
+        else:
+            return "failed", "unexpected links format in project response"
+
+        if _has_link(links_list):
+            return ("already_linked" if attempt == 0 else "linked"), None
+
+        new_links = list(links_list) + [{"label": clean_label, "url": published_url}]
+        put_body = _build_project_put_body(proj, new_links)
+
+        put_status, _, put_err = _market_request_json(
+            "PUT",
+            proj_url,
+            market_key,
+            json_body=put_body,
+            timeout=timeout,
+        )
+        if put_status < 200 or put_status >= 300:
+            return "failed", put_err or f"HTTP {put_status}"
+
+        # Re-GET once after PUT to detect concurrent writes that may have overwritten our link.
+        verify_proj, verify_err = _fetch_project()
+        if verify_err is not None or verify_proj is None:
+            return "linked", None
+        if _has_link(verify_proj.get("links")):
+            return "linked", None
+        # Link was missing after PUT (likely a concurrent writer raced us): retry GET -> merge -> PUT once.
+
+    return "failed", "link was overwritten concurrently after retry"
 
 
 def _extract_publish_urls(
@@ -1207,10 +1316,16 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     # Collect files locally and compute SHA-256, size, and MIME type
     if is_dir:
         files = _collect_directory_files(source)
-        if mode == "bundle" and not any(f.manifest_path == "index.html" for f in files):
+        has_root_index = any(f.manifest_path == "index.html" for f in files)
+        if mode == "bundle" and not has_root_index:
             raise AssetUsageError(
                 f"Bundle directory '{source}' must contain an 'index.html' at its root "
                 "(or pass --raw for a multi-file raw upload)."
+            )
+        if mode == "raw" and has_root_index:
+            raise AssetUsageError(
+                f"Directory '{source}' contains a root 'index.html', which is not allowed "
+                "with --raw — drop --raw to publish it as a custom HTML 'bundle'."
             )
     else:
         files = [_collect_single_file(source)]
@@ -1337,28 +1452,39 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     ) or title_for_manifest
 
     # Step 5: Optional non-fatal research.nonlocally.org project auto-link
+    is_unlisted = bool(args.unlisted or _is_release_unlisted(rel))
     link_status: str | None = None
     link_note: str | None = None
     if project_id and not args.no_link_research:
-        target_url = urls["primary_url"]
-        if target_url:
-            link_status, link_reason = _auto_link_research_project(
-                project_id,
-                target_url,
-                effective_title or slug,
-                timeout=min(client._timeout, 20.0),
+        if is_unlisted:
+            link_note = (
+                "Note: skipping research.nonlocally.org auto-link for --unlisted release."
             )
-            if link_status == "failed":
+        else:
+            target_url = urls["primary_url"]
+            if target_url:
+                link_status, link_reason = _auto_link_research_project(
+                    project_id,
+                    target_url,
+                    effective_title or slug,
+                    timeout=min(client._timeout, 20.0),
+                )
+                if link_status == "skipped_unknown_fields":
+                    link_note = (
+                        "Note: skipped research.nonlocally.org auto-link because project response "
+                        f"included unknown field(s) ({link_reason}) — paste the URL manually to avoid resetting settings."
+                    )
+                elif link_status == "failed":
+                    link_note = (
+                        f"Note: could not auto-link on {RESEARCH_SITE_URL}/p/{project_id} "
+                        f"({link_reason}) — paste the URL manually if desired."
+                    )
+            else:
+                link_status = "failed"
                 link_note = (
                     f"Note: could not auto-link on {RESEARCH_SITE_URL}/p/{project_id} "
-                    f"({link_reason}) — paste the URL manually if desired."
+                    "(no published URL returned) — paste the URL manually if desired."
                 )
-        else:
-            link_status = "failed"
-            link_note = (
-                f"Note: could not auto-link on {RESEARCH_SITE_URL}/p/{project_id} "
-                "(no published URL returned) — paste the URL manually if desired."
-            )
 
     if link_note:
         sys.stderr.write(link_note + "\n")
@@ -1374,7 +1500,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     out_mode = rel.get("mode") or mode
     out_status = rel.get("status") or args.status
     meta_parts = [p for p in (ver_str, out_mode, out_status) if p]
-    if args.unlisted or _is_release_unlisted(rel):
+    if is_unlisted:
         meta_parts.append("unlisted")
     target_label = f"g/{out_group}/{out_slug}" if out_group else out_slug
     print(f"Published {target_label} ({', '.join(meta_parts)})")
@@ -1390,7 +1516,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         print(f"  Group:             {urls['group_url']}")
     if urls["profile_url"]:
         print(f"  Personal Page URL: {urls['profile_url']}")
-    if urls["project_url"]:
+    if urls["project_url"] and not is_unlisted:
         print(f"  Project Page URL:  {urls['project_url']}")
     if project_id and link_status == "linked":
         print(f"  Research Link:     linked on {RESEARCH_SITE_URL}/p/{project_id}")

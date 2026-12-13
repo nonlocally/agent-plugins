@@ -5109,7 +5109,7 @@ for b in blob_logs:
     assert "authorization" not in b["headers"], b["headers"]
     assert "x-goog-meta-sha256" in b["headers"]
 
-# Verify research market GET + PUT preserved existing fields & appended published URL
+# Verify research market GET + PUT preserved ALL ProjectSave fields & appended published URL
 proj_puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/system-rsi"]
 assert len(proj_puts) == 1, proj_puts
 pb = json.loads(proj_puts[0]["body"])
@@ -5119,11 +5119,23 @@ assert pb["summary"] == "Recursive self-improvement research"
 assert pb["body"] == "Detailed project overview."
 assert pb["status"] == "active"
 assert pb["position"] == 2
+assert pb["archived"] is False
+assert pb["lean_required"] is True
+assert pb["default_bus"] == "system-rsi"
+assert pb["project_kind"] == "paper"
 assert pb["links"] == [
     {"label": "GitHub", "url": "https://github.com/nonlocally/system-rsi"},
     {"label": "Delay Bounds", "url": "https://assets.nonlocally.org/ada-lovelace/delay-bounds/"},
 ], pb["links"]
-' "$MOCK_ASSETS_LOG" "$MOCK_ASSETS_BLOB_LOG" "$blob_before" "$MOCK_LOG" "$ASSETS_FIX/delay_bounds.pdf" "$ASSETS_FIX/fig1.png"
+# Confirm round-trip GET from mock_market still holds all ProjectSave settings intact
+import urllib.request
+with urllib.request.urlopen(sys.argv[7] + "/v1/projects/system-rsi") as resp:
+    rt = json.loads(resp.read().decode("utf-8"))
+assert rt["lean_required"] is True, rt
+assert rt["default_bus"] == "system-rsi", rt
+assert rt["project_kind"] == "paper", rt
+assert rt["archived"] is False, rt
+' "$MOCK_ASSETS_LOG" "$MOCK_ASSETS_BLOB_LOG" "$blob_before" "$MOCK_LOG" "$ASSETS_FIX/delay_bounds.pdf" "$ASSETS_FIX/fig1.png" "$MOCK_URL"
 
 # Re-publishing same slug bumps to v2 and does NOT duplicate link on mock_market.py
 out_v2=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" \
@@ -5182,6 +5194,57 @@ out_404=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_
 status=$?
 check "nl-asset: market 404 on GET is non-fatal" \
   bash -c 'test "$1" -eq 0 && grep -q "Note: could not auto-link" "$2" && grep -q "404" "$2"' _ "$status" "$T/err"
+
+# Unknown future schema field in GET /v1/projects/{id}: skip PUT non-fatally so settings are never reset
+out_future=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" \
+  "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug future-test --project future-schema-proj 2>"$T/err")
+status=$?
+check "nl-asset: unknown project field skips market PUT non-fatally with warning and exits 0" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 0
+err = open(sys.argv[2]).read()
+assert "Note: skipped research.nonlocally.org auto-link because project response included unknown field(s) (future_setting)" in err, err
+assert "paste the URL manually to avoid resetting settings." in err, err
+mkt_logs = [json.loads(l) for l in open(sys.argv[3]) if l.strip()]
+puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/future-schema-proj"]
+assert len(puts) == 0, f"expected zero PUTs for unknown schema field, got {puts}"
+' "$status" "$T/err" "$MOCK_LOG"
+
+# Auto-link concurrency retry: post-PUT re-GET detects concurrent overwrite and retries GET -> merge -> PUT once
+out_racy=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" \
+  "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug racy-test --title "Racy Result" --project racy-proj 2>"$T/err")
+status=$?
+check "nl-asset: auto-link re-GETs after PUT and retries once on concurrent overwrite preserving both links and settings" \
+  python3 -c '
+import json, sys, urllib.request
+assert int(sys.argv[1]) == 0
+assert "Research Link:" in sys.argv[2] and "linked on https://research.nonlocally.org/p/racy-proj" in sys.argv[2], sys.argv[2]
+mkt_logs = [json.loads(l) for l in open(sys.argv[3]) if l.strip()]
+puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/racy-proj"]
+assert len(puts) == 2, f"expected 2 PUTs (initial + retry), got {len(puts)}"
+with urllib.request.urlopen(sys.argv[4] + "/v1/projects/racy-proj") as resp:
+    rt = json.loads(resp.read().decode("utf-8"))
+assert {"label": "Concurrent Other", "url": "https://assets.nonlocally.org/bob/other/"} in rt["links"], rt["links"]
+assert {"label": "Racy Result", "url": "https://assets.nonlocally.org/ada-lovelace/racy-test/"} in rt["links"], rt["links"]
+assert rt["lean_required"] is True and rt["default_bus"] == "racy-bus" and rt["project_kind"] == "paper", rt
+' "$status" "$out_racy" "$MOCK_LOG" "$MOCK_URL"
+
+# --unlisted --project: NEVER auto-link publicly on research.nonlocally.org and omit Project Page URL from stdout
+printf '%%PDF-1.4\nunlisted draft\n' >"$ASSETS_FIX/draft.pdf"
+mkt_hits_before=$(wc -l <"$MOCK_LOG" | tr -d ' ')
+out_unlisted_proj=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" \
+  "$NL_ASSET" publish "$ASSETS_FIX/draft.pdf" --unlisted --project system-rsi 2>"$T/err")
+status=$?
+mkt_hits_after=$(wc -l <"$MOCK_LOG" | tr -d ' ')
+check "nl-asset: --unlisted --project skips research.nonlocally.org auto-link (0 market calls) and omits Project Page URL" \
+  bash -c '
+    test "$1" -eq 0 &&
+    test "$2" -eq "$3" &&
+    grep -q "Note: skipping research.nonlocally.org auto-link for --unlisted release." "$4" &&
+    ! grep -q "Project Page URL:" <<<"$5" &&
+    ! grep -q "/p/system-rsi/" <<<"$5"
+  ' _ "$status" "$mkt_hits_after" "$mkt_hits_before" "$T/err" "$out_unlisted_proj"
 
 # NONLOCALLY_MARKET_API_KEY env var works for auto-linking raw mode (links Direct File URL)
 fresh_home
@@ -5254,6 +5317,13 @@ assert m["mode"] == "raw" and m["unlisted"] is True
 out_raw_dir=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$T/bad_bundle" --raw --slug raw-dir)
 check "nl-asset: directory --raw succeeds without index.html" \
   bash -c 'test "$1" -eq 0 && grep -q "Published raw-dir (v1, raw, preliminary)" <<<"$2"' _ "$?" "$out_raw_dir"
+
+api_before=$(wc -l <"$MOCK_ASSETS_LOG" | tr -d ' ')
+NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$T/good_site" --raw >/dev/null 2>"$T/err"
+status=$?
+api_after=$(wc -l <"$MOCK_ASSETS_LOG" | tr -d ' ')
+check "nl-asset: directory --raw with root index.html fails fast (exit 2) before network calls and suggests bundle" \
+  bash -c 'test "$1" -eq 2 && grep -q "index.html" "$2" && grep -q "bundle" "$2" && grep -q -- "--raw" "$2" && test "$3" -eq "$4"' _ "$status" "$T/err" "$api_after" "$api_before"
 
 NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$T/raw_fig.png" --raw --cover "$ASSETS_FIX/fig1.png" >/dev/null 2>&1
 check "nl-asset: rejects --cover combined with --raw" test $? -eq 2
@@ -5458,6 +5528,102 @@ check "nl-asset: 403 when using robotics-only key for another group (lean) witho
 out_rpub=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --group robotics --slug ci-bench)
 check "nl-asset: robotics-only key succeeds when publishing to --group robotics" \
   bash -c 'test "$1" -eq 0 && grep -q "Published g/robotics/ci-bench" <<<"$2" && grep -q "https://assets.nonlocally.org/g/robotics/ci-bench/" <<<"$2"' _ "$?" "$out_rpub"
+
+# 7. Security & fault-injection regression tests (M8b, M6, M9, M10, M11, and O(n) scrub_secrets)
+fresh_home
+put_api_key "$API_KEY"
+
+# M8b: error body echoing caller's nlm_ key AND signed GCS URL query params -> both redacted on stderr
+NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug fault-echo-secret >/dev/null 2>"$T/err"
+status=$?
+check "nl-asset: redacts echoed nlm_ key and signed URL query params in HTTP 500 error body (M8b)" \
+  bash -c '
+    test "$1" -ne 0 &&
+    grep -q "HTTP 500" "$2" &&
+    grep -q "https://storage.googleapis.com/bucket/obj?\[REDACTED\]" "$2" &&
+    ! grep -q "$3" "$2" &&
+    ! grep -q "nlm_" "$2" &&
+    ! grep -q "deadbeef" "$2" &&
+    ! grep -q "X-Goog-Signature" "$2" &&
+    ! grep -q "X-Goog-Credential" "$2" &&
+    ! grep -q "secret" "$2"
+  ' _ "$status" "$T/err" "$API_KEY"
+
+# M6: forbidden upload headers (Authorization, Cookie, etc.) stripped before signed PUT to blob host
+blob_before=$(wc -l <"$MOCK_ASSETS_BLOB_LOG" | tr -d ' ')
+NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug fault-forbidden-headers >/dev/null 2>"$T/err"
+status=$?
+check "nl-asset: strips forbidden Authorization/Cookie headers from server upload targets (M6)" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 0, open(sys.argv[4]).read()
+new_blobs = [json.loads(l) for l in open(sys.argv[2]) if l.strip()][int(sys.argv[3]):]
+assert len(new_blobs) == 1, new_blobs
+hdrs = new_blobs[0]["headers"]
+for bad in ("authorization", "cookie", "proxy-authorization", "x-serverless-authorization"):
+    assert bad not in hdrs, f"forbidden header {bad!r} leaked: {hdrs}"
+assert "x-goog-meta-sha256" in hdrs, hdrs
+' "$status" "$MOCK_ASSETS_BLOB_LOG" "$blob_before" "$T/err"
+
+# M9: non-loopback plain http:// upload_url rejected before connecting
+blob_before=$(wc -l <"$MOCK_ASSETS_BLOB_LOG" | tr -d ' ')
+NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug fault-http-upload-url >/dev/null 2>"$T/err"
+status=$?
+blob_after=$(wc -l <"$MOCK_ASSETS_BLOB_LOG" | tr -d ' ')
+check "nl-asset: rejects non-loopback plain http:// upload_url fast without connecting (M9)" \
+  bash -c 'test "$1" -ne 0 && grep -qi "upload_url" "$2" && grep -q "HTTPS" "$2" && test "$3" -eq "$4"' _ "$status" "$T/err" "$blob_after" "$blob_before"
+
+# M10: unexpected target path in /_api/v1/uploads response fails cleanly (no KeyError traceback)
+blob_before=$(wc -l <"$MOCK_ASSETS_BLOB_LOG" | tr -d ' ')
+NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug fault-unknown-target >/dev/null 2>"$T/err"
+status=$?
+blob_after=$(wc -l <"$MOCK_ASSETS_BLOB_LOG" | tr -d ' ')
+check "nl-asset: unexpected target path fails cleanly with clear error and no Traceback (M10)" \
+  bash -c 'test "$1" -ne 0 && grep -q "unexpected-other.pdf" "$2" && ! grep -q "Traceback" "$2" && ! grep -q "KeyError" "$2" && test "$3" -eq "$4"' _ "$status" "$T/err" "$blob_after" "$blob_before"
+
+# M11: empty files: [] target list fails cleanly (no blob PUT, no finalize)
+blob_before=$(wc -l <"$MOCK_ASSETS_BLOB_LOG" | tr -d ' ')
+api_before=$(wc -l <"$MOCK_ASSETS_LOG" | tr -d ' ')
+NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug fault-missing-targets >/dev/null 2>"$T/err"
+status=$?
+blob_after=$(wc -l <"$MOCK_ASSETS_BLOB_LOG" | tr -d ' ')
+check "nl-asset: empty upload target list fails cleanly without finalizing (M11)" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) != 0
+err = open(sys.argv[2]).read()
+assert "delay_bounds.pdf" in err and "Traceback" not in err, err
+assert int(sys.argv[3]) == int(sys.argv[4])
+new_api = [json.loads(l) for l in open(sys.argv[5]) if l.strip()][int(sys.argv[6]):]
+assert not any(r["path"].endswith("/finalize") for r in new_api), new_api
+' "$status" "$T/err" "$blob_after" "$blob_before" "$MOCK_ASSETS_LOG" "$api_before"
+
+# Linear O(n) scrub_secrets regression check: 64 KiB of repeated "https://" must run in < 50 ms
+check "nl-asset: scrub_secrets runs in strictly linear O(n) time (< 50 ms on 64 KiB repeated https://)" \
+  python3 -B -c '
+import importlib.machinery, importlib.util, sys, time
+loader = importlib.machinery.SourceFileLoader("nl_asset_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("nl_asset_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["nl_asset_mod"] = mod
+loader.exec_module(mod)
+for payload in ("https://" * 8192, "https://" * 8192 + "? "):
+    t0 = time.perf_counter()
+    out = mod.scrub_secrets(payload)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 50.0, f"scrub_secrets took {elapsed_ms:.2f} ms (expected < 50 ms)"
+    assert out == payload
+mixed = ("https://" * 4096) + " https://storage.googleapis.com/bucket/obj?X-Goog-Signature=deadbeef&k=v"
+t0 = time.perf_counter()
+redacted = mod.scrub_secrets(mixed)
+elapsed_ms = (time.perf_counter() - t0) * 1000.0
+assert elapsed_ms < 50.0, f"scrub_secrets took {elapsed_ms:.2f} ms (expected < 50 ms)"
+assert "deadbeef" not in redacted and "https://storage.googleapis.com/bucket/obj?[REDACTED]" in redacted
+t0 = time.perf_counter()
+_, detail = mod._parse_error_detail(("https://" * 8192).encode("utf-8"), secrets=())
+elapsed_ms = (time.perf_counter() - t0) * 1000.0
+assert elapsed_ms < 50.0 and len(detail) == 400
+' "$NL_ASSET"
 
 # ── manifests: Agent Plugins 1.0.0, Claude Code, Codex, and Antigravity ──────────────────────
 

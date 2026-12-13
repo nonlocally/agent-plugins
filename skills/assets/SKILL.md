@@ -36,10 +36,10 @@ Publish research PDFs, figures, working notes, raw assets, and custom interactiv
 |---|---|---|
 | `page` (default for a single file) | `nl-asset publish paper.pdf` | Generates a clean landing page with metadata, direct download link, and X/OG preview card (optionally using `--cover image.png`) |
 | `bundle` (default for a directory) | `nl-asset publish ./site-dir` | Hosts a custom static HTML site; directory must contain `index.html` at its root |
-| `raw` | `nl-asset publish file_or_dir --raw` | Serves raw file(s) directly with no generated landing page |
+| `raw` | `nl-asset publish file_or_dir --raw` | Serves raw file(s) directly with no generated landing page (directories with a root `index.html` must drop `--raw` and publish as a `bundle`) |
 
 Supported `--status` badges: `preliminary` (default), `under-testing`, `working-note`, `report`, `published`.
-Pass `--unlisted` to publish at a direct URL without listing on `/`, `/<handle>/`, `/g/<group>/`, or `/p/<project>/`.
+Pass `--unlisted` to publish at a direct URL without listing on `/`, `/<handle>/`, `/g/<group>/`, or `/p/<project>/` (also skips `--project` auto-linking on `research.nonlocally.org`).
 
 ## Common Workflows
 
@@ -141,7 +141,9 @@ nl-asset unpublish delay-bounds --yes
 
 ## Auto-Linking with `research.nonlocally.org`
 
-When `--project <project_id>` is passed (and `--no-link-research` is not set), `nl-asset publish` checks for a saved research market key at `~/.config/nonlocally/market-key` (or `NONLOCALLY_MARKET_API_KEY`). If present and permitted, it appends the published URL (personal `/<handle>/<slug>/` or group `/g/<group>/<slug>/`) to `https://research.nonlocally.org/p/<project_id>`'s links (without overwriting existing project fields or duplicating an existing link).
+When `--project <project_id>` is passed (and neither `--no-link-research` nor `--unlisted` is set), `nl-asset publish` checks for a saved research market key at `~/.config/nonlocally/market-key` (or `NONLOCALLY_MARKET_API_KEY`). If present and permitted, it appends the published URL (personal `/<handle>/<slug>/` or group `/g/<group>/<slug>/`) to `https://research.nonlocally.org/p/<project_id>`'s links (preserving all existing project settings, skipping duplicates, and refusing to write if the project contains unknown future schema fields). After `PUT`, `nl-asset` re-fetches the project once to verify the link landed and retries `GET -> merge -> PUT` once if a concurrent publish overwrote the link list.
+
+**`--unlisted` releases always skip `--project` auto-linking** (with a stderr note) so unlisted URLs are never exposed publicly on `research.nonlocally.org`.
 
 If no market key is configured or you do not have edit permissions on that project, `nl-asset` prints a non-fatal note to stderr and still completes the publish cleanly. Pass `--no-link-research` to skip this step.
 

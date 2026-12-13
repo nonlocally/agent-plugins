@@ -384,6 +384,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not slug or not isinstance(files, list) or not files:
                     self._send_json(422, {"detail": "slug and files are required"})
                     return
+                # Deterministic fault-injection slugs for CLI security & error-handling tests.
+                if slug == "fault-echo-secret":
+                    caller_token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else auth
+                    self._send_json(
+                        500,
+                        {
+                            "detail": (
+                                f"Upstream failure for {caller_token} on "
+                                "https://storage.googleapis.com/bucket/obj"
+                                "?X-Goog-Signature=deadbeef&X-Goog-Credential=secret"
+                            )
+                        },
+                    )
+                    return
                 for f in files:
                     f_extra = set(f.keys()) - FILE_ALLOWED_KEYS
                     if f_extra:
@@ -435,6 +449,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                             },
                         }
                     )
+                if slug == "fault-forbidden-headers" and targets:
+                    targets[0]["headers"]["Authorization"] = "Bearer stolen"
+                    targets[0]["headers"]["Cookie"] = "sid=1"
+                    targets[0]["headers"]["Proxy-Authorization"] = "Basic c3RvbGVu"
+                    targets[0]["headers"]["X-Serverless-Authorization"] = "Bearer idtoken"
+                elif slug == "fault-http-upload-url" and targets:
+                    targets[0]["upload_url"] = "http://evil.example.com/upload"
+                elif slug == "fault-unknown-target" and targets:
+                    targets[0]["path"] = "unexpected-other.pdf"
+                elif slug == "fault-missing-targets":
+                    targets = []
                 init_resp: dict[str, Any] = {
                     "upload_id": upload_id,
                     "handle": STATE["profile"]["handle"],
