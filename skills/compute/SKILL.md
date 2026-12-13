@@ -102,7 +102,7 @@ nlprop images
 
 ### Preview a route without submitting
 
-Use `nlprop plan` with the same job arguments as `submit` when placement matters. The automatic lab route reads the fleet and may query the server's image catalog. An explicit backend or a non-lab zone default needs no routing lookup. The planner can inspect a local path to infer a runner. It never packs or uploads inputs, reserves a slot or creates a job.
+Use `nlprop plan` with the same job arguments as `submit` when placement matters. The automatic lab route reads the fleet and may query the server's image catalog. An explicit backend or a non-lab zone default needs no routing lookup. By default the planner can inspect a local path to infer a runner without reading file contents. No plan uploads inputs, reserves a slot or creates a job.
 
 ```sh
 nlprop plan --classification public --image lean-physlib --gpus 0 --walltime 600 -- true
@@ -113,7 +113,20 @@ For example, an idle Apple worker listing only a different image can be skipped 
 
 In version 1 JSON, `route_source` distinguishes `fleet` scoring, a `fallback` after no usable score, a `zone_default`, and an `explicit` choice. The `reason` field distinguishes missing fleet data from a failed match. `image_hint` describes the highest-scoring worker's advertised list. Empty or missing lists are `unlisted`, an unrelated list is `disjoint` and a relevant name is `matches`. A match can be a literal alias. `slot_hint` describes worker slots, with no guarantee of available devices or sufficient memory. Both hints are `unchecked` when no worker was selected. `skipped_disjoint` names backends with at least one otherwise eligible worker skipped due to a conflicting list. Another worker on the same backend can still win.
 
-A successful plan always returns `submitted=false` and `admission="not_tested"`. The output omits user commands, paths, environment values, image references, account IDs and worker names. Keep track of the intended input image separately. A later submission scores the fleet again and can differ.
+A successful plan always returns `submitted=false` and `admission="not_tested"`. The output omits user commands, paths, environment values, image references, account IDs and worker names. A later submission scores the fleet again and can differ.
+
+To compare a preview with a public file, set `PIN` to its full image reference including the SHA-256 digest. Only use public command arguments. People can guess inputs and compare hashes.
+
+```sh
+nlprop plan --json --bind-input --classification public --image "$PIN" --input Proof.lean --walltime 600
+```
+
+This option runs the submit file packer locally before routing. It requires explicit `--input FILE` and rejects directories, linked files, aliases and non-public classifications. The local pin check tests the digest format and rejects known placeholders. It does not verify image validity or availability. The added `input_binding` has version 1, classification `public` and four lowercase SHA-256 values.
+
+- `file_sha256` covers the file bytes. `archive_sha256` covers the packed tar.gz including the basename and executable mode.
+- `image_sha256` covers the full image reference in UTF-8. `command_sha256` covers the resolved argument array encoded with Python `json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode("utf-8")`.
+
+Submission reads the file again. A change during routing or before submission can produce different bytes. Compare the hashes with the actual submission. The binding excludes resource options, GPU model, environment, queue, reservation, read-only caches, output globs and idempotency key. It provides no proof of execution or worker identity.
 
 ### Run a script or project synchronously (auto-routed, stream SSE logs & pull outputs)
 
