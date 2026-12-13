@@ -18,6 +18,31 @@ class _LocalServer(ThreadingHTTPServer):
 
 REVOKED_AUTH = "Bearer bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 
+PROJECTS = {
+    "system-rsi": {
+        "id": "system-rsi",
+        "direction_id": "autoformalization",
+        "title": "System RSI",
+        "summary": "Recursive self-improvement research",
+        "body": "Detailed project overview.",
+        "links": [{"label": "GitHub", "url": "https://github.com/nonlocally/system-rsi"}],
+        "status": "active",
+        "position": 2,
+        "archived": False,
+    },
+    "readonly-proj": {
+        "id": "readonly-proj",
+        "direction_id": "autoformalization",
+        "title": "Readonly Project",
+        "summary": "Owned by someone else",
+        "body": "Not editable by this key.",
+        "links": [],
+        "status": "active",
+        "position": 5,
+        "archived": False,
+    },
+}
+
 
 class Handler(BaseHTTPRequestHandler):
     def _log(self, body: str) -> None:
@@ -121,6 +146,31 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/me" and self.headers.get("Authorization") == REVOKED_AUTH:
             self._send_json(401, {"error": {"code": "unauthorized", "message": "key revoked"}})
             return
+
+        if self.path.startswith("/v1/projects/"):
+            proj_id = self.path[len("/v1/projects/"):].split("?", 1)[0]
+            if self.headers.get("Authorization") == REVOKED_AUTH:
+                self._send_json(401, {"error": {"code": "unauthorized", "message": "key revoked"}})
+                return
+            if self.command == "GET":
+                if proj_id == "forbidden-proj":
+                    self._send_json(403, {"error": {"code": "forbidden", "message": "Access denied"}})
+                elif proj_id in PROJECTS:
+                    self._send_json(200, PROJECTS[proj_id])
+                else:
+                    self._send_json(404, {"error": {"code": "not_found", "message": "Project not found"}})
+                return
+            if self.command == "PUT":
+                if proj_id in ("forbidden-proj", "readonly-proj"):
+                    self._send_json(403, {"error": {"code": "forbidden", "message": "Only creator or editor may update project"}})
+                    return
+                if proj_id not in PROJECTS:
+                    self._send_json(404, {"error": {"code": "not_found", "message": "Project not found"}})
+                    return
+                updated = json.loads(body) if body else {}
+                PROJECTS[proj_id] = {"id": proj_id, **updated}
+                self._send_json(200, PROJECTS[proj_id])
+                return
 
         if self.path.startswith("/v1/missing"):
             status, payload = 404, {"error": {"code": "not_found", "message": "Not found"}}

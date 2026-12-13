@@ -1,0 +1,2042 @@
+#!/usr/bin/env python3
+"""Zero-dependency stdlib CLI for publishing to assets.nonlocally.org (nl-asset).
+
+Publishes PDFs, figures, working notes, raw files, and custom HTML bundles to
+personal pages (/<handle>/) or Nonlocally group pages (/g/<group>/) on
+https://assets.nonlocally.org using your existing ~/.config/nonlocally/api-key
+(nlm_... key with the 'assets' or 'assets:group:<slug>' scope).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import hashlib
+import http.client
+import json
+import mimetypes
+import os
+import re
+import stat
+import sys
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+VERSION = "0.11.4"
+USER_AGENT = f"nonlocally-plugin/{VERSION}"
+DEFAULT_ASSETS_URL = "https://assets.nonlocally.org"
+DEFAULT_MARKET_URL = "https://market.nonlocally.org"
+DEVELOPER_KEYS_URL = "https://mit.nonlocally.org/workspaces/developer"
+RESEARCH_SITE_URL = "https://research.nonlocally.org"
+
+API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
+MARKET_KEY_RE = re.compile(r"^bnty_[a-z2-7]{12}_[a-z2-7]{40}$")
+SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$")
+GROUP_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+HANDLE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,37}[a-z0-9])$")
+PROJECT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$")
+SOCIAL_HANDLE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})$")
+UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+_NLM_SECRET_RE = re.compile(r"nlm_[A-Za-z0-9._-]+")
+_BNTY_SECRET_RE = re.compile(r"bnty_[A-Za-z0-9_-]+")
+_BEARER_SECRET_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_URL_QUERY_SECRET_RE = re.compile(r"(https?://[^\s\"'<>?]+)\?[^\s\"'<>]+")
+
+STATUSES: tuple[str, ...] = (
+    "preliminary",
+    "under-testing",
+    "working-note",
+    "report",
+    "published",
+)
+ALLOWED_COVER_MIMES: frozenset[str] = frozenset(
+    ("image/png", "image/jpeg", "image/webp")
+)
+LOOPBACK_HOSTS: frozenset[str] = frozenset(("127.0.0.1", "localhost", "::1"))
+_FORBIDDEN_UPLOAD_HEADERS: frozenset[str] = frozenset(
+    (
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "host",
+        "x-serverless-authorization",
+    )
+)
+
+_EXTRA_MIME_TYPES: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".wasm": "application/wasm",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".tex": "application/x-tex",
+    ".bib": "text/plain",
+    ".xml": "application/xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".ipynb": "application/x-ipynb+json",
+}
+
+_CHUNK_SIZE = 65_536
+_MAX_KEY_FILE_BYTES = 4096
+_MAX_SUMMARY_FILE_BYTES = 131_072
+_MAX_ERROR_BODY_BYTES = 65_536
+_DEFAULT_TIMEOUT = 60.0
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+
+class AssetCliError(Exception):
+    """Base CLI error."""
+
+    def __init__(self, message: str, *, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class AssetUsageError(AssetCliError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, exit_code=2)
+
+
+class AssetApiError(AssetCliError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int = 0,
+        code: str = "",
+        detail: str = "",
+    ) -> None:
+        super().__init__(message, exit_code=1)
+        self.http_status = http_status
+        self.code = code
+        self.detail = detail
+
+
+def scrub_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Redact API keys, Bearer tokens, and signed URL query strings."""
+    cleaned = text
+    for secret in sorted(
+        {s for s in extra_secrets if isinstance(s, str) and len(s) >= 6},
+        key=len,
+        reverse=True,
+    ):
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _NLM_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = _BNTY_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = _BEARER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _URL_QUERY_SECRET_RE.sub(r"\1?[REDACTED]", cleaned)
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Any:
+        raise AssetApiError(
+            f"Refusing unexpected HTTP redirect (HTTP {code}); "
+            "never forwarding Authorization headers across redirects.",
+            http_status=code,
+            code="redirect",
+        )
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _xdg_config_root() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser()
+    return Path.home() / ".config"
+
+
+def _default_api_key_path() -> Path:
+    return _xdg_config_root() / "nonlocally" / "api-key"
+
+
+def _default_market_key_path() -> Path:
+    return _xdg_config_root() / "nonlocally" / "market-key"
+
+
+def _normalize_base_url(raw: str, *, label: str) -> str:
+    cleaned = raw.strip().rstrip("/")
+    if not cleaned:
+        raise AssetUsageError(f"{label} must not be empty.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise AssetUsageError(
+            f"{label} must not contain whitespace or control characters."
+        )
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise AssetUsageError(
+            f"{label} must start with https:// (or http:// for localhost/loopback)."
+        )
+    if not parsed.hostname:
+        raise AssetUsageError(f"{label} must include a valid host.")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise AssetUsageError(f"{label} must not contain userinfo.")
+    if parsed.query or parsed.fragment:
+        raise AssetUsageError(f"{label} must not contain a query string or fragment.")
+    if scheme == "http" and parsed.hostname.lower() not in LOOPBACK_HOSTS:
+        raise AssetUsageError(
+            f"Plain http:// {label} is only allowed for loopback "
+            "(localhost, 127.0.0.1, [::1]); use https://."
+        )
+    return cleaned
+
+
+def _validate_upload_url(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise AssetApiError("Server returned an empty upload_url.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise AssetApiError("Server returned an upload_url with invalid characters.")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise AssetApiError("Server returned an upload_url with unsupported scheme.")
+    if not parsed.hostname:
+        raise AssetApiError("Server returned an upload_url without a valid host.")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise AssetApiError("Server returned an upload_url containing userinfo.")
+    if parsed.fragment:
+        raise AssetApiError("Server returned an upload_url containing a fragment.")
+    if scheme == "http" and parsed.hostname.lower() not in LOOPBACK_HOSTS:
+        raise AssetApiError(
+            "Refusing non-loopback plain http:// upload_url; HTTPS is required."
+        )
+    return cleaned
+
+
+def _validate_https_url(raw: str, flag_name: str) -> str:
+    cleaned = raw.strip()
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise AssetUsageError(
+            f"{flag_name} must not contain whitespace or control characters."
+        )
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise AssetUsageError(f"{flag_name} must be a valid https:// URL.")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise AssetUsageError(f"{flag_name} must not contain userinfo.")
+    return cleaned
+
+
+def _normalize_social_handle(
+    raw: str,
+    flag_name: str,
+    *,
+    allowed_hosts: tuple[str, ...],
+) -> str:
+    """Accept either a bare handle (@alice / alice) or an https://<host>/<handle> URL."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise AssetUsageError(f"{flag_name} contains invalid characters.")
+    if "://" in cleaned:
+        url = _validate_https_url(cleaned, flag_name)
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        if host not in allowed_hosts:
+            hosts_str = " or ".join(allowed_hosts)
+            raise AssetUsageError(
+                f"{flag_name} URL must be on {hosts_str} (or pass the bare username)."
+            )
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) != 1 or parsed.query or parsed.fragment:
+            raise AssetUsageError(
+                f"{flag_name} URL must point to a profile (e.g. https://{allowed_hosts[0]}/username)."
+            )
+        cleaned = parts[0]
+    if cleaned.startswith("@"):
+        cleaned = cleaned[1:]
+    if ".." in cleaned or not SOCIAL_HANDLE_RE.fullmatch(cleaned):
+        raise AssetUsageError(
+            f"{flag_name} must be a valid username (or https://{allowed_hosts[0]}/<username>)."
+        )
+    return cleaned
+
+
+def _read_key_file_no_symlink(
+    path: Path,
+    label: str,
+    *,
+    check_parent_symlink: bool = False,
+) -> str:
+    if check_parent_symlink and path.parent.is_symlink():
+        raise AssetCliError(
+            f"Refusing to read {label} from symlinked directory: {path.parent}"
+        )
+    if path.is_symlink():
+        raise AssetCliError(f"Refusing to read {label} from symlink: {path}")
+    flags = os.O_RDONLY | _O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AssetCliError(
+                f"Refusing to read {label} from symlink: {path}"
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise FileNotFoundError(str(path)) from exc
+        raise AssetCliError(
+            f"Cannot read {label} at {path}: {exc.strerror or exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AssetCliError(f"{label} path is not a regular file: {path}")
+        if st.st_size > _MAX_KEY_FILE_BYTES:
+            raise AssetCliError(f"{label} file is unexpectedly large: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as handle:
+            fd = -1
+            raw = handle.read(_MAX_KEY_FILE_BYTES + 1)
+    except UnicodeDecodeError as exc:
+        raise AssetCliError(f"{label} file is not valid UTF-8: {path}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return "".join(raw.split())
+
+
+def _validate_api_key(key: str, *, source: str) -> str:
+    if not key:
+        raise AssetCliError(
+            f"Empty API key in {source}. Create an nlm_ key with the 'assets' scope at "
+            f"{DEVELOPER_KEYS_URL} and save it with: pbpaste | save-api-key"
+        )
+    if key.startswith("sk-"):
+        raise AssetCliError(
+            f"{source} contains an sk- website key, not a scoped nlm_ credential. "
+            f"Create an nlm_ key with the 'assets' scope at {DEVELOPER_KEYS_URL} "
+            "and save it with: pbpaste | save-api-key --replace"
+        )
+    if key.startswith("bnty_"):
+        raise AssetCliError(
+            f"{source} contains a research market key (bnty_), not a central nlm_ credential. "
+            f"Create an nlm_ key with the 'assets' scope at {DEVELOPER_KEYS_URL} "
+            "and save it with: pbpaste | save-api-key"
+        )
+    if key.startswith("nlprop_"):
+        raise AssetCliError(
+            f"{source} contains a Propagator compute key (nlprop_), not a central nlm_ credential. "
+            f"Create an nlm_ key with the 'assets' scope at {DEVELOPER_KEYS_URL} "
+            "and save it with: pbpaste | save-api-key"
+        )
+    if not API_KEY_RE.fullmatch(key):
+        raise AssetCliError(
+            f"{source} does not hold a valid nlm_ API key. "
+            f"Create an nlm_ key with the 'assets' scope at {DEVELOPER_KEYS_URL} "
+            "and save it with: pbpaste | save-api-key --replace"
+        )
+    return key
+
+
+def load_api_key(key_file: str | None = None) -> str:
+    """Resolve nlm_ key: --key-file > NONLOCALLY_API_KEY > ~/.config/nonlocally/api-key."""
+    if key_file:
+        path = Path(key_file).expanduser()
+        try:
+            key = _read_key_file_no_symlink(path, "API key")
+        except FileNotFoundError as exc:
+            raise AssetCliError(
+                f"API key file not found: {path}. Create an nlm_ key with the 'assets' scope "
+                f"at {DEVELOPER_KEYS_URL} and save it with: pbpaste | save-api-key"
+            ) from exc
+        return _validate_api_key(key, source=str(path))
+
+    env_raw = os.environ.get("NONLOCALLY_API_KEY")
+    if env_raw is not None and env_raw.strip():
+        key = "".join(env_raw.split())
+        return _validate_api_key(key, source="NONLOCALLY_API_KEY")
+
+    default_path = _default_api_key_path()
+    try:
+        key = _read_key_file_no_symlink(
+            default_path, "API key", check_parent_symlink=True
+        )
+    except FileNotFoundError as exc:
+        raise AssetCliError(
+            f"No API key found at {default_path}. Create an nlm_ key with the 'assets' scope "
+            f"at {DEVELOPER_KEYS_URL} and save it with: pbpaste | save-api-key "
+            "(or set NONLOCALLY_API_KEY / pass --key-file)."
+        ) from exc
+    return _validate_api_key(key, source=str(default_path))
+
+
+def load_market_key_optional() -> tuple[str | None, str | None]:
+    """Read optional bnty_ key for research.nonlocally.org auto-linking. Never raises."""
+    env_raw = os.environ.get("NONLOCALLY_MARKET_API_KEY")
+    if env_raw is not None and env_raw.strip():
+        key = "".join(env_raw.split())
+        if not MARKET_KEY_RE.fullmatch(key):
+            return None, "NONLOCALLY_MARKET_API_KEY is not a valid bnty_ key"
+        return key, None
+
+    path = _default_market_key_path()
+    try:
+        key = _read_key_file_no_symlink(
+            path, "market key", check_parent_symlink=True
+        )
+    except FileNotFoundError:
+        return None, f"no market key saved at {path}"
+    except AssetCliError as exc:
+        return None, str(exc)
+
+    if not MARKET_KEY_RE.fullmatch(key):
+        return None, f"invalid bnty_ key in {path}"
+    return key, None
+
+
+def _slugify(raw: str) -> str:
+    norm = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "-", norm.lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    if len(slug) > 80:
+        slug = slug[:80].rstrip("-")
+    return slug
+
+
+def _validate_slug(slug: str) -> str:
+    cleaned = slug.strip()
+    if not cleaned or len(cleaned) > 80 or not SLUG_RE.fullmatch(cleaned):
+        raise AssetUsageError(
+            f"Invalid slug {slug!r}: use 1-80 lowercase letters, digits, or hyphens, "
+            "starting and ending with a letter or digit."
+        )
+    return cleaned
+
+
+def _validate_group_slug(group_slug: str) -> str:
+    cleaned = group_slug.strip()
+    if not cleaned or len(cleaned) > 64 or not GROUP_SLUG_RE.fullmatch(cleaned):
+        raise AssetUsageError(
+            f"Invalid group slug {group_slug!r}: use 1-64 lowercase letters, digits, or hyphens, "
+            "starting and ending with a letter or digit."
+        )
+    return cleaned
+
+
+def _validate_handle(handle: str) -> str:
+    cleaned = handle.strip()
+    if not HANDLE_RE.fullmatch(cleaned):
+        raise AssetUsageError(
+            f"Invalid handle {handle!r}: use 3-39 lowercase letters, digits, or hyphens, "
+            "starting and ending with a letter or digit."
+        )
+    return cleaned
+
+
+def _validate_project_id(project_id: str) -> str:
+    cleaned = project_id.strip()
+    if (
+        not cleaned
+        or cleaned == "none"
+        or len(cleaned) > 80
+        or not PROJECT_ID_RE.fullmatch(cleaned)
+    ):
+        raise AssetUsageError(
+            f"Invalid project ID {project_id!r}: use 1-80 lowercase letters, digits, or hyphens."
+        )
+    return cleaned
+
+
+def _default_title_from_slug(slug: str) -> str:
+    return " ".join(part.capitalize() for part in slug.split("-") if part)
+
+
+def _guess_content_type(name: str) -> str:
+    ext = Path(name).suffix.lower()
+    if ext in _EXTRA_MIME_TYPES:
+        return _EXTRA_MIME_TYPES[ext]
+    mime, _ = mimetypes.guess_type(name, strict=False)
+    return mime or "application/octet-stream"
+
+
+@dataclass(frozen=True)
+class LocalFileEntry:
+    manifest_path: str
+    local_path: Path
+    size_bytes: int
+    sha256: str
+    content_type: str
+
+    def to_manifest_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.manifest_path,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "content_type": self.content_type,
+        }
+
+
+def _hash_regular_file(path: Path, *, reject_symlink: bool = True) -> tuple[int, str]:
+    if reject_symlink and path.is_symlink():
+        raise AssetUsageError(f"Refusing symlink input file: {path}")
+    flags = os.O_RDONLY | (_O_NOFOLLOW if reject_symlink else 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AssetUsageError(f"Refusing symlink input file: {path}") from exc
+        raise AssetUsageError(f"Cannot open {path}: {exc.strerror or exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AssetUsageError(f"Input path is not a regular file: {path}")
+        if st.st_size < 1:
+            raise AssetUsageError(f"Cannot publish empty (0-byte) file: {path}")
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                chunk = handle.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                hasher.update(chunk)
+        if total < 1:
+            raise AssetUsageError(f"Cannot publish empty (0-byte) file: {path}")
+        return total, hasher.hexdigest()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _collect_single_file(path: Path) -> LocalFileEntry:
+    name = path.name
+    if not name or name in (".", "..") or "\x00" in name or "/" in name or "\\" in name:
+        raise AssetUsageError(f"Unsafe filename: {name!r}")
+    size_bytes, digest = _hash_regular_file(path, reject_symlink=True)
+    return LocalFileEntry(
+        manifest_path=name,
+        local_path=path,
+        size_bytes=size_bytes,
+        sha256=digest,
+        content_type=_guess_content_type(name),
+    )
+
+
+def _collect_directory_files(root: Path) -> list[LocalFileEntry]:
+    if root.is_symlink():
+        raise AssetUsageError(f"Refusing symlink input directory: {root}")
+    entries: list[LocalFileEntry] = []
+
+    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+        try:
+            dir_fd = os.open(cur_dir, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        except OSError as exc:
+            raise AssetUsageError(
+                f"Cannot read directory {cur_dir}: {exc.strerror or exc}"
+            ) from exc
+        try:
+            with os.scandir(dir_fd) as it:
+                names = sorted(e.name for e in it)
+        finally:
+            os.close(dir_fd)
+
+        for name in names:
+            if name == ".DS_Store":
+                continue
+            if "\x00" in name or "/" in name or "\\" in name:
+                raise AssetUsageError(f"Unsafe filename in directory: {name!r}")
+            child = cur_dir / name
+            rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+            try:
+                st = os.lstat(child)
+            except OSError as exc:
+                raise AssetUsageError(
+                    f"Cannot inspect {child}: {exc.strerror or exc}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise AssetUsageError(
+                    f"Symlinks are not allowed inside published directories: {rel_posix}"
+                )
+            if stat.S_ISDIR(st.st_mode):
+                _walk(child, rel_posix)
+            elif stat.S_ISREG(st.st_mode):
+                size_bytes, digest = _hash_regular_file(child, reject_symlink=True)
+                entries.append(
+                    LocalFileEntry(
+                        manifest_path=rel_posix,
+                        local_path=child,
+                        size_bytes=size_bytes,
+                        sha256=digest,
+                        content_type=_guess_content_type(name),
+                    )
+                )
+            else:
+                raise AssetUsageError(
+                    f"Unsupported special file inside directory: {rel_posix}"
+                )
+
+    _walk(root, "")
+    if not entries:
+        raise AssetUsageError(f"Directory contains no files to publish: {root}")
+    return entries
+
+
+class _BoundedFileStream:
+    """Streams a regular file in chunks and verifies exact byte length."""
+
+    def __init__(self, path: Path, expected_size: int) -> None:
+        self._expected_size = expected_size
+        self._bytes_read = 0
+        flags = os.O_RDONLY | _O_NOFOLLOW
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise AssetCliError(f"Upload path is no longer a regular file: {path}")
+            if st.st_size != expected_size:
+                raise AssetCliError(
+                    f"File size changed during upload for {path} "
+                    f"(expected {expected_size} bytes, now {st.st_size} bytes)."
+                )
+            self._handle = os.fdopen(fd, "rb")
+            fd = -1
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def read(self, size: int = -1) -> bytes:
+        chunk_size = _CHUNK_SIZE if size is None or size < 0 else min(size, _CHUNK_SIZE)
+        remaining = self._expected_size - self._bytes_read
+        if remaining <= 0:
+            extra = self._handle.read(1)
+            if extra:
+                raise AssetCliError("File grew while streaming upload.")
+            return b""
+        data = self._handle.read(min(chunk_size, remaining))
+        if not data and remaining > 0:
+            raise AssetCliError("File shrank while streaming upload.")
+        self._bytes_read += len(data)
+        return data
+
+    def close(self) -> None:
+        self._handle.close()
+
+    def __enter__(self) -> "_BoundedFileStream":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def _parse_error_detail(
+    raw_body: bytes, *, secrets: tuple[str, ...]
+) -> tuple[str, str]:
+    text = raw_body[:_MAX_ERROR_BODY_BYTES].decode("utf-8", errors="replace").strip()
+    if not text:
+        return "", ""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return "", scrub_secrets(text, secrets)[:400]
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            code = str(err.get("code") or "").strip()
+            msg = str(err.get("message") or "").strip()
+            return scrub_secrets(code, secrets), scrub_secrets(msg, secrets)[:400]
+        detail_val = parsed.get("detail")
+        if isinstance(detail_val, list) and detail_val:
+            parts = []
+            for item in detail_val[:3]:
+                if isinstance(item, dict):
+                    loc = ".".join(str(x) for x in (item.get("loc") or []))
+                    msg = str(item.get("msg") or "")
+                    parts.append(f"{loc}: {msg}" if loc else msg)
+            if parts:
+                return "", scrub_secrets("; ".join(parts), secrets)[:400]
+        code = str(parsed.get("code") or "").strip()
+        for key in ("detail", "message", "error"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                return scrub_secrets(code, secrets), scrub_secrets(val.strip(), secrets)[:400]
+    elif isinstance(parsed, str) and parsed.strip():
+        return "", scrub_secrets(parsed.strip(), secrets)[:400]
+    return "", scrub_secrets(text, secrets)[:400]
+
+
+class AssetsClient:
+    """Zero-dependency HTTP client for assets.nonlocally.org /_api/v1/*."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        timeout: float = _DEFAULT_TIMEOUT,
+    ) -> None:
+        self.base_url = _normalize_base_url(base_url, label="NONLOCALLY_ASSETS_URL")
+        self._api_key = api_key
+        self._timeout = timeout
+
+    def _secrets(self) -> tuple[str, ...]:
+        return (self._api_key,)
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        }
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _format_http_error(self, status: int, raw_body: bytes) -> AssetApiError:
+        code, detail = _parse_error_detail(raw_body, secrets=self._secrets())
+        base = f"HTTP {status}: {detail}" if detail else f"HTTP {status}"
+        hint = ""
+        if status == 401:
+            hint = (
+                f" — check or replace your nlm_ key at {DEVELOPER_KEYS_URL} "
+                "and save it with: pbpaste | save-api-key --replace"
+            )
+        elif status == 403:
+            hint = (
+                " — check your nlm_ key scopes ('assets' or 'assets:group:<slug>') and group membership at "
+                f"{DEVELOPER_KEYS_URL} (create/update a key and run: "
+                "pbpaste | save-api-key --replace)"
+            )
+        return AssetApiError(
+            f"{base}{hint}",
+            http_status=status,
+            code=code,
+            detail=detail,
+        )
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any = None,
+        allow_empty: bool = False,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        body_bytes: bytes | None = None
+        extra_headers: dict[str, str] = {}
+        if json_body is not None:
+            body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            extra_headers["Content-Type"] = "application/json"
+            extra_headers["Content-Length"] = str(len(body_bytes))
+
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers=self._headers(extra_headers),
+            method=method,
+        )
+        try:
+            with _OPENER.open(req, timeout=self._timeout) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            err_body = b""
+            with contextlib.suppress(Exception):
+                err_body = exc.read(_MAX_ERROR_BODY_BYTES)
+            with contextlib.suppress(Exception):
+                exc.close()
+            raise self._format_http_error(exc.code, err_body) from None
+        except AssetCliError:
+            raise
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            detail = scrub_secrets(str(exc).strip() or type(exc).__name__, self._secrets())
+            raise AssetApiError(
+                f"Request to {path} failed ({type(exc).__name__}): {detail}"
+            ) from None
+
+        if status == 204 or (allow_empty and not raw.strip()):
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AssetApiError(f"Invalid JSON response from {path}: {exc}") from None
+
+    def put_signed_file(
+        self,
+        upload_url: str,
+        entry: LocalFileEntry,
+        returned_headers: dict[str, Any] | None = None,
+        *,
+        method: str = "PUT",
+    ) -> None:
+        clean_url = _validate_upload_url(upload_url)
+        clean_method = method.upper()
+        if clean_method != "PUT":
+            raise AssetApiError(f"Unsupported signed upload method: {clean_method!r}")
+
+        headers: dict[str, str] = {}
+        if isinstance(returned_headers, dict):
+            for k, v in returned_headers.items():
+                if not isinstance(k, str) or not isinstance(v, str):
+                    continue
+                if any(ch in k or ch in v for ch in ("\r", "\n", "\x00")):
+                    raise AssetApiError("Server returned invalid control chars in upload headers.")
+                if k.lower() in _FORBIDDEN_UPLOAD_HEADERS:
+                    continue
+                headers[k] = v
+
+        lower_keys = {k.lower() for k in headers}
+        if "content-type" not in lower_keys:
+            headers["Content-Type"] = entry.content_type
+        if "content-length" not in lower_keys:
+            headers["Content-Length"] = str(entry.size_bytes)
+        if "user-agent" not in lower_keys:
+            headers["User-Agent"] = USER_AGENT
+
+        put_timeout = max(self._timeout, 300.0)
+        try:
+            with _BoundedFileStream(entry.local_path, entry.size_bytes) as stream:
+                req = urllib.request.Request(
+                    clean_url,
+                    data=stream,  # type: ignore[arg-type]
+                    headers=headers,
+                    method="PUT",
+                )
+                with _OPENER.open(req, timeout=put_timeout) as resp:
+                    resp.read()
+        except urllib.error.HTTPError as exc:
+            err_body = b""
+            with contextlib.suppress(Exception):
+                err_body = exc.read(_MAX_ERROR_BODY_BYTES)
+            with contextlib.suppress(Exception):
+                exc.close()
+            _, detail = _parse_error_detail(err_body, secrets=self._secrets())
+            suffix = f": {detail}" if detail else ""
+            raise AssetApiError(
+                f"Upload PUT failed for '{entry.manifest_path}' (HTTP {exc.code}{suffix})",
+                http_status=exc.code,
+            ) from None
+        except AssetCliError:
+            raise
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            detail = scrub_secrets(str(exc).strip() or type(exc).__name__, self._secrets())
+            raise AssetApiError(
+                f"Upload PUT failed for '{entry.manifest_path}' ({type(exc).__name__}): {detail}"
+            ) from None
+
+
+def _market_request_json(
+    method: str,
+    url: str,
+    market_key: str,
+    *,
+    json_body: Any = None,
+    timeout: float = 15.0,
+) -> tuple[int, Any, str]:
+    headers = {
+        "Authorization": f"Bearer {market_key}",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    data: bytes | None = None
+    if json_body is not None:
+        data = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(data))
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = b""
+        with contextlib.suppress(Exception):
+            err_body = exc.read(_MAX_ERROR_BODY_BYTES)
+        with contextlib.suppress(Exception):
+            exc.close()
+        _, detail = _parse_error_detail(err_body, secrets=(market_key,))
+        msg = f"HTTP {exc.code}: {detail}" if detail else f"HTTP {exc.code}"
+        return exc.code, None, msg
+    except AssetCliError as exc:
+        return 0, None, scrub_secrets(str(exc), (market_key,))
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        detail = scrub_secrets(str(exc).strip() or type(exc).__name__, (market_key,))
+        return 0, None, f"network error: {detail}"
+
+    if not raw.strip():
+        return status, {}, ""
+    try:
+        return status, json.loads(raw.decode("utf-8")), ""
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return status, None, f"invalid JSON from market: {exc}"
+
+
+def _auto_link_research_project(
+    project_id: str,
+    published_url: str,
+    label: str,
+    *,
+    timeout: float = 15.0,
+) -> tuple[str, str | None]:
+    """Attach published_url to research.nonlocally.org/p/<project_id>. Never raises."""
+    market_key, key_err = load_market_key_optional()
+    if not market_key:
+        return "failed", key_err or "no market key saved"
+
+    raw_market_url = os.environ.get("NONLOCALLY_MARKET_URL", DEFAULT_MARKET_URL)
+    try:
+        market_base = _normalize_base_url(raw_market_url, label="NONLOCALLY_MARKET_URL")
+    except AssetCliError as exc:
+        return "failed", str(exc)
+
+    proj_url = f"{market_base}/v1/projects/{urllib.parse.quote(project_id, safe='')}"
+    status, data, err = _market_request_json("GET", proj_url, market_key, timeout=timeout)
+    if status < 200 or status >= 300 or not isinstance(data, dict):
+        return "failed", err or f"HTTP {status}"
+
+    proj = (
+        data["project"]
+        if isinstance(data.get("project"), dict) and "direction_id" not in data
+        else data
+    )
+    existing_links = proj.get("links")
+    if existing_links is None:
+        links_list: list[dict[str, Any]] = []
+    elif isinstance(existing_links, list):
+        links_list = [item for item in existing_links if isinstance(item, dict)]
+    else:
+        return "failed", "unexpected links format in project response"
+
+    if any(item.get("url") == published_url for item in links_list):
+        return "already_linked", None
+
+    new_links = list(links_list) + [{"label": label, "url": published_url}]
+    put_body: dict[str, Any] = {}
+    for field in ("direction_id", "title", "summary", "body", "status", "position"):
+        if field in proj and proj[field] is not None:
+            put_body[field] = proj[field]
+    if "archived" in proj and isinstance(proj["archived"], bool):
+        put_body["archived"] = proj["archived"]
+    put_body["links"] = new_links
+
+    put_status, _, put_err = _market_request_json(
+        "PUT",
+        proj_url,
+        market_key,
+        json_body=put_body,
+        timeout=timeout,
+    )
+    if put_status < 200 or put_status >= 300:
+        return "failed", put_err or f"HTTP {put_status}"
+    return "linked", None
+
+
+def _extract_publish_urls(
+    payload: dict[str, Any],
+    base_url: str,
+    mode: str,
+    project_id: str | None,
+    *,
+    group_slug: str | None = None,
+) -> dict[str, str | None]:
+    rel = payload.get("release") if isinstance(payload.get("release"), dict) else payload
+    urls_obj = rel.get("urls") if isinstance(rel.get("urls"), dict) else {}
+
+    landing_url = (
+        urls_obj.get("landing")
+        or rel.get("landing_url")
+        or (rel.get("url") if mode != "raw" else None)
+    )
+    file_url = (
+        rel.get("latest_url")
+        or urls_obj.get("file")
+        or urls_obj.get("direct")
+        or rel.get("file_url")
+        or rel.get("direct_file_url")
+        or rel.get("direct_url")
+        or rel.get("primary_file_url")
+    )
+    if not file_url:
+        files_list = rel.get("files")
+        if isinstance(files_list, list):
+            for f in files_list:
+                if isinstance(f, dict) and isinstance(f.get("url"), str) and f["url"]:
+                    file_url = f["url"]
+                    break
+    if not file_url and mode == "raw":
+        file_url = rel.get("url")
+
+    version_url = rel.get("version_url")
+    og_url = (
+        urls_obj.get("og_card")
+        or urls_obj.get("og_image")
+        or urls_obj.get("og")
+        or rel.get("og_image_url")
+        or rel.get("og_card_url")
+        or rel.get("og_url")
+    )
+    eff_group = rel.get("group_slug") or rel.get("group") or group_slug
+    group_url = (
+        urls_obj.get("group")
+        or rel.get("group_url")
+        or (
+            f"{base_url}/g/{eff_group}/"
+            if isinstance(eff_group, str) and eff_group
+            else None
+        )
+    )
+    handle = rel.get("handle")
+    profile_url = (
+        urls_obj.get("profile")
+        or urls_obj.get("personal")
+        or rel.get("profile_url")
+        or rel.get("personal_url")
+        or (
+            f"{base_url}/{handle}/"
+            if isinstance(handle, str) and handle and not group_url
+            else None
+        )
+    )
+    eff_project = rel.get("project_id") or rel.get("project") or project_id
+    project_url = (
+        urls_obj.get("project")
+        or rel.get("project_url")
+        or (
+            f"{base_url}/p/{eff_project}/"
+            if isinstance(eff_project, str) and eff_project
+            else None
+        )
+    )
+    primary_url = (
+        (file_url or landing_url)
+        if mode == "raw"
+        else (landing_url or rel.get("url") or file_url)
+    )
+    return {
+        "landing_url": landing_url if isinstance(landing_url, str) else None,
+        "file_url": file_url if isinstance(file_url, str) else None,
+        "version_url": version_url if isinstance(version_url, str) else None,
+        "og_url": og_url if isinstance(og_url, str) else None,
+        "group_url": group_url if isinstance(group_url, str) else None,
+        "profile_url": profile_url if isinstance(profile_url, str) else None,
+        "project_url": project_url if isinstance(project_url, str) else None,
+        "primary_url": primary_url if isinstance(primary_url, str) else None,
+    }
+
+
+def _read_summary_arg(summary: str | None, summary_file: str | None) -> str | None:
+    if summary is not None and summary_file is not None:
+        raise AssetUsageError("Cannot pass both --summary and --summary-file.")
+    if summary is not None:
+        return summary
+    if summary_file is None:
+        return None
+    p = Path(summary_file).expanduser()
+    if p.is_symlink():
+        raise AssetUsageError(f"Refusing symlink for --summary-file: {p}")
+    try:
+        fd = os.open(p, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AssetUsageError(f"Refusing symlink for --summary-file: {p}") from exc
+        raise AssetUsageError(
+            f"Cannot read --summary-file '{p}': {exc.strerror or exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AssetUsageError(f"--summary-file is not a regular file: {p}")
+        if st.st_size > _MAX_SUMMARY_FILE_BYTES:
+            raise AssetUsageError(
+                f"--summary-file exceeds {_MAX_SUMMARY_FILE_BYTES} bytes limit: {p}"
+            )
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            return handle.read().strip()
+    except UnicodeDecodeError as exc:
+        raise AssetUsageError(f"--summary-file is not valid UTF-8: {p}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _parse_authors(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    if not parts:
+        raise AssetUsageError("--authors must include at least one non-empty author name.")
+    return parts
+
+
+def _is_release_unlisted(rel: dict[str, Any]) -> bool:
+    if "unlisted" in rel:
+        return bool(rel["unlisted"])
+    if "listed" in rel:
+        return not bool(rel["listed"])
+    return False
+
+
+def _release_version_str(rel: dict[str, Any]) -> str:
+    ver = rel.get("latest_version")
+    if ver is None:
+        ver = rel.get("version")
+    if isinstance(ver, int):
+        return f"v{ver}"
+    return str(ver) if ver else ""
+
+
+def _build_client(args: argparse.Namespace) -> AssetsClient:
+    key = load_api_key(getattr(args, "key_file", None))
+    raw_url = getattr(args, "url", None) or os.environ.get(
+        "NONLOCALLY_ASSETS_URL", DEFAULT_ASSETS_URL
+    )
+    timeout = float(getattr(args, "timeout", _DEFAULT_TIMEOUT))
+    if timeout <= 0:
+        raise AssetUsageError("--timeout must be positive.")
+    return AssetsClient(raw_url, key, timeout=timeout)
+
+
+def _cmd_publish(args: argparse.Namespace) -> int:
+    source = Path(args.path).expanduser()
+    if source.is_symlink():
+        raise AssetUsageError(f"Refusing symlink publish path: {source}")
+    try:
+        st = os.lstat(source)
+    except OSError as exc:
+        raise AssetUsageError(
+            f"Publish path does not exist or is unreadable: {source} ({exc.strerror or exc})"
+        ) from exc
+
+    is_dir = stat.S_ISDIR(st.st_mode)
+    is_file = stat.S_ISREG(st.st_mode)
+    if not is_dir and not is_file:
+        raise AssetUsageError(f"Publish path must be a regular file or directory: {source}")
+
+    if args.raw:
+        mode = "raw"
+    elif is_dir:
+        mode = "bundle"
+    else:
+        mode = "page"
+
+    if args.cover and mode != "page":
+        raise AssetUsageError(
+            "--cover is only supported in single-file 'page' mode (not --raw or directory bundle mode)."
+        )
+
+    # Determine slug
+    if args.slug:
+        slug = _validate_slug(args.slug)
+    else:
+        stem = source.resolve().name if is_dir else source.stem
+        slug = _slugify(stem)
+        if not slug:
+            raise AssetUsageError(
+                f"Could not derive a valid slug from '{source.name}'; pass --slug explicitly."
+            )
+
+    summary = _read_summary_arg(args.summary, args.summary_file)
+    authors = _parse_authors(args.authors)
+
+    group_slug: str | None = None
+    if args.group is not None:
+        group_slug = _validate_group_slug(args.group)
+
+    project_id: str | None = None
+    if args.project is not None:
+        project_id = _validate_project_id(args.project)
+
+    repo_url: str | None = None
+    if args.repo is not None:
+        repo_url = _validate_https_url(args.repo, "--repo")
+
+    explicit_title: str | None = (
+        args.title.strip() if isinstance(args.title, str) and args.title.strip() else None
+    )
+    title_for_manifest: str | None = explicit_title
+    if mode == "page" and not title_for_manifest:
+        title_for_manifest = _default_title_from_slug(slug)
+
+    # Collect files locally and compute SHA-256, size, and MIME type
+    if is_dir:
+        files = _collect_directory_files(source)
+        if mode == "bundle" and not any(f.manifest_path == "index.html" for f in files):
+            raise AssetUsageError(
+                f"Bundle directory '{source}' must contain an 'index.html' at its root "
+                "(or pass --raw for a multi-file raw upload)."
+            )
+    else:
+        files = [_collect_single_file(source)]
+
+    cover_image_path: str | None = None
+    if args.cover:
+        cover_src = Path(args.cover).expanduser()
+        if cover_src.is_symlink():
+            raise AssetUsageError(f"Refusing symlink for --cover: {cover_src}")
+        cover_mime = _guess_content_type(cover_src.name)
+        if cover_mime not in ALLOWED_COVER_MIMES:
+            raise AssetUsageError(
+                f"Unsupported --cover image type for '{cover_src}' ({cover_mime}); "
+                "use PNG, JPEG, or WebP."
+            )
+        cover_size, cover_sha = _hash_regular_file(cover_src, reject_symlink=True)
+
+        # In page mode with cover_image_path, backend expects 2 distinct file paths
+        # (1 primary file + 1 cover image). Disambiguate if basename collides.
+        existing_lower = {f.manifest_path.lower() for f in files}
+        candidate_name = cover_src.name
+        if candidate_name.lower() in existing_lower:
+            candidate_name = f"_cover-{cover_src.name}"
+            idx = 2
+            while candidate_name.lower() in existing_lower:
+                candidate_name = f"_cover-{idx}-{cover_src.name}"
+                idx += 1
+        files.append(
+            LocalFileEntry(
+                manifest_path=candidate_name,
+                local_path=cover_src,
+                size_bytes=cover_size,
+                sha256=cover_sha,
+                content_type=cover_mime,
+            )
+        )
+        cover_image_path = candidate_name
+
+    # Build upload manifest matching nonlocally-assets UploadInitRequest
+    manifest: dict[str, Any] = {
+        "slug": slug,
+        "mode": mode,
+        "status": args.status,
+        "unlisted": bool(args.unlisted),
+        "files": [f.to_manifest_dict() for f in files],
+    }
+    if title_for_manifest is not None:
+        manifest["title"] = title_for_manifest
+    if summary is not None:
+        manifest["summary"] = summary
+    if authors is not None:
+        manifest["authors"] = authors
+    if group_slug is not None:
+        manifest["group_slug"] = group_slug
+    if project_id is not None:
+        manifest["project_id"] = project_id
+    if repo_url is not None:
+        manifest["repo_url"] = repo_url
+    if cover_image_path is not None:
+        manifest["cover_image_path"] = cover_image_path
+
+    client = _build_client(args)
+
+    # Step 2: POST /_api/v1/uploads
+    upload_resp = client.request_json("POST", "/_api/v1/uploads", json_body=manifest)
+    if not isinstance(upload_resp, dict):
+        raise AssetApiError("Unexpected response from POST /_api/v1/uploads.")
+    upload_id = str(upload_resp.get("upload_id") or "").strip()
+    if not upload_id or not UPLOAD_ID_RE.fullmatch(upload_id):
+        raise AssetApiError("Server returned missing or invalid upload_id.")
+
+    upload_items = upload_resp.get("files")
+    if upload_items is None:
+        upload_items = upload_resp.get("uploads")
+    if not isinstance(upload_items, list):
+        raise AssetApiError("Server response from /_api/v1/uploads is missing file upload targets.")
+
+    by_path = {f.manifest_path: f for f in files}
+    uploaded_paths: set[str] = set()
+
+    # Step 3: Stream/PUT each file directly to its returned upload_url (no Authorization header)
+    for item in upload_items:
+        if not isinstance(item, dict):
+            raise AssetApiError("Invalid file target entry in /_api/v1/uploads response.")
+        rel_path = item.get("path")
+        if not isinstance(rel_path, str) or rel_path not in by_path:
+            raise AssetApiError(
+                f"Server returned unexpected file path in upload targets: {rel_path!r}"
+            )
+        entry = by_path[rel_path]
+        if item.get("skip") or item.get("already_uploaded"):
+            uploaded_paths.add(rel_path)
+            continue
+        upload_url = item.get("upload_url") or item.get("url")
+        if not isinstance(upload_url, str) or not upload_url.strip():
+            raise AssetApiError(f"Server omitted upload_url for '{rel_path}'.")
+        client.put_signed_file(
+            upload_url,
+            entry,
+            returned_headers=item.get("headers"),
+            method=str(item.get("method") or "PUT"),
+        )
+        uploaded_paths.add(rel_path)
+
+    missing_targets = sorted(set(by_path.keys()) - uploaded_paths)
+    if missing_targets:
+        raise AssetApiError(
+            "Server did not return upload targets for all files: "
+            + ", ".join(missing_targets[:5])
+        )
+
+    # Step 4: POST /_api/v1/uploads/{upload_id}/finalize
+    finalize_path = f"/_api/v1/uploads/{urllib.parse.quote(upload_id, safe='')}/finalize"
+    final_resp = client.request_json("POST", finalize_path, json_body={})
+    if not isinstance(final_resp, dict):
+        raise AssetApiError("Unexpected response from finalize endpoint.")
+
+    rel = final_resp.get("release") if isinstance(final_resp.get("release"), dict) else final_resp
+    urls = _extract_publish_urls(
+        final_resp, client.base_url, mode, project_id, group_slug=group_slug
+    )
+    effective_title = (
+        rel.get("title") if isinstance(rel.get("title"), str) and rel.get("title") else None
+    ) or title_for_manifest
+
+    # Step 5: Optional non-fatal research.nonlocally.org project auto-link
+    link_status: str | None = None
+    link_note: str | None = None
+    if project_id and not args.no_link_research:
+        target_url = urls["primary_url"]
+        if target_url:
+            link_status, link_reason = _auto_link_research_project(
+                project_id,
+                target_url,
+                effective_title or slug,
+                timeout=min(client._timeout, 20.0),
+            )
+            if link_status == "failed":
+                link_note = (
+                    f"Note: could not auto-link on {RESEARCH_SITE_URL}/p/{project_id} "
+                    f"({link_reason}) — paste the URL manually if desired."
+                )
+        else:
+            link_status = "failed"
+            link_note = (
+                f"Note: could not auto-link on {RESEARCH_SITE_URL}/p/{project_id} "
+                "(no published URL returned) — paste the URL manually if desired."
+            )
+
+    if link_note:
+        sys.stderr.write(link_note + "\n")
+
+    # Step 6: Crisp summary or raw JSON
+    if args.as_json:
+        print(json.dumps(final_resp, indent=2))
+        return 0
+
+    out_slug = rel.get("slug") or slug
+    out_group = rel.get("group_slug") or group_slug
+    ver_str = _release_version_str(rel)
+    out_mode = rel.get("mode") or mode
+    out_status = rel.get("status") or args.status
+    meta_parts = [p for p in (ver_str, out_mode, out_status) if p]
+    if args.unlisted or _is_release_unlisted(rel):
+        meta_parts.append("unlisted")
+    target_label = f"g/{out_group}/{out_slug}" if out_group else out_slug
+    print(f"Published {target_label} ({', '.join(meta_parts)})")
+    if urls["landing_url"]:
+        print(f"  Landing URL:       {urls['landing_url']}")
+    if urls["file_url"]:
+        print(f"  Direct File URL:   {urls['file_url']}")
+    if urls["version_url"] and urls["version_url"] != urls["file_url"]:
+        print(f"  Versioned URL:     {urls['version_url']}")
+    if urls["og_url"]:
+        print(f"  OG Card URL:       {urls['og_url']}")
+    if urls["group_url"]:
+        print(f"  Group:             {urls['group_url']}")
+    if urls["profile_url"]:
+        print(f"  Personal Page URL: {urls['profile_url']}")
+    if urls["project_url"]:
+        print(f"  Project Page URL:  {urls['project_url']}")
+    if project_id and link_status == "linked":
+        print(f"  Research Link:     linked on {RESEARCH_SITE_URL}/p/{project_id}")
+    elif project_id and link_status == "already_linked":
+        print(f"  Research Link:     already linked on {RESEARCH_SITE_URL}/p/{project_id}")
+    return 0
+
+
+def _cmd_whoami(args: argparse.Namespace) -> int:
+    client = _build_client(args)
+    data = client.request_json("GET", "/_api/v1/me")
+    if not isinstance(data, dict):
+        raise AssetApiError("Unexpected response from GET /_api/v1/me.")
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    handle = data.get("handle") or ""
+    display_name = data.get("display_name") or data.get("name") or ""
+    profile_url = data.get("profile_url") or (
+        f"{client.base_url}/{handle}/" if handle else ""
+    )
+    can_publish_personal = data.get("can_publish_personal")
+    release_count = data.get("release_count")
+    if release_count is None and can_publish_personal is not False:
+        try:
+            rel_data = client.request_json("GET", "/_api/v1/releases")
+            if isinstance(rel_data, dict) and isinstance(rel_data.get("releases"), list):
+                release_count = len(rel_data["releases"])
+            elif isinstance(rel_data, list):
+                release_count = len(rel_data)
+            else:
+                release_count = 0
+        except AssetCliError:
+            release_count = 0
+
+    if "can_change_handle" in data:
+        can_customize = bool(data["can_change_handle"])
+    elif "handle_customizable" in data:
+        can_customize = bool(data["handle_customizable"])
+    elif "handle_locked" in data:
+        can_customize = not bool(data["handle_locked"])
+    else:
+        can_customize = release_count == 0
+
+    print(f"Handle:        @{handle}" if handle else "Handle:        (unset)")
+    if display_name:
+        print(f"Display name:  {display_name}")
+    if profile_url:
+        print(f"Profile URL:   {profile_url}")
+    if release_count is not None:
+        print(f"Releases:      {release_count}")
+    if can_customize:
+        print(
+            "Custom handle: available (run `nl-asset handle <new-handle>` before your first publish)"
+        )
+    else:
+        print("Custom handle: locked (already published)")
+    if "can_publish_personal" in data:
+        personal_state = "enabled" if can_publish_personal else "restricted"
+        print(f"Personal:      {personal_state}")
+    scopes = data.get("scopes")
+    if isinstance(scopes, list):
+        clean_scopes = [str(s).strip() for s in scopes if isinstance(s, str) and s.strip()]
+        if clean_scopes:
+            print(f"Scopes:        {', '.join(clean_scopes)}")
+    raw_groups = data.get("groups")
+    if isinstance(raw_groups, list):
+        publishable_groups: list[tuple[str, str, str]] = []
+        for item in raw_groups:
+            if isinstance(item, str) and item.strip():
+                gslug = item.strip()
+                publishable_groups.append((gslug, "", f"{client.base_url}/g/{gslug}/"))
+            elif isinstance(item, dict):
+                if item.get("can_publish") is False:
+                    continue
+                gslug = str(item.get("slug") or item.get("group_slug") or "").strip()
+                if not gslug:
+                    continue
+                gname = str(item.get("display_name") or item.get("name") or "").strip()
+                gurl = str(
+                    item.get("url")
+                    or item.get("group_url")
+                    or f"{client.base_url}/g/{gslug}/"
+                ).strip()
+                publishable_groups.append((gslug, gname, gurl))
+        if publishable_groups:
+            print("Groups:")
+            for gslug, gname, gurl in publishable_groups:
+                if gname:
+                    print(f"  g/{gslug} ({gname}) -> {gurl}")
+                else:
+                    print(f"  g/{gslug} -> {gurl}")
+    return 0
+
+
+def _cmd_handle(args: argparse.Namespace) -> int:
+    new_handle = _validate_handle(args.new_handle)
+    client = _build_client(args)
+    data = client.request_json(
+        "PUT", "/_api/v1/me/profile", json_body={"handle": new_handle}
+    )
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    eff_handle = (data.get("handle") if isinstance(data, dict) else None) or new_handle
+    profile_url = (
+        (data.get("profile_url") if isinstance(data, dict) else None)
+        or f"{client.base_url}/{eff_handle}/"
+    )
+    print(f"Handle updated: @{eff_handle}")
+    print(f"Profile URL:    {profile_url}")
+    return 0
+
+
+def _build_profile_payload(args: argparse.Namespace) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if args.name is not None:
+        cleaned_name = args.name.strip()
+        if not cleaned_name:
+            raise AssetUsageError("--name must not be empty.")
+        payload["display_name"] = cleaned_name
+    if args.bio is not None:
+        payload["bio"] = args.bio.strip()
+    if args.website is not None:
+        payload["website"] = (
+            _validate_https_url(args.website, "--website") if args.website.strip() else ""
+        )
+    if args.github is not None:
+        payload["github"] = _normalize_social_handle(
+            args.github, "--github", allowed_hosts=("github.com", "www.github.com")
+        )
+    if args.x is not None:
+        payload["x"] = _normalize_social_handle(
+            args.x,
+            "--x",
+            allowed_hosts=("x.com", "www.x.com", "twitter.com", "www.twitter.com"),
+        )
+
+    if not payload:
+        raise AssetUsageError(
+            "Specify at least one profile field to update (--name, --bio, --website, --github, --x)."
+        )
+    return payload
+
+
+def _cmd_profile(args: argparse.Namespace) -> int:
+    payload = _build_profile_payload(args)
+    client = _build_client(args)
+    data = client.request_json("PUT", "/_api/v1/me/profile", json_body=payload)
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    handle = data.get("handle") if isinstance(data, dict) else None
+    profile_url = (
+        (data.get("profile_url") if isinstance(data, dict) else None)
+        or (f"{client.base_url}/{handle}/" if handle else None)
+    )
+    print("Profile updated.")
+    if handle:
+        print(f"  Handle:       @{handle}")
+    if isinstance(data, dict) and data.get("display_name"):
+        print(f"  Display name: {data['display_name']}")
+    if isinstance(data, dict) and data.get("bio"):
+        print(f"  Bio:          {data['bio']}")
+    if isinstance(data, dict) and data.get("website"):
+        print(f"  Website:      {data['website']}")
+    if isinstance(data, dict) and data.get("github"):
+        print(f"  GitHub:       {data['github']}")
+    if isinstance(data, dict) and data.get("x"):
+        print(f"  X:            @{data['x']}")
+    if profile_url:
+        print(f"  Profile URL:  {profile_url}")
+    return 0
+
+
+def _cmd_group_profile(args: argparse.Namespace) -> int:
+    group_slug = _validate_group_slug(args.group_slug)
+    payload = _build_profile_payload(args)
+    client = _build_client(args)
+    path = f"/_api/v1/groups/{urllib.parse.quote(group_slug, safe='')}/profile"
+    data = client.request_json("PUT", path, json_body=payload)
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    eff_slug = (
+        (data.get("slug") or data.get("group_slug")) if isinstance(data, dict) else None
+    ) or group_slug
+    group_url = (
+        (data.get("group_url") or data.get("url")) if isinstance(data, dict) else None
+    ) or f"{client.base_url}/g/{eff_slug}/"
+    print("Group profile updated.")
+    print(f"  Group:        g/{eff_slug}")
+    if isinstance(data, dict) and (data.get("display_name") or data.get("name")):
+        print(f"  Display name: {data.get('display_name') or data.get('name')}")
+    if isinstance(data, dict) and data.get("bio"):
+        print(f"  Bio:          {data['bio']}")
+    if isinstance(data, dict) and data.get("website"):
+        print(f"  Website:      {data['website']}")
+    if isinstance(data, dict) and data.get("github"):
+        print(f"  GitHub:       {data['github']}")
+    if isinstance(data, dict) and data.get("x"):
+        print(f"  X:            @{data['x']}")
+    print(f"  Group URL:    {group_url}")
+    return 0
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    group_slug: str | None = None
+    if args.group is not None:
+        group_slug = _validate_group_slug(args.group)
+    client = _build_client(args)
+    if group_slug:
+        path = f"/_api/v1/groups/{urllib.parse.quote(group_slug, safe='')}/releases"
+    else:
+        path = "/_api/v1/releases"
+    data = client.request_json("GET", path)
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    if isinstance(data, dict):
+        items = data.get("releases")
+        if items is None:
+            items = data.get("items") or []
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise AssetApiError(f"Unexpected response from GET {path}.")
+
+    if not items:
+        if group_slug:
+            print(f"No published assets yet in g/{group_slug}.")
+        else:
+            print("No published assets yet.")
+        return 0
+
+    rows: list[tuple[str, str, str, str, str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("slug") or "-")
+        ver_str = _release_version_str(item) or "-"
+        status = str(item.get("status") or "-")
+        mode = str(item.get("mode") or "-")
+        project = str(item.get("project_id") or item.get("project") or "-")
+        urls_obj = item.get("urls") if isinstance(item.get("urls"), dict) else {}
+        url = str(
+            urls_obj.get("landing")
+            or item.get("landing_url")
+            or item.get("url")
+            or item.get("latest_url")
+            or urls_obj.get("file")
+            or item.get("file_url")
+            or "-"
+        )
+        rows.append((slug, ver_str, status, mode, project, url))
+
+    headers = ("SLUG", "VER", "STATUS", "MODE", "PROJECT", "URL")
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))
+    ]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths[:-1]) + "  {}"
+    print(fmt.format(*headers))
+    for r in rows:
+        print(fmt.format(*r))
+    return 0
+
+
+def _cmd_update(args: argparse.Namespace) -> int:
+    slug = _validate_slug(args.slug)
+    group_slug: str | None = None
+    if args.group is not None:
+        group_slug = _validate_group_slug(args.group)
+    summary = _read_summary_arg(args.summary, args.summary_file)
+    authors = _parse_authors(args.authors)
+
+    payload: dict[str, Any] = {}
+    if args.title is not None:
+        cleaned_title = args.title.strip()
+        if not cleaned_title:
+            raise AssetUsageError("--title must not be empty.")
+        payload["title"] = cleaned_title
+    if summary is not None:
+        payload["summary"] = summary
+    if authors is not None:
+        payload["authors"] = authors
+    if args.status is not None:
+        payload["status"] = args.status
+    if args.project is not None:
+        if args.project.strip() in ("", "none"):
+            payload["project_id"] = None
+        else:
+            payload["project_id"] = _validate_project_id(args.project)
+    if args.repo is not None:
+        payload["repo_url"] = (
+            _validate_https_url(args.repo, "--repo") if args.repo.strip() else None
+        )
+    if args.unlisted:
+        payload["unlisted"] = True
+    elif args.listed:
+        payload["unlisted"] = False
+
+    if not payload:
+        raise AssetUsageError(
+            "Specify at least one field to update "
+            "(--title, --summary, --authors, --status, --project, --repo, --unlisted/--listed)."
+        )
+
+    client = _build_client(args)
+    if group_slug:
+        path = (
+            f"/_api/v1/groups/{urllib.parse.quote(group_slug, safe='')}"
+            f"/releases/{urllib.parse.quote(slug, safe='')}"
+        )
+    else:
+        path = f"/_api/v1/releases/{urllib.parse.quote(slug, safe='')}"
+    data = client.request_json("PATCH", path, json_body=payload)
+    if args.as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    rel = (
+        data.get("release")
+        if isinstance(data, dict) and isinstance(data.get("release"), dict)
+        else (data if isinstance(data, dict) else {})
+    )
+    out_slug = rel.get("slug") or slug
+    out_group = rel.get("group_slug") or group_slug
+    target_label = f"g/{out_group}/{out_slug}" if out_group else out_slug
+    status = rel.get("status") or ""
+    listed_str = "unlisted" if _is_release_unlisted(rel) else "listed"
+    url = (
+        rel.get("landing_url")
+        or rel.get("url")
+        or rel.get("latest_url")
+        or rel.get("file_url")
+        or ""
+    )
+    parts = [p for p in (status, listed_str) if p]
+    print(f"Updated {target_label} ({', '.join(parts)})")
+    if url:
+        print(f"  URL: {url}")
+    return 0
+
+
+def _cmd_unpublish(args: argparse.Namespace) -> int:
+    slug = _validate_slug(args.slug)
+    group_slug: str | None = None
+    if args.group is not None:
+        group_slug = _validate_group_slug(args.group)
+    target_label = f"g/{group_slug}/{slug}" if group_slug else slug
+    if not args.yes:
+        raise AssetUsageError(
+            f"Refusing to unpublish '{target_label}' without --yes confirmation flag."
+        )
+    client = _build_client(args)
+    if group_slug:
+        path = (
+            f"/_api/v1/groups/{urllib.parse.quote(group_slug, safe='')}"
+            f"/releases/{urllib.parse.quote(slug, safe='')}"
+        )
+    else:
+        path = f"/_api/v1/releases/{urllib.parse.quote(slug, safe='')}"
+    data = client.request_json("DELETE", path, allow_empty=True)
+    if args.as_json:
+        fallback: dict[str, Any] = {"deleted": True, "slug": slug}
+        if group_slug:
+            fallback["group_slug"] = group_slug
+        print(json.dumps(data if data else fallback, indent=2))
+        return 0
+    print(f"Unpublished {target_label}.")
+    return 0
+
+
+def _add_common_subparser_args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument(
+        "--key-file",
+        default=argparse.SUPPRESS,
+        metavar="PATH",
+        help="Path to nlm_ API key file (default: ~/.config/nonlocally/api-key)",
+    )
+    sub.add_argument(
+        "--url",
+        default=argparse.SUPPRESS,
+        metavar="URL",
+        help=f"Assets base URL (default: NONLOCALLY_ASSETS_URL or {DEFAULT_ASSETS_URL})",
+    )
+    sub.add_argument(
+        "--timeout",
+        type=float,
+        default=argparse.SUPPRESS,
+        metavar="SECONDS",
+        help=f"HTTP timeout in seconds (default: {int(_DEFAULT_TIMEOUT)})",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="nl-asset",
+        description="Publish PDFs, figures, and custom pages to assets.nonlocally.org.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"nl-asset {VERSION}",
+    )
+    parser.add_argument(
+        "--key-file",
+        default=None,
+        metavar="PATH",
+        help="Path to nlm_ API key file (overrides NONLOCALLY_API_KEY and ~/.config/nonlocally/api-key)",
+    )
+    parser.add_argument(
+        "--url",
+        default=None,
+        metavar="URL",
+        help=f"Assets base URL (overrides NONLOCALLY_ASSETS_URL; default: {DEFAULT_ASSETS_URL})",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=_DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=f"HTTP timeout in seconds (default: {int(_DEFAULT_TIMEOUT)})",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # publish
+    p_pub = subparsers.add_parser(
+        "publish",
+        help="Publish a file (page or raw) or directory (HTML bundle or multi-file raw)",
+    )
+    _add_common_subparser_args(p_pub)
+    p_pub.add_argument("path", help="Local file or directory to publish")
+    p_pub.add_argument(
+        "--slug",
+        default=None,
+        help="Release slug (default: slugified filename/dir stem)",
+    )
+    p_pub.add_argument(
+        "--title",
+        default=None,
+        help="Title (optional; in page mode defaults cleanly from slug)",
+    )
+    p_pub.add_argument("--summary", default=None, help="Abstract or short description")
+    p_pub.add_argument(
+        "--summary-file",
+        default=None,
+        metavar="PATH",
+        help="Read summary/abstract from a UTF-8 file",
+    )
+    p_pub.add_argument(
+        "--authors",
+        default=None,
+        help='Comma-separated author names (e.g. "Alice Smith, Bob Jones")',
+    )
+    p_pub.add_argument(
+        "--status",
+        choices=STATUSES,
+        default="preliminary",
+        help="Release status badge (default: preliminary)",
+    )
+    p_pub.add_argument(
+        "--group",
+        default=None,
+        metavar="GROUP_SLUG",
+        help="Publish under a Nonlocally group page (e.g. robotics, lean, tapeouts -> /g/<group>/<slug>/)",
+    )
+    p_pub.add_argument(
+        "--project",
+        default=None,
+        metavar="PROJECT_ID",
+        help="research.nonlocally.org project ID (e.g. system-rsi)",
+    )
+    p_pub.add_argument(
+        "--repo",
+        default=None,
+        metavar="URL",
+        help="Associated https:// GitHub/repository URL",
+    )
+    p_pub.add_argument(
+        "--cover",
+        default=None,
+        metavar="IMAGE_PATH",
+        help="Cover image (PNG/JPG/WebP) for the X/OG card in page mode",
+    )
+    p_pub.add_argument(
+        "--raw",
+        action="store_true",
+        help="Raw file mode (no generated landing page)",
+    )
+    p_pub.add_argument(
+        "--unlisted",
+        action="store_true",
+        help="Publish at direct URL without listing on /, /<handle>/, /g/<group>/, or /p/<project>/",
+    )
+    p_pub.add_argument(
+        "--no-link-research",
+        action="store_true",
+        help="Skip auto-attaching published URL to research.nonlocally.org/p/<project>",
+    )
+    p_pub.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Print machine-readable JSON output",
+    )
+    p_pub.set_defaults(func=_cmd_publish)
+
+    # whoami
+    p_who = subparsers.add_parser(
+        "whoami", help="Show your handle, profile URL, scopes, publishable groups, and release count"
+    )
+    _add_common_subparser_args(p_who)
+    p_who.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    p_who.set_defaults(func=_cmd_whoami)
+
+    # handle
+    p_hdl = subparsers.add_parser(
+        "handle", help="Claim a custom handle before your first publish"
+    )
+    _add_common_subparser_args(p_hdl)
+    p_hdl.add_argument("new_handle", metavar="NEW_HANDLE", help="Desired custom handle")
+    p_hdl.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    p_hdl.set_defaults(func=_cmd_handle)
+
+    # profile
+    p_prof = subparsers.add_parser("profile", help="Update your personal profile metadata")
+    _add_common_subparser_args(p_prof)
+    p_prof.add_argument("--name", default=None, help="Display name")
+    p_prof.add_argument("--bio", default=None, help="Short bio")
+    p_prof.add_argument("--website", default=None, metavar="URL", help="Personal https:// website URL")
+    p_prof.add_argument(
+        "--github",
+        default=None,
+        metavar="HANDLE_OR_URL",
+        help="GitHub username or https://github.com/<username>",
+    )
+    p_prof.add_argument(
+        "--x",
+        default=None,
+        metavar="HANDLE_OR_URL",
+        help="X username or https://x.com/<username>",
+    )
+    p_prof.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    p_prof.set_defaults(func=_cmd_profile)
+
+    # group-profile
+    p_gprof = subparsers.add_parser(
+        "group-profile", help="Update a Nonlocally group page's profile metadata"
+    )
+    _add_common_subparser_args(p_gprof)
+    p_gprof.add_argument("group_slug", metavar="GROUP_SLUG", help="Group slug (e.g. robotics)")
+    p_gprof.add_argument("--name", default=None, metavar="DISPLAY_NAME", help="Group display name")
+    p_gprof.add_argument("--bio", default=None, help="Short group bio")
+    p_gprof.add_argument("--website", default=None, metavar="URL", help="Group https:// website URL")
+    p_gprof.add_argument(
+        "--github",
+        default=None,
+        metavar="HANDLE_OR_URL",
+        help="GitHub username/org or https://github.com/<username>",
+    )
+    p_gprof.add_argument(
+        "--x",
+        default=None,
+        metavar="HANDLE_OR_URL",
+        help="X username or https://x.com/<username>",
+    )
+    p_gprof.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    p_gprof.set_defaults(func=_cmd_group_profile)
+
+    # list
+    p_lst = subparsers.add_parser("list", help="List your personal or group published releases")
+    _add_common_subparser_args(p_lst)
+    p_lst.add_argument(
+        "--group",
+        default=None,
+        metavar="GROUP_SLUG",
+        help="List releases published under a Nonlocally group (e.g. robotics)",
+    )
+    p_lst.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    p_lst.set_defaults(func=_cmd_list)
+
+    # update
+    p_upd = subparsers.add_parser("update", help="Update metadata on an existing release")
+    _add_common_subparser_args(p_upd)
+    p_upd.add_argument("slug", help="Release slug to update")
+    p_upd.add_argument(
+        "--group",
+        default=None,
+        metavar="GROUP_SLUG",
+        help="Group slug when updating a group release (e.g. robotics)",
+    )
+    p_upd.add_argument("--title", default=None, help="Updated title")
+    p_upd.add_argument("--summary", default=None, help="Updated summary/abstract")
+    p_upd.add_argument("--summary-file", default=None, metavar="PATH", help="Read summary from file")
+    p_upd.add_argument("--authors", default=None, help="Updated comma-separated author list")
+    p_upd.add_argument("--status", choices=STATUSES, default=None, help="Updated status badge")
+    p_upd.add_argument(
+        "--project",
+        default=None,
+        metavar="PROJECT_ID",
+        help="Updated project ID (pass '' or 'none' to unlink)",
+    )
+    p_upd.add_argument("--repo", default=None, metavar="URL", help="Updated https:// repo URL ('' to clear)")
+    vis_group = p_upd.add_mutually_exclusive_group()
+    vis_group.add_argument("--unlisted", action="store_true", help="Hide release from public listings")
+    vis_group.add_argument("--listed", action="store_true", help="Show release in public listings")
+    p_upd.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    p_upd.set_defaults(func=_cmd_update)
+
+    # unpublish
+    p_del = subparsers.add_parser("unpublish", help="Unpublish a release (requires --yes)")
+    _add_common_subparser_args(p_del)
+    p_del.add_argument("slug", help="Release slug to unpublish")
+    p_del.add_argument(
+        "--group",
+        default=None,
+        metavar="GROUP_SLUG",
+        help="Group slug when unpublishing a group release (e.g. robotics)",
+    )
+    p_del.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm unpublishing the release (required)",
+    )
+    p_del.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+    p_del.set_defaults(func=_cmd_unpublish)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except AssetCliError as exc:
+        sys.stderr.write(f"nl-asset: {exc}\n")
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
