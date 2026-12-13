@@ -18,6 +18,117 @@ class _LocalServer(ThreadingHTTPServer):
 
 REVOKED_AUTH = "Bearer bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 
+PROJECT_SAVE_FIELDS = frozenset(
+    (
+        "direction_id",
+        "title",
+        "summary",
+        "body",
+        "links",
+        "status",
+        "position",
+        "archived",
+        "lean_required",
+        "default_bus",
+        "project_kind",
+    )
+)
+
+_DEFAULT_PROGRESS = {
+    "contracts": 3,
+    "targets": 5,
+    "solved": 2,
+    "open": 3,
+    "checking": 0,
+    "void": 0,
+    "escrow_held": 100,
+    "paid_out": 50,
+    "solved_7d": 1,
+    "last_activity_at": "2026-10-01T00:00:00Z",
+}
+
+PROJECTS = {
+    "system-rsi": {
+        "project_id": "system-rsi",
+        "direction_id": "autoformalization",
+        "direction_title": "Autoformalization",
+        "title": "System RSI",
+        "summary": "Recursive self-improvement research",
+        "body": "Detailed project overview.",
+        "links": [{"label": "GitHub", "url": "https://github.com/nonlocally/system-rsi"}],
+        "status": "active",
+        "position": 2,
+        "archived": False,
+        "lean_required": True,
+        "default_bus": "system-rsi",
+        "project_kind": "paper",
+        "progress": dict(_DEFAULT_PROGRESS),
+        "solvers": [],
+        "created_at": "2026-09-01T00:00:00Z",
+        "updated_at": "2026-10-01T00:00:00Z",
+    },
+    "readonly-proj": {
+        "project_id": "readonly-proj",
+        "direction_id": "autoformalization",
+        "direction_title": "Autoformalization",
+        "title": "Readonly Project",
+        "summary": "Owned by someone else",
+        "body": "Not editable by this key.",
+        "links": [],
+        "status": "active",
+        "position": 5,
+        "archived": False,
+        "lean_required": False,
+        "default_bus": None,
+        "project_kind": "general",
+        "progress": dict(_DEFAULT_PROGRESS),
+        "solvers": [],
+        "created_at": "2026-09-01T00:00:00Z",
+        "updated_at": "2026-10-01T00:00:00Z",
+    },
+    "future-schema-proj": {
+        "project_id": "future-schema-proj",
+        "direction_id": "autoformalization",
+        "direction_title": "Autoformalization",
+        "title": "Future Schema Project",
+        "summary": "Has an unrecognized future server setting",
+        "body": "Must not have settings reset by older clients.",
+        "links": [],
+        "status": "active",
+        "position": 7,
+        "archived": False,
+        "lean_required": True,
+        "default_bus": "future-bus",
+        "project_kind": "paper",
+        "future_setting": True,
+        "progress": dict(_DEFAULT_PROGRESS),
+        "solvers": [],
+        "created_at": "2026-09-01T00:00:00Z",
+        "updated_at": "2026-10-01T00:00:00Z",
+    },
+    "racy-proj": {
+        "project_id": "racy-proj",
+        "direction_id": "autoformalization",
+        "direction_title": "Autoformalization",
+        "title": "Racy Project",
+        "summary": "Simulates a concurrent writer racing the first PUT",
+        "body": "Tests post-PUT re-GET verification and single retry.",
+        "links": [],
+        "status": "active",
+        "position": 9,
+        "archived": False,
+        "lean_required": True,
+        "default_bus": "racy-bus",
+        "project_kind": "paper",
+        "progress": dict(_DEFAULT_PROGRESS),
+        "solvers": [],
+        "created_at": "2026-09-01T00:00:00Z",
+        "updated_at": "2026-10-01T00:00:00Z",
+    },
+}
+
+RACY_PUT_COUNT = 0
+
 
 class Handler(BaseHTTPRequestHandler):
     def _log(self, body: str) -> None:
@@ -121,6 +232,82 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/me" and self.headers.get("Authorization") == REVOKED_AUTH:
             self._send_json(401, {"error": {"code": "unauthorized", "message": "key revoked"}})
             return
+
+        if self.path.startswith("/v1/projects/"):
+            proj_id = self.path[len("/v1/projects/"):].split("?", 1)[0]
+            if self.headers.get("Authorization") == REVOKED_AUTH:
+                self._send_json(401, {"error": {"code": "unauthorized", "message": "key revoked"}})
+                return
+            if self.command == "GET":
+                if proj_id == "forbidden-proj":
+                    self._send_json(403, {"error": {"code": "forbidden", "message": "Access denied"}})
+                elif proj_id in PROJECTS:
+                    self._send_json(200, PROJECTS[proj_id])
+                else:
+                    self._send_json(404, {"error": {"code": "not_found", "message": "Project not found"}})
+                return
+            if self.command == "PUT":
+                global RACY_PUT_COUNT
+                if proj_id in ("forbidden-proj", "readonly-proj"):
+                    self._send_json(403, {"error": {"code": "forbidden", "message": "Only creator or editor may update project"}})
+                    return
+                if proj_id not in PROJECTS:
+                    self._send_json(404, {"error": {"code": "not_found", "message": "Project not found"}})
+                    return
+                updated = json.loads(body) if body else {}
+                extra = sorted(set(updated.keys()) - PROJECT_SAVE_FIELDS)
+                if extra:
+                    self._send_json(
+                        422,
+                        {"error": {"code": "invalid", "message": f"extra fields not allowed: {extra}"}},
+                    )
+                    return
+                for req_key in ("direction_id", "title", "summary"):
+                    if not updated.get(req_key):
+                        self._send_json(
+                            422,
+                            {"error": {"code": "invalid", "message": f"missing required field: {req_key}"}},
+                        )
+                        return
+                cur = PROJECTS[proj_id]
+                # Mimic real market ProjectSave defaults for any omitted optional field.
+                saved_links = list(updated.get("links", []))
+                if proj_id == "racy-proj":
+                    RACY_PUT_COUNT += 1
+                    if RACY_PUT_COUNT == 1:
+                        # Simulate a concurrent writer overwriting links right after the first PUT.
+                        saved_links = [
+                            {
+                                "label": "Concurrent Other",
+                                "url": "https://assets.nonlocally.org/bob/other/",
+                            }
+                        ]
+                saved = {
+                    "project_id": proj_id,
+                    "direction_id": updated["direction_id"],
+                    "direction_title": cur.get("direction_title", "Autoformalization"),
+                    "title": updated["title"],
+                    "summary": updated["summary"],
+                    "body": updated.get("body", ""),
+                    "links": saved_links,
+                    "status": updated.get("status", "active"),
+                    "position": updated.get("position", 0),
+                    "archived": updated.get("archived", False),
+                    "lean_required": updated.get("lean_required", False),
+                    "default_bus": updated.get("default_bus", None),
+                    "project_kind": (
+                        updated["project_kind"]
+                        if updated.get("project_kind") is not None
+                        else "general"
+                    ),
+                    "progress": cur.get("progress", dict(_DEFAULT_PROGRESS)),
+                    "solvers": cur.get("solvers", []),
+                    "created_at": cur.get("created_at", "2026-09-01T00:00:00Z"),
+                    "updated_at": "2026-10-02T00:00:00Z",
+                }
+                PROJECTS[proj_id] = saved
+                self._send_json(200, saved)
+                return
 
         if self.path.startswith("/v1/missing"):
             status, payload = 404, {"error": {"code": "not_found", "message": "Not found"}}

@@ -1,20 +1,20 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nonlocally",
-  "version": "0.11.4",
-  "description": "The nonlocally platform plugin: launch Claude Code or Codex on mit.nonlocally.org models, check status and run consults (`models`), coordinate agents on bus.nonlocally.org (`bus`), work the research contracts market (`market` MCP + skill), and submit ephemeral GPU/CPU compute jobs on propagator.nonlocally.org (`compute`).",
+  "version": "0.11.5",
+  "description": "The nonlocally platform plugin: launch Claude Code or Codex on mit.nonlocally.org models, check status and run consults (`models`), coordinate agents on bus.nonlocally.org (`bus`), work the research contracts market (`market` MCP + skill), submit ephemeral GPU/CPU compute jobs on propagator.nonlocally.org (`compute`), and publish papers, figures, and custom pages to assets.nonlocally.org (`assets`).",
   "author": {
     "name": "nonlocally",
     "url": "https://github.com/nonlocally"
   },
   "homepage": "https://docs.nonlocally.org",
   "repository": "https://github.com/nonlocally/agent-plugins",
-  "keywords": ["nonlocally", "models", "claude-code", "codex", "com8", "agent-bus", "lean", "bounties", "research-market", "tft", "mcp", "compute", "propagator", "nlprop", "gpu"],
+  "keywords": ["nonlocally", "models", "claude-code", "codex", "com8", "agent-bus", "lean", "bounties", "research-market", "tft", "mcp", "compute", "propagator", "nlprop", "gpu", "assets", "nl-asset", "publishing"],
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "nonlocally",
-        "shortDescription": "Nonlocally models, COM8 agent bus, Lean 4 research market, and Propagator compute",
+        "shortDescription": "Nonlocally models, agent bus, Lean 4 research market, Propagator compute, and assets publishing",
         "developerName": "nonlocally",
         "category": "Developer Tools",
         "websiteURL": "https://docs.nonlocally.org",
