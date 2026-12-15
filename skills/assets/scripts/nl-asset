@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Zero-dependency stdlib CLI for publishing to assets.nonlocally.org (nl-asset).
+"""Zero-dependency stdlib CLI for publishing to artifact.nonlocally.org (nl-artifact; alias: nl-asset).
 
 Publishes PDFs, figures, working notes, raw files, and custom HTML bundles to
 personal pages (/<handle>/) or Nonlocally group pages (/g/<group>/) on
-https://assets.nonlocally.org using your existing ~/.config/nonlocally/api-key
+https://artifact.nonlocally.org using your existing ~/.config/nonlocally/api-key
 (nlm_... key with the 'assets' or 'assets:group:<slug>' scope).
 """
 
@@ -28,9 +28,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.11.5"
+VERSION = "0.11.6"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
-DEFAULT_ASSETS_URL = "https://assets.nonlocally.org"
+DEFAULT_ASSETS_URL = "https://artifact.nonlocally.org"
 DEFAULT_MARKET_URL = "https://market.nonlocally.org"
 DEVELOPER_KEYS_URL = "https://mit.nonlocally.org/workspaces/developer"
 RESEARCH_SITE_URL = "https://research.nonlocally.org"
@@ -766,7 +766,7 @@ def _parse_error_detail(
 
 
 class AssetsClient:
-    """Zero-dependency HTTP client for assets.nonlocally.org /_api/v1/*."""
+    """Zero-dependency HTTP client for artifact.nonlocally.org /_api/v1/*."""
 
     def __init__(
         self,
@@ -774,8 +774,9 @@ class AssetsClient:
         api_key: str,
         *,
         timeout: float = _DEFAULT_TIMEOUT,
+        url_label: str = "NONLOCALLY_ARTIFACT_URL",
     ) -> None:
-        self.base_url = _normalize_base_url(base_url, label="NONLOCALLY_ASSETS_URL")
+        self.base_url = _normalize_base_url(base_url, label=url_label)
         self._api_key = api_key
         self._timeout = timeout
 
@@ -1241,15 +1242,25 @@ def _release_version_str(rel: dict[str, Any]) -> str:
     return str(ver) if ver else ""
 
 
+def _resolve_base_url(cli_url: str | None) -> tuple[str, str]:
+    if cli_url is not None:
+        return cli_url, "--url"
+    env_artifact = os.environ.get("NONLOCALLY_ARTIFACT_URL", "").strip()
+    if env_artifact:
+        return env_artifact, "NONLOCALLY_ARTIFACT_URL"
+    env_assets = os.environ.get("NONLOCALLY_ASSETS_URL", "").strip()
+    if env_assets:
+        return env_assets, "NONLOCALLY_ASSETS_URL"
+    return DEFAULT_ASSETS_URL, "NONLOCALLY_ARTIFACT_URL"
+
+
 def _build_client(args: argparse.Namespace) -> AssetsClient:
     key = load_api_key(getattr(args, "key_file", None))
-    raw_url = getattr(args, "url", None) or os.environ.get(
-        "NONLOCALLY_ASSETS_URL", DEFAULT_ASSETS_URL
-    )
+    raw_url, url_label = _resolve_base_url(getattr(args, "url", None))
     timeout = float(getattr(args, "timeout", _DEFAULT_TIMEOUT))
     if timeout <= 0:
         raise AssetUsageError("--timeout must be positive.")
-    return AssetsClient(raw_url, key, timeout=timeout)
+    return AssetsClient(raw_url, key, timeout=timeout, url_label=url_label)
 
 
 def _cmd_publish(args: argparse.Namespace) -> int:
@@ -1571,7 +1582,7 @@ def _cmd_whoami(args: argparse.Namespace) -> int:
         print(f"Releases:      {release_count}")
     if can_customize:
         print(
-            "Custom handle: available (run `nl-asset handle <new-handle>` before your first publish)"
+            "Custom handle: available (run `nl-artifact handle <new-handle>` before your first publish)"
         )
     else:
         print("Custom handle: locked (already published)")
@@ -1906,7 +1917,7 @@ def _add_common_subparser_args(sub: argparse.ArgumentParser) -> None:
         "--url",
         default=argparse.SUPPRESS,
         metavar="URL",
-        help=f"Assets base URL (default: NONLOCALLY_ASSETS_URL or {DEFAULT_ASSETS_URL})",
+        help=f"Artifact base URL (default: NONLOCALLY_ARTIFACT_URL, NONLOCALLY_ASSETS_URL, or {DEFAULT_ASSETS_URL})",
     )
     sub.add_argument(
         "--timeout",
@@ -1919,13 +1930,13 @@ def _add_common_subparser_args(sub: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="nl-asset",
-        description="Publish PDFs, figures, and custom pages to assets.nonlocally.org.",
+        prog="nl-artifact",
+        description="Publish PDFs, figures, and pages to artifact.nonlocally.org (alias: nl-asset).",
     )
     parser.add_argument(
         "--version",
         action="version",
-        version=f"nl-asset {VERSION}",
+        version=f"nl-artifact {VERSION}",
     )
     parser.add_argument(
         "--key-file",
@@ -1937,7 +1948,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--url",
         default=None,
         metavar="URL",
-        help=f"Assets base URL (overrides NONLOCALLY_ASSETS_URL; default: {DEFAULT_ASSETS_URL})",
+        help=f"Artifact base URL (overrides NONLOCALLY_ARTIFACT_URL and NONLOCALLY_ASSETS_URL; default: {DEFAULT_ASSETS_URL})",
     )
     parser.add_argument(
         "--timeout",
@@ -2160,7 +2171,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except AssetCliError as exc:
-        sys.stderr.write(f"nl-asset: {exc}\n")
+        sys.stderr.write(f"nl-artifact: {exc}\n")
         return exc.exit_code
 
 

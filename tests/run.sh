@@ -54,7 +54,7 @@ fresh_home() {
   T=$(mktemp -d)
   export HOME="$T/home"
   mkdir -p "$HOME"
-  unset CI XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID PROPAGATOR_URL NLPROP_URL NLPROP_API_KEY NLPROP_CONFIG_PATH PROP_SERVERLESS_ID_TOKEN PROP_CURATED_IMAGES_JSON NONLOCALLY_UPDATE_URL NONLOCALLY_NO_UPDATE_CHECK NONLOCALLY_PLUGIN_DIR HOMEBREW_PREFIX NONLOCALLY_ASSETS_URL NONLOCALLY_API_KEY NONLOCALLY_MARKET_API_KEY
+  unset CI XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID PROPAGATOR_URL NLPROP_URL NLPROP_API_KEY NLPROP_CONFIG_PATH PROP_SERVERLESS_ID_TOKEN PROP_CURATED_IMAGES_JSON NONLOCALLY_UPDATE_URL NONLOCALLY_NO_UPDATE_CHECK NONLOCALLY_PLUGIN_DIR HOMEBREW_PREFIX NONLOCALLY_ARTIFACT_URL NONLOCALLY_ASSETS_URL NONLOCALLY_API_KEY NONLOCALLY_MARKET_API_KEY
 }
 
 mode() { # permission bits, GNU stat first (BSD stat -f means something else on Linux)
@@ -3503,8 +3503,8 @@ check "install: installs working ~/.local/bin/nl-bus shim" \
   bash -c 'test -x "$HOME/.local/bin/nl-bus" && "$HOME/.local/bin/nl-bus" --version | grep -q "nl-bus $1"' _ "$version"
 check "install: installs working ~/.local/bin/save-api-key shim" \
   bash -c 'test -x "$HOME/.local/bin/save-api-key" && "$HOME/.local/bin/save-api-key" --help >/dev/null'
-check "install: installs working ~/.local/bin/nl-asset shim and mentions assets in summary without 4th key prompt" \
-  bash -c 'test -x "$HOME/.local/bin/nl-asset" && "$HOME/.local/bin/nl-asset" --version | grep -q "nl-asset $1" && grep -q "assets" "$2"' _ "$version" "$T/out"
+check "install: installs working ~/.local/bin/nl-artifact and nl-asset shims and mentions artifact.nonlocally.org in summary without 4th key prompt" \
+  bash -c 'test -x "$HOME/.local/bin/nl-artifact" && "$HOME/.local/bin/nl-artifact" --version | grep -q "nl-artifact $1" && test -x "$HOME/.local/bin/nl-asset" && "$HOME/.local/bin/nl-asset" --version | grep -q "nl-artifact $1" && grep -q "artifact.nonlocally.org" "$2" && grep -q "nl-artifact" "$2"' _ "$version" "$T/out"
 check "manifest: openai defaultPrompt count <= 3 (Codex CLI limit)" \
   python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); prompts=p["extensions"]["com.openai"]["interface"]["defaultPrompt"]; assert 1 <= len(prompts) <= 3, len(prompts)' "$PLUGIN/plugin.json"
 
@@ -3558,7 +3558,7 @@ cp "$SAVE_COMPUTE" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/s
 cp "$NL_ASSET" "$HOME/.claude/plugins/cache/nonlocally/nonlocally/$version/skills/assets/scripts/nl-asset"
 PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --claude --no-key >/dev/null 2>&1
 check "install: GitHub-installed shim resolves Claude Code cache dynamically" \
-  bash -c '"$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\"" && "$HOME/.local/bin/nl-bus" --version | grep -q "nl-bus $1" && "$HOME/.local/bin/nlprop" --version | grep -q "nlprop $1" && "$HOME/.local/bin/nl-asset" --version | grep -q "nl-asset $1" && test -x "$HOME/.local/bin/nlprop-api" && test -x "$HOME/.local/bin/save-compute-key"' _ "$version"
+  bash -c '"$HOME/.local/bin/nl-claude" --dry-run glm | grep -q "\"ANTHROPIC_MODEL\": \"glm\"" && "$HOME/.local/bin/nl-bus" --version | grep -q "nl-bus $1" && "$HOME/.local/bin/nlprop" --version | grep -q "nlprop $1" && "$HOME/.local/bin/nl-artifact" --version | grep -q "nl-artifact $1" && "$HOME/.local/bin/nl-asset" --version | grep -q "nl-artifact $1" && test -x "$HOME/.local/bin/nlprop-api" && test -x "$HOME/.local/bin/save-compute-key"' _ "$version"
 
 # ── compute skill: save-compute-key, nlprop-api, stdlib nlprop CLI, and install.sh ───────────
 
@@ -4569,7 +4569,7 @@ chmod +x "$HOME/.local/bin/nl-status"
 ln -s /nonexistent-target "$HOME/.local/bin/nl-ask"
 PATH="/usr/bin:/bin" sh "$INSTALL" --shims-only >"$T/out" 2>&1
 check "install: --shims-only installs nl-update & shims without CLIs on PATH and preserves unmanaged files & symlinks" \
-  bash -c 'test "$1" -eq 0 && test -x "$HOME/.local/bin/nl-update" && test -x "$HOME/.local/bin/nl-claude" && test -x "$HOME/.local/bin/nlprop" && grep -q "custom-unmanaged" "$HOME/.local/bin/nl-status" && test -L "$HOME/.local/bin/nl-ask" && grep -q "leaving existing symlink" "$2"' _ "$?" "$T/out"
+  bash -c 'test "$1" -eq 0 && test -x "$HOME/.local/bin/nl-update" && test -x "$HOME/.local/bin/nl-claude" && test -x "$HOME/.local/bin/nlprop" && test -x "$HOME/.local/bin/nl-artifact" && test -x "$HOME/.local/bin/nl-asset" && grep -q "custom-unmanaged" "$HOME/.local/bin/nl-status" && test -L "$HOME/.local/bin/nl-ask" && grep -q "leaving existing symlink" "$2"' _ "$?" "$T/out"
 
 # Generated shim version-skew & numeric semver resolution tests
 fresh_home
@@ -4943,15 +4943,51 @@ out_kf=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_API_KEY="$REVOKED_A
 check "nl-asset: --key-file overrides NONLOCALLY_API_KEY (and works after subcommand)" \
   bash -c 'test "$1" -eq 0 && grep -q "@ada-default" <<<"$2" && ! grep -q "$3" <<<"$2"' _ "$?" "$out_kf" "$API_KEY"
 
-# HTTPS enforcement: refuse plain http:// for non-loopback hosts, allow loopback
+# HTTPS enforcement & URL env precedence: --url > NONLOCALLY_ARTIFACT_URL > NONLOCALLY_ASSETS_URL > https://artifact.nonlocally.org
 fresh_home
 put_api_key "$API_KEY"
-NONLOCALLY_ASSETS_URL="http://assets.nonlocally.org" "$NL_ASSET" whoami >/dev/null 2>"$T/err"
+check "nl-artifact: default host is https://artifact.nonlocally.org and --version / --help advertise nl-artifact (alias: nl-asset)" \
+  python3 -B -c '
+import importlib.machinery, importlib.util, subprocess, sys
+loader = importlib.machinery.SourceFileLoader("nl_asset_cfg", sys.argv[1])
+spec = importlib.util.spec_from_loader("nl_asset_cfg", loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["nl_asset_cfg"] = mod
+loader.exec_module(mod)
+assert mod.DEFAULT_ASSETS_URL == "https://artifact.nonlocally.org", mod.DEFAULT_ASSETS_URL
+ver = subprocess.check_output([sys.argv[1], "--version"], text=True).strip()
+assert ver == f"nl-artifact {sys.argv[2]}", ver
+hlp = subprocess.check_output([sys.argv[1], "--help"], text=True)
+for tok in ("nl-artifact", "nl-asset", "artifact.nonlocally.org", "NONLOCALLY_ARTIFACT_URL", "NONLOCALLY_ASSETS_URL"):
+    assert tok in hlp, f"missing {tok!r} in --help"
+' "$NL_ASSET" "$version"
+
+NONLOCALLY_ARTIFACT_URL="http://artifact.nonlocally.org" "$NL_ASSET" whoami >/dev/null 2>"$T/err"
+check "nl-artifact: refuses non-loopback plain http:// NONLOCALLY_ARTIFACT_URL" \
+  bash -c 'test "$1" -eq 2 && grep -q "https://" "$2" && grep -q "NONLOCALLY_ARTIFACT_URL" "$2"' _ "$?" "$T/err"
+
+NONLOCALLY_ASSETS_URL="http://artifact.nonlocally.org" "$NL_ASSET" whoami >/dev/null 2>"$T/err"
 check "nl-asset: refuses non-loopback plain http:// NONLOCALLY_ASSETS_URL" \
-  bash -c 'test "$1" -eq 2 && grep -q "https://" "$2"' _ "$?" "$T/err"
+  bash -c 'test "$1" -eq 2 && grep -q "https://" "$2" && grep -q "NONLOCALLY_ASSETS_URL" "$2"' _ "$?" "$T/err"
 
 NONLOCALLY_ASSETS_URL="http://evil.example.com:8080" "$NL_ASSET" whoami >/dev/null 2>"$T/err"
 check "nl-asset: refuses external plain http:// host" test $? -eq 2
+
+out_art_url=$(NONLOCALLY_ARTIFACT_URL="$MOCK_ASSETS_URL" "$NL_ASSET" whoami 2>"$T/err")
+check "nl-artifact: NONLOCALLY_ARTIFACT_URL routes requests to configured endpoint" \
+  bash -c 'test "$1" -eq 0 && grep -q "@ada-default" <<<"$2" && grep -q "https://artifact.nonlocally.org/ada-default/" <<<"$2"' _ "$?" "$out_art_url"
+
+out_prec_ok=$(NONLOCALLY_ARTIFACT_URL="$MOCK_ASSETS_URL" NONLOCALLY_ASSETS_URL="http://evil.example.com:8080" "$NL_ASSET" whoami 2>"$T/err")
+check "nl-artifact: NONLOCALLY_ARTIFACT_URL takes precedence over invalid NONLOCALLY_ASSETS_URL" \
+  bash -c 'test "$1" -eq 0 && grep -q "@ada-default" <<<"$2"' _ "$?" "$out_prec_ok"
+
+NONLOCALLY_ARTIFACT_URL="http://evil.example.com:8080" NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" whoami >/dev/null 2>"$T/err"
+check "nl-artifact: invalid NONLOCALLY_ARTIFACT_URL takes precedence over valid NONLOCALLY_ASSETS_URL" \
+  bash -c 'test "$1" -eq 2 && grep -q "NONLOCALLY_ARTIFACT_URL" "$2"' _ "$?" "$T/err"
+
+out_flag_prec=$(NONLOCALLY_ARTIFACT_URL="http://evil.example.com:8080" NONLOCALLY_ASSETS_URL="http://evil2.example.com:8080" "$NL_ASSET" whoami --url "$MOCK_ASSETS_URL" 2>"$T/err")
+check "nl-artifact: --url overrides both NONLOCALLY_ARTIFACT_URL and NONLOCALLY_ASSETS_URL" \
+  bash -c 'test "$1" -eq 0 && grep -q "@ada-default" <<<"$2"' _ "$?" "$out_flag_prec"
 
 # 403 missing 'assets' scope, 401 revoked key, and 302 cross-origin redirect protection
 fresh_home
@@ -4981,15 +5017,16 @@ check "nl-asset: whoami shows handle, display name, profile URL, release count, 
   bash -c '
     grep -q "@ada-default" <<<"$1" &&
     grep -q "Ada Lovelace" <<<"$1" &&
-    grep -q "https://assets.nonlocally.org/ada-default/" <<<"$1" &&
+    grep -q "https://artifact.nonlocally.org/ada-default/" <<<"$1" &&
     grep -q "Releases:.*0" <<<"$1" &&
     grep -q "available" <<<"$1" &&
+    grep -q "nl-artifact handle" <<<"$1" &&
     grep -q "Personal:.*enabled" <<<"$1" &&
     grep -q "Scopes:.*assets" <<<"$1" &&
     grep -q "^Groups:" <<<"$1" &&
-    grep -q "g/robotics (Robotics) -> https://assets.nonlocally.org/g/robotics/" <<<"$1" &&
-    grep -q "g/lean (Lean) -> https://assets.nonlocally.org/g/lean/" <<<"$1" &&
-    grep -q "g/tapeouts (Tapeouts) -> https://assets.nonlocally.org/g/tapeouts/" <<<"$1"
+    grep -q "g/robotics (Robotics) -> https://artifact.nonlocally.org/g/robotics/" <<<"$1" &&
+    grep -q "g/lean (Lean) -> https://artifact.nonlocally.org/g/lean/" <<<"$1" &&
+    grep -q "g/tapeouts (Tapeouts) -> https://artifact.nonlocally.org/g/tapeouts/" <<<"$1"
   ' _ "$out_who"
 
 jwho=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" whoami --json)
@@ -5064,12 +5101,12 @@ check "nl-asset: publish page mode with cover, summary-file, and --project succe
   bash -c '
     test "$1" -eq 0 &&
     grep -q "Published delay-bounds (v1, page, preliminary)" <<<"$2" &&
-    grep -q "Landing URL:.*https://assets.nonlocally.org/ada-lovelace/delay-bounds/" <<<"$2" &&
-    grep -q "Direct File URL:.*https://assets.nonlocally.org/ada-lovelace/delay-bounds/latest.pdf" <<<"$2" &&
-    grep -q "Versioned URL:.*https://assets.nonlocally.org/ada-lovelace/delay-bounds/v1.pdf" <<<"$2" &&
-    grep -q "OG Card URL:.*https://assets.nonlocally.org/ada-lovelace/delay-bounds/v1/og.png" <<<"$2" &&
-    grep -q "Personal Page URL:.*https://assets.nonlocally.org/ada-lovelace/" <<<"$2" &&
-    grep -q "Project Page URL:.*https://assets.nonlocally.org/p/system-rsi/" <<<"$2" &&
+    grep -q "Landing URL:.*https://artifact.nonlocally.org/ada-lovelace/delay-bounds/" <<<"$2" &&
+    grep -q "Direct File URL:.*https://artifact.nonlocally.org/ada-lovelace/delay-bounds/latest.pdf" <<<"$2" &&
+    grep -q "Versioned URL:.*https://artifact.nonlocally.org/ada-lovelace/delay-bounds/v1.pdf" <<<"$2" &&
+    grep -q "OG Card URL:.*https://artifact.nonlocally.org/ada-lovelace/delay-bounds/v1/og.png" <<<"$2" &&
+    grep -q "Personal Page URL:.*https://artifact.nonlocally.org/ada-lovelace/" <<<"$2" &&
+    grep -q "Project Page URL:.*https://artifact.nonlocally.org/p/system-rsi/" <<<"$2" &&
     grep -q "Research Link:.*linked on https://research.nonlocally.org/p/system-rsi" <<<"$2" &&
     ! grep -q "$3" <<<"$2" && ! grep -q "$3" "$4"
   ' _ "$status" "$out_pub" "$API_KEY" "$T/err"
@@ -5125,7 +5162,7 @@ assert pb["default_bus"] == "system-rsi"
 assert pb["project_kind"] == "paper"
 assert pb["links"] == [
     {"label": "GitHub", "url": "https://github.com/nonlocally/system-rsi"},
-    {"label": "Delay Bounds", "url": "https://assets.nonlocally.org/ada-lovelace/delay-bounds/"},
+    {"label": "Delay Bounds", "url": "https://artifact.nonlocally.org/ada-lovelace/delay-bounds/"},
 ], pb["links"]
 # Confirm round-trip GET from mock_market still holds all ProjectSave settings intact
 import urllib.request
@@ -5225,8 +5262,8 @@ puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projec
 assert len(puts) == 2, f"expected 2 PUTs (initial + retry), got {len(puts)}"
 with urllib.request.urlopen(sys.argv[4] + "/v1/projects/racy-proj") as resp:
     rt = json.loads(resp.read().decode("utf-8"))
-assert {"label": "Concurrent Other", "url": "https://assets.nonlocally.org/bob/other/"} in rt["links"], rt["links"]
-assert {"label": "Racy Result", "url": "https://assets.nonlocally.org/ada-lovelace/racy-test/"} in rt["links"], rt["links"]
+assert {"label": "Concurrent Other", "url": "https://artifact.nonlocally.org/bob/other/"} in rt["links"], rt["links"]
+assert {"label": "Racy Result", "url": "https://artifact.nonlocally.org/ada-lovelace/racy-test/"} in rt["links"], rt["links"]
 assert rt["lean_required"] is True and rt["default_bus"] == "racy-bus" and rt["project_kind"] == "paper", rt
 ' "$status" "$out_racy" "$MOCK_LOG" "$MOCK_URL"
 
@@ -5260,7 +5297,7 @@ assert "Research Link:" in sys.argv[2] and "linked on https://research.nonlocall
 mkt_logs = [json.loads(l) for l in open(sys.argv[3]) if l.strip()]
 puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/system-rsi"]
 last_links = json.loads(puts[-1]["body"])["links"]
-assert {"label": "Raw Figure", "url": "https://assets.nonlocally.org/ada-lovelace/raw-fig-link/fig1.png"} in last_links, last_links
+assert {"label": "Raw Figure", "url": "https://artifact.nonlocally.org/ada-lovelace/raw-fig-link/fig1.png"} in last_links, last_links
 ' "$status" "$out_mktenv" "$MOCK_LOG"
 
 # 4. publish bundle mode & raw mode & validation guardrails
@@ -5406,12 +5443,12 @@ check "nl-asset: publish --group robotics prints /g/robotics/<slug>/ URLs, Group
   bash -c '
     test "$1" -eq 0 &&
     grep -q "Published g/robotics/arm-control (v1, page, preliminary)" <<<"$2" &&
-    grep -q "Landing URL:.*https://assets.nonlocally.org/g/robotics/arm-control/" <<<"$2" &&
-    grep -q "Direct File URL:.*https://assets.nonlocally.org/g/robotics/arm-control/latest.pdf" <<<"$2" &&
-    grep -q "Versioned URL:.*https://assets.nonlocally.org/g/robotics/arm-control/v1.pdf" <<<"$2" &&
-    grep -q "OG Card URL:.*https://assets.nonlocally.org/g/robotics/arm-control/v1/og.png" <<<"$2" &&
-    grep -q "Group:.*https://assets.nonlocally.org/g/robotics/" <<<"$2" &&
-    grep -q "Project Page URL:.*https://assets.nonlocally.org/p/system-rsi/" <<<"$2" &&
+    grep -q "Landing URL:.*https://artifact.nonlocally.org/g/robotics/arm-control/" <<<"$2" &&
+    grep -q "Direct File URL:.*https://artifact.nonlocally.org/g/robotics/arm-control/latest.pdf" <<<"$2" &&
+    grep -q "Versioned URL:.*https://artifact.nonlocally.org/g/robotics/arm-control/v1.pdf" <<<"$2" &&
+    grep -q "OG Card URL:.*https://artifact.nonlocally.org/g/robotics/arm-control/v1/og.png" <<<"$2" &&
+    grep -q "Group:.*https://artifact.nonlocally.org/g/robotics/" <<<"$2" &&
+    grep -q "Project Page URL:.*https://artifact.nonlocally.org/p/system-rsi/" <<<"$2" &&
     grep -q "Research Link:.*linked on https://research.nonlocally.org/p/system-rsi" <<<"$2" &&
     ! grep -q "$3" <<<"$2" && ! grep -q "$3" "$4"
   ' _ "$status" "$out_gpub" "$API_KEY" "$T/err"
@@ -5426,7 +5463,7 @@ m = json.loads(upload_req["body"])
 assert m["group_slug"] == "robotics" and m["slug"] == "arm-control" and m["project_id"] == "system-rsi", m
 puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/system-rsi"]
 last_links = json.loads(puts[-1]["body"])["links"]
-assert {"label": "Closed-Loop Arm Control", "url": "https://assets.nonlocally.org/g/robotics/arm-control/"} in last_links, last_links
+assert {"label": "Closed-Loop Arm Control", "url": "https://artifact.nonlocally.org/g/robotics/arm-control/"} in last_links, last_links
 ' "$MOCK_ASSETS_LOG" "$MOCK_LOG"
 
 # list --group, update --group, unpublish --group
@@ -5435,7 +5472,7 @@ check "nl-asset: list --group robotics calls /_api/v1/groups/robotics/releases a
   python3 -c '
 import json, sys
 out = sys.argv[1]
-assert "arm-control" in out and "https://assets.nonlocally.org/g/robotics/arm-control/" in out
+assert "arm-control" in out and "https://artifact.nonlocally.org/g/robotics/arm-control/" in out
 assert "good-site" not in out
 last = json.loads(open(sys.argv[2]).read().splitlines()[-1])
 assert last["method"] == "GET" and last["path"] == "/_api/v1/groups/robotics/releases", last
@@ -5483,7 +5520,7 @@ import json, sys
 out = sys.argv[1]
 assert "Group profile updated." in out
 assert "g/robotics" in out and "Nonlocally Robotics" in out
-assert "https://assets.nonlocally.org/g/robotics/" in out
+assert "https://artifact.nonlocally.org/g/robotics/" in out
 last = json.loads(open(sys.argv[2]).read().splitlines()[-1])
 assert last["method"] == "PUT" and last["path"] == "/_api/v1/groups/robotics/profile", last
 assert json.loads(last["body"]) == {
@@ -5512,7 +5549,7 @@ check "nl-asset: whoami with robotics-only key shows Personal: restricted, Scope
   bash -c '
     grep -q "Personal:.*restricted" <<<"$1" &&
     grep -q "Scopes:.*assets:group:robotics" <<<"$1" &&
-    grep -q "g/robotics (Nonlocally Robotics) -> https://assets.nonlocally.org/g/robotics/" <<<"$1" &&
+    grep -q "g/robotics (Nonlocally Robotics) -> https://artifact.nonlocally.org/g/robotics/" <<<"$1" &&
     ! grep -q "g/lean" <<<"$1" &&
     ! grep -q "g/tapeouts" <<<"$1"
   ' _ "$out_rwho"
@@ -5527,7 +5564,7 @@ check "nl-asset: 403 when using robotics-only key for another group (lean) witho
 
 out_rpub=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --group robotics --slug ci-bench)
 check "nl-asset: robotics-only key succeeds when publishing to --group robotics" \
-  bash -c 'test "$1" -eq 0 && grep -q "Published g/robotics/ci-bench" <<<"$2" && grep -q "https://assets.nonlocally.org/g/robotics/ci-bench/" <<<"$2"' _ "$?" "$out_rpub"
+  bash -c 'test "$1" -eq 0 && grep -q "Published g/robotics/ci-bench" <<<"$2" && grep -q "https://artifact.nonlocally.org/g/robotics/ci-bench/" <<<"$2"' _ "$?" "$out_rpub"
 
 # 7. Security & fault-injection regression tests (M8b, M6, M9, M10, M11, and O(n) scrub_secrets)
 fresh_home
@@ -5740,25 +5777,28 @@ for rel in (
     assert not m, f"forbidden internal reference {m.group(0)!r} found in {rel}"
 ' "$PLUGIN"
 
-check "skills: assets SKILL.md documents assets.nonlocally.org, nl-asset subcommands, and auth/guardrails" \
+check "skills: assets SKILL.md documents artifact.nonlocally.org, nl-artifact (nl-asset alias) subcommands, and auth/guardrails" \
   python3 -c '
 import os, sys
 root = sys.argv[1]
 skill_md = open(os.path.join(root, "skills", "assets", "SKILL.md"), encoding="utf-8").read()
 for token in (
-    "https://assets.nonlocally.org",
+    "https://artifact.nonlocally.org",
+    "nl-artifact",
+    "nl-artifact publish",
+    "nl-artifact whoami",
+    "nl-artifact handle",
+    "nl-artifact profile",
+    "nl-artifact group-profile",
+    "nl-artifact list",
+    "nl-artifact update",
+    "nl-artifact unpublish",
     "nl-asset",
-    "nl-asset publish",
-    "nl-asset whoami",
-    "nl-asset handle",
-    "nl-asset profile",
-    "nl-asset group-profile",
-    "nl-asset list",
-    "nl-asset update",
-    "nl-asset unpublish",
+    "NONLOCALLY_ARTIFACT_URL",
+    "NONLOCALLY_ASSETS_URL",
     "--group",
     "assets:group:",
-    "assets.nonlocally.org/g/robotics/",
+    "artifact.nonlocally.org/g/robotics/",
     "g/lean/",
     "g/tapeouts/",
     "save-api-key",
