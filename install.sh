@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the nonlocally agent plugin for Claude Code, Codex, and Antigravity (agy),
 # optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status, save-api-key,
-# nl-bus, nlprop, nlprop-api, save-compute-key, nl-asset, nl-update), and guide setup for your model API key (nlm_), research
+# nl-bus, nlprop, nlprop-api, save-compute-key, nl-artifact, nl-asset, nl-update), and guide setup for your model API key (nlm_), research
 # market key (bnty_), and optional Propagator compute key (nlprop_).
 #
 #   curl -fsSL https://market.nonlocally.org/install.sh | sh
@@ -22,7 +22,7 @@ MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 MARKET_URL="${MARKET_URL%/}"
 PROPAGATOR_URL="${PROPAGATOR_URL:-${NLPROP_URL:-https://propagator.nonlocally.org}}"
 PROPAGATOR_URL="${PROPAGATOR_URL%/}"
-VERSION="0.11.5"
+VERSION="0.11.6"
 
 want_claude=0
 want_codex=0
@@ -203,7 +203,7 @@ if [ "$shims_only" -eq 0 ]; then
   [ "$want_agy" -eq 1 ] && install_agy
 fi
 
-# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, save-api-key, nl-bus, nlprop, nlprop-api, save-compute-key, nl-asset, nl-update) ──
+# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, save-api-key, nl-bus, nlprop, nlprop-api, save-compute-key, nl-artifact, nl-asset, nl-update) ──
 
 sh_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -215,7 +215,7 @@ install_shims() {
   pinned_literal=$(sh_quote "$from_dir")
   installed_bins=""
 
-  for name in nl-claude nl-codex nl-ask nl-status save-api-key nl-bus nlprop nlprop-api save-compute-key nl-asset nl-update; do
+  for name in nl-claude nl-codex nl-ask nl-status save-api-key nl-bus nlprop nlprop-api save-compute-key nl-artifact nl-asset nl-update; do
     dest="$bin_dir/$name"
     if [ -L "$dest" ]; then
       echo "Note: leaving existing symlink $dest untouched."
@@ -229,7 +229,7 @@ install_shims() {
       nl-update) script_rel="scripts/nl-update" ;;
       nl-bus) script_rel="skills/bus/scripts/nl-bus" ;;
       nlprop | nlprop-api | save-compute-key) script_rel="skills/compute/scripts/$name" ;;
-      nl-asset) script_rel="skills/assets/scripts/nl-asset" ;;
+      nl-artifact | nl-asset) script_rel="skills/assets/scripts/nl-asset" ;;
       *) script_rel="skills/models/scripts/$name" ;;
     esac
     tmp="$dest.new.$$"
@@ -771,5 +771,5 @@ echo "  • models  — nl-claude / nl-codex / nl-ask / nl-status (mit.nonlocall
 echo "  • bus     — nl-bus & com8 setup for bus.nonlocally.org coordination"
 echo "  • market  — research.nonlocally.org Lean 4 contracts & TFT balance"
 echo "  • compute — nlprop / nlprop-api & save-compute-key (propagator.nonlocally.org)"
-echo "  • assets  — nl-asset (publish PDFs, figures & pages to assets.nonlocally.org)"
+echo "  • assets  — nl-artifact / nl-asset (publish PDFs, figures & pages to artifact.nonlocally.org)"
 echo "  • updates — nl-update (check & upgrade all installed clients in one command)"

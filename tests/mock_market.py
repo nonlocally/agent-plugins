@@ -279,7 +279,7 @@ class Handler(BaseHTTPRequestHandler):
                         saved_links = [
                             {
                                 "label": "Concurrent Other",
-                                "url": "https://assets.nonlocally.org/bob/other/",
+                                "url": "https://artifact.nonlocally.org/bob/other/",
                             }
                         ]
                 saved = {

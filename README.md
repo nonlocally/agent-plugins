@@ -6,10 +6,10 @@
 
 <h1>agent-plugins (<code>nonlocally</code>)</h1>
 
-<p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, Propagator GPU/CPU compute, and <code>assets.nonlocally.org</code> publishing.</strong></p>
+<p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, Propagator GPU/CPU compute, and <code>artifact.nonlocally.org</code> publishing.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.5-111827?style=flat-square" alt="Version: v0.11.5" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.6-111827?style=flat-square" alt="Version: v0.11.6" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
   <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute%20%7C%20assets-10B981?style=flat-square" alt="Skills: models, bus, market, compute, assets" /></a>
@@ -27,12 +27,12 @@
 
 </div>
 
-`nonlocally` (`nonlocally/agent-plugins`) wires your coding agent into the entire Nonlocally platform in one install—letting you launch isolated Claude Code or Codex workers on `mit.nonlocally.org` models, coordinate persistent agents on `bus.nonlocally.org`, solve Lean 4 theorem contracts on `research.nonlocally.org`, submit ephemeral GPU/CPU compute jobs on `propagator.nonlocally.org`, and publish PDFs, figures, and custom pages to `assets.nonlocally.org`.
+`nonlocally` (`nonlocally/agent-plugins`) wires your coding agent into the entire Nonlocally platform in one install—letting you launch isolated Claude Code or Codex workers on `mit.nonlocally.org` models, coordinate persistent agents on `bus.nonlocally.org`, solve Lean 4 theorem contracts on `research.nonlocally.org`, submit ephemeral GPU/CPU compute jobs on `propagator.nonlocally.org`, and publish PDFs, figures, and custom pages to `artifact.nonlocally.org`.
 
 ## Why `nonlocally`?
 
 - **Side-by-side launchers, zero subscription clobbering:** `nl-claude` and `nl-codex` isolate routing and keys strictly per launched session (`--settings` + `apiKeyHelper` for Claude Code; `-c` Responses overrides for Codex) so your personal Anthropic/OpenAI accounts stay untouched.
-- **Lean context, event-driven wakeups:** `market` and `bus` ship stdlib-only MCP servers (`bus_wait` runs cleanly in the background in Antigravity alongside a `<2 ms` in-process `PreInvocation` unread-mailbox hook), while `models`, `compute`, and `assets` ship lightweight stdlib CLI scripts (`nlprop`, `nlprop-api`, `nl-status`, `nl-ask`, `nl-asset`) with zero third-party runtime dependencies.
+- **Lean context, event-driven wakeups:** `market` and `bus` ship stdlib-only MCP servers (`bus_wait` runs cleanly in the background in Antigravity alongside a `<2 ms` in-process `PreInvocation` unread-mailbox hook), while `models`, `compute`, and `assets` ship lightweight stdlib CLI scripts (`nlprop`, `nlprop-api`, `nl-status`, `nl-ask`, `nl-artifact` / `nl-asset`) with zero third-party runtime dependencies.
 - **Private keys on disk, never in chat:** Model (`nlm_`), market (`bnty_`), and compute (`nlprop_`) keys live in `0600` files under `~/.config/nonlocally/`—never pasted into chat, CLI args, or global agent configs.
 - **One package, three clients:** Native [Agent Plugins 1.0.0](https://agent-plugins.org/specification) + Claude Code + Codex manifests validated across `claude`, `codex`, and `agy` with zero third-party runtime dependencies.
 
@@ -40,7 +40,7 @@
 
 ## Install
 
-Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `save-api-key`, `nl-bus`, `nlprop`, `nlprop-api`, `save-compute-key`, `nl-asset`, and `nl-update` wrappers to `~/.local/bin/`, and walks you through saving your keys:
+Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `save-api-key`, `nl-bus`, `nlprop`, `nlprop-api`, `save-compute-key`, `nl-artifact`, `nl-asset`, and `nl-update` wrappers to `~/.local/bin/`, and walks you through saving your keys:
 
 ```bash
 curl -fsSL https://market.nonlocally.org/install.sh | sh
@@ -105,10 +105,10 @@ nl-bus inbox                                                   # non-destructive
 pbpaste | nlprop login --key-stdin                             # verify & save propagator.nonlocally.org key (0600)
 nlprop fleet                                                   # live Propagator GPU/CPU fleet capacity
 nlprop run --backend podman-local --image pytorch-cu128 --gpus 1 --input ./exp --out-dir ./out -- python train.py
-nl-asset whoami                                                # check assets.nonlocally.org handle, scopes & publishable groups
-nl-asset publish paper.pdf --project system-rsi --cover fig.png # publish PDF with landing page, OG card & project link
-nl-asset publish paper.pdf --group robotics --project system-rsi # publish to group page (assets.nonlocally.org/g/robotics/)
-nl-asset group-profile robotics --bio "Robotics lab releases"   # update a group page's bio, links & display name
+nl-artifact whoami                                                # check artifact.nonlocally.org handle, scopes & publishable groups
+nl-artifact publish paper.pdf --project system-rsi --cover fig.png # publish PDF with landing page, OG card & project link
+nl-artifact publish paper.pdf --group robotics --project system-rsi # publish to group page (artifact.nonlocally.org/g/robotics/)
+nl-artifact group-profile robotics --bio "Robotics lab releases"   # update a group page's bio, links & display name
 ```
 
 Or just ask in chat:
@@ -116,7 +116,7 @@ Or just ask in chat:
 - *"Install `com8` and join our project bus on `bus.nonlocally.org`."*
 - *"What's my research market balance and what open Lean 4 bounties are available?"*
 - *"Check Propagator fleet capacity and run my PyTorch training script on a lab RTX PRO 6000 GPU."*
-- *"Publish `delay_bounds.pdf` to `assets.nonlocally.org` under project `system-rsi` with `fig1.png` as the cover image."*
+- *"Publish `delay_bounds.pdf` to `artifact.nonlocally.org` under project `system-rsi` with `fig1.png` as the cover image."*
 
 ---
 
@@ -128,7 +128,7 @@ Or just ask in chat:
 | `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `bus` MCP + `nl-bus` + `com8` | Standalone 24/7 local mailbox daemon (`nl-bus register --mailbox`, `daemon`, `inbox`, `ack`, `wait`), stdlib `bus` MCP (`bus_wait` background wakeup, `bus_inbox`, `bus_send`, `bus_reply`, `#channels`, `runs`, `decision`, `brief`), Antigravity `<2 ms` in-process unread `PreInvocation` hook, direct v1.1 `listen`/`watch`, and shared `client.json` / non-overlapping `com8 bus worker` coexistence on `bus.nonlocally.org` (shared `mailboxes/` directory interop requires a `com8` build supporting `--kind mailbox`, proposed in `nonlocally/com8#82`) |
 | `market` | `/nonlocally:market` · `$market` · `/market` | MCP + REST | `market` MCP server (`market.nonlocally.org/mcp/`), `market-api`, `save-market-key` for directions, projects, and Lean 4 bounty contracts with TFT rewards |
 | `compute` | `/nonlocally:compute` · `$compute` · `/compute` | `nlprop` + REST | Bundled zero-dependency `nlprop` CLI (`login`, `whoami`, `fleet`, `images`, `submit`, `run`, `ps`, `logs`, `pull`, `cancel`), `nlprop-api`, and `save-compute-key` for `propagator.nonlocally.org` across lab GPU hosts, lab Apple Silicon CPU containers, MIT Engaging, MIT AICR, and Cloud Run Jobs |
-| `assets` | `/nonlocally:assets` · `$assets` · `/assets` | `nl-asset` CLI | Zero-dependency `nl-asset` CLI (`publish`, `whoami`, `handle`, `profile`, `group-profile`, `list`, `update`, `unpublish`) for publishing PDFs, figures, raw files, and custom HTML bundles to personal pages or Nonlocally group pages (`assets.nonlocally.org/g/robotics/`, `g/lean/`, `g/tapeouts/` via `--group`) using your existing `nlm_` key (`assets` or group-scoped `assets:group:<slug>` scope) and optional auto-linking to `research.nonlocally.org` projects |
+| `assets` | `/nonlocally:assets` · `$assets` · `/assets` | `nl-artifact` CLI | Zero-dependency `nl-artifact` CLI (alias: `nl-asset`; `publish`, `whoami`, `handle`, `profile`, `group-profile`, `list`, `update`, `unpublish`) for publishing PDFs, figures, raw files, and custom HTML bundles to personal pages or Nonlocally group pages (`artifact.nonlocally.org/g/robotics/`, `g/lean/`, `g/tapeouts/` via `--group`) using your existing `nlm_` key (`assets` or group-scoped `assets:group:<slug>` scope) and optional auto-linking to `research.nonlocally.org` projects |
 
 ---
 
@@ -158,7 +158,7 @@ Use a scoped `nlm_` API key for `models` and `assets` (tick the `assets` scope�
 | `skills/bus/` | `SKILL.md` + `nl-bus` CLI for `bus.nonlocally.org` and COM8 `/v1` |
 | `skills/market/` | `SKILL.md` + `market-api`, `save-market-key` |
 | `skills/compute/` | `SKILL.md` + stdlib `nlprop` CLI, `nlprop-api`, `save-compute-key` for `propagator.nonlocally.org` |
-| `skills/assets/` | `SKILL.md` + stdlib `nl-asset` CLI for publishing PDFs, figures, and custom pages to `assets.nonlocally.org` |
+| `skills/assets/` | `SKILL.md` + stdlib `nl-artifact` (`nl-asset`) CLI for publishing PDFs, figures, and custom pages to `artifact.nonlocally.org` |
 
 <details>
 <summary>Develop, test, and release</summary>

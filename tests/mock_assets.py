@@ -30,7 +30,7 @@ REVOKED_AUTH = "Bearer nlm_ffffffffffffffffffffffffffffffff.zzzzzzzzzzzzzzzzzzzz
 NO_SCOPE_AUTH = "Bearer nlm_22222222222222222222222222222222.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 REDIRECT_AUTH = "Bearer nlm_33333333333333333333333333333333.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 ROBOTICS_ONLY_AUTH = "Bearer nlm_44444444444444444444444444444444.ccccccccccccccccccccccccccccccccccccccccccc"
-PUBLIC_BASE = "https://assets.nonlocally.org"
+PUBLIC_BASE = "https://artifact.nonlocally.org"
 RESEARCH_BASE = "https://research.nonlocally.org"
 
 PROFILE_ALLOWED_KEYS = frozenset(("handle", "display_name", "bio", "website", "github", "x"))
