@@ -431,7 +431,7 @@ verify_api_key() {
 
   if [ "$code" = "200" ]; then
     if command -v python3 >/dev/null 2>&1; then
-      summary=$(python3 -c '
+      summary=$(python3 -I -c '
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -479,7 +479,7 @@ verify_market_key() {
 
   if [ "$code" = "200" ]; then
     if command -v python3 >/dev/null 2>&1; then
-      summary=$(python3 -c '
+      summary=$(python3 -I -c '
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -533,7 +533,7 @@ verify_compute_key() {
 
   if [ "$code" = "200" ]; then
     if command -v python3 >/dev/null 2>&1; then
-      summary=$(python3 -c '
+      summary=$(python3 -I -c '
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))

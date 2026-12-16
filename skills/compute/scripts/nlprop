@@ -53,6 +53,7 @@ MAX_JOB_SPEC_JSON_BYTES = 98_304  # 96 KiB
 _CHUNK_SIZE = 65_536
 _MAX_ERROR_BODY_BYTES = 65_536
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 DATA_CLASSIFICATIONS = (
@@ -135,6 +136,7 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _SAFE_GPU_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$")
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+_NONLOCALLY_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org$")
 
 _RESERVED_ENV_EXACT: frozenset[str] = frozenset(
     (
@@ -375,6 +377,19 @@ def _read_text_if_exists(path: Path) -> str | None:
         raise CliConfigError(f"Failed to read {path}: {exc}") from exc
 
 
+def _is_trusted_central_nlm_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return scheme in ("http", "https")
+    return scheme == "https" and bool(_NONLOCALLY_HOST_RE.fullmatch(host))
+
+
 def _read_key_file_no_symlink(
     path: Path,
     label: str,
@@ -385,7 +400,7 @@ def _read_key_file_no_symlink(
         raise CliConfigError(f"Refusing to read {label} from symlinked directory: {path.parent}")
     if path.is_symlink():
         raise CliConfigError(f"Refusing to read {label} from symlink: {path}")
-    flags = os.O_RDONLY | _O_NOFOLLOW
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -480,24 +495,37 @@ def resolve_connection(
         saved_key_raw = _read_key_file_no_symlink(
             default_key_path(env), "Propagator API key", check_parent_symlink=True
         )
-        saved_key = _strip_key_ws(saved_key_raw) if saved_key_raw is not None else ""
-        if saved_key:
-            resolved_key = validate_api_key(saved_key, allow_nlprop=True)
+        if saved_key_raw is not None:
+            resolved_key = validate_api_key(saved_key_raw, allow_nlprop=True)
         elif not explicit_cfg_env and legacy_key:
             resolved_key = validate_api_key(legacy_key, allow_nlprop=True)
         else:
             central_env_key = _strip_key_ws(env.get(ENV_CENTRAL_API_KEY, ""))
-            if central_env_key:
-                resolved_key = validate_api_key(central_env_key, allow_nlprop=False)
-            else:
-                central_raw = _read_key_file_no_symlink(
-                    default_central_api_key_path(env),
-                    "central Nonlocally API key",
-                    check_parent_symlink=True,
-                )
-                central_key = _strip_key_ws(central_raw) if central_raw is not None else ""
-                if central_key:
-                    resolved_key = validate_api_key(central_key, allow_nlprop=False)
+            central_path = default_central_api_key_path(env)
+            has_central_env = bool(central_env_key)
+            has_central_file = (
+                not has_central_env
+                and (central_path.is_symlink() or central_path.exists())
+            )
+            if has_central_env or has_central_file:
+                if not _is_trusted_central_nlm_url(normalized_url):
+                    if require_auth:
+                        host = urllib.parse.urlsplit(normalized_url).hostname or normalized_url
+                        raise CliConfigError(
+                            f"Refusing to send central Nonlocally API key (nlm_) fallback to "
+                            f"non-Nonlocally host '{host}'. Provide an explicit compute credential "
+                            f"via {ENV_API_KEY} or {default_key_path(env)} (save-compute-key) for custom hosts."
+                        )
+                elif has_central_env:
+                    resolved_key = validate_api_key(central_env_key, allow_nlprop=False)
+                else:
+                    central_raw = _read_key_file_no_symlink(
+                        central_path,
+                        "central Nonlocally API key",
+                        check_parent_symlink=True,
+                    )
+                    if central_raw is not None:
+                        resolved_key = validate_api_key(central_raw, allow_nlprop=False)
 
     if resolved_key is None and require_auth:
         raise CliConfigError(

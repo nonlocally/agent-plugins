@@ -20,6 +20,7 @@ import stat
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -30,7 +31,10 @@ NLM_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 _NLM_SECRET_RE = re.compile(r"nlm_[A-Za-z0-9._-]+")
 _BNTY_SECRET_RE = re.compile(r"bnty_[A-Za-z0-9_-]+")
 _BEARER_SECRET_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_NONLOCALLY_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org$")
+_LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _MAX_KEY_FILE_BYTES = 4096
 DEFAULT_TIMEOUT = 120
 _NLM_403_HINT = (
@@ -69,8 +73,24 @@ def _api_key_path() -> str:
     return os.path.join(_config_dir(), "api-key")
 
 
+def _is_trusted_central_nlm_url(url: str) -> bool:
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return scheme in ("http", "https")
+    return scheme == "https" and bool(_NONLOCALLY_HOST_RE.fullmatch(host))
+
+
 def _read_key_file_no_symlink(path: str, label: str) -> tuple[str | None, str | None, bool]:
-    """Read a private key file safely without following symlinks.
+    """Read a private key file safely without following symlinks or blocking on FIFOs.
 
     Returns (key, error_message, file_existed).
     """
@@ -80,7 +100,7 @@ def _read_key_file_no_symlink(path: str, label: str) -> tuple[str | None, str | 
     if os.path.islink(path):
         return None, f"nonlocally market: refusing to read {label} from symlink {path}.", True
     try:
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             return None, None, False
@@ -137,7 +157,17 @@ def _load_key() -> tuple[str | None, str | None]:
         )
 
     env_api = os.environ.get("NONLOCALLY_API_KEY")
-    if env_api is not None and env_api.strip():
+    has_env_api = env_api is not None and bool(env_api.strip())
+    has_api_file = not has_env_api and (os.path.islink(api_path) or os.path.exists(api_path))
+    if has_env_api or has_api_file:
+        endpoint_url = _endpoint()
+        if not _is_trusted_central_nlm_url(endpoint_url):
+            return None, (
+                f"nonlocally market: refusing to send central Nonlocally API key (nlm_) fallback "
+                f"to non-Nonlocally host ({endpoint_url}). Set NONLOCALLY_MARKET_API_KEY or save "
+                f"a bnty_ key in {market_path} for custom hosts."
+            )
+    if has_env_api and env_api is not None:
         key = "".join(env_api.split())
         if NLM_KEY_RE.fullmatch(key):
             return key, None
