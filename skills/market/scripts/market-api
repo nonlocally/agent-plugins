@@ -17,7 +17,20 @@ usage() {
 }
 
 base="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
-file="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/market-key"
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally"
+market_file="$cfg_dir/market-key"
+api_file="$cfg_dir/api-key"
+
+BNTY_RE='^bnty_[a-z2-7]{12}_[a-z2-7]{40}$'
+NLM_RE='^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$'
+
+is_bnty() {
+  printf '%s\n' "$1" | grep -Eq "$BNTY_RE"
+}
+
+is_nlm() {
+  printf '%s\n' "$1" | grep -Eq "$NLM_RE"
+}
 
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then
   usage
@@ -41,14 +54,92 @@ case "$path" in
     ;;
 esac
 
-if [ ! -r "$file" ]; then
-  echo "market-api: no key at $file. Sign in at https://research.nonlocally.org/keys," \
-    "create a key, and save it with save-market-key." >&2
-  exit 1
+key=""
+key_kind=""
+
+env_market=$(printf '%s' "${NONLOCALLY_MARKET_API_KEY:-}" | tr -d ' \t\r\n')
+if [ -n "$env_market" ]; then
+  if is_bnty "$env_market"; then
+    key=$env_market
+    key_kind=bnty
+  elif is_nlm "$env_market"; then
+    key=$env_market
+    key_kind=nlm
+  else
+    echo "market-api: NONLOCALLY_MARKET_API_KEY does not hold a valid bnty_ or nlm_ key." >&2
+    exit 1
+  fi
 fi
-key=$(tr -d ' \t\r\n' <"$file")
-if ! printf '%s' "$key" | grep -Eq '^bnty_[a-z2-7]{12}_[a-z2-7]{40}$'; then
-  echo "market-api: $file does not hold a market key (keys start with bnty_)." >&2
+
+if [ -z "$key" ] && { [ -e "$market_file" ] || [ -L "$market_file" ]; }; then
+  if [ -L "$cfg_dir" ]; then
+    echo "market-api: refusing to read market key from symlinked directory $cfg_dir." >&2
+    exit 1
+  fi
+  if [ -L "$market_file" ]; then
+    echo "market-api: refusing to read market key from symlink $market_file." >&2
+    exit 1
+  fi
+  if [ ! -f "$market_file" ] || [ ! -r "$market_file" ]; then
+    echo "market-api: cannot read market key at $market_file." >&2
+    exit 1
+  fi
+  raw_key=$(tr -d ' \t\r\n' <"$market_file")
+  if is_bnty "$raw_key"; then
+    key=$raw_key
+    key_kind=bnty
+  else
+    case "$raw_key" in
+      nlm_*)
+        echo "market-api: $market_file holds an nlm_ key; save nlm_ keys at $api_file with save-api-key (or save a bnty_ key at $market_file)." >&2
+        ;;
+      *)
+        echo "market-api: $market_file does not hold a market key (keys start with bnty_)." >&2
+        ;;
+    esac
+    exit 1
+  fi
+fi
+
+if [ -z "$key" ]; then
+  env_api=$(printf '%s' "${NONLOCALLY_API_KEY:-}" | tr -d ' \t\r\n')
+  if [ -n "$env_api" ]; then
+    if is_nlm "$env_api"; then
+      key=$env_api
+      key_kind=nlm
+    else
+      echo "market-api: NONLOCALLY_API_KEY does not hold a valid nlm_ key (create one at https://mit.nonlocally.org/keys)." >&2
+      exit 1
+    fi
+  fi
+fi
+
+if [ -z "$key" ] && { [ -e "$api_file" ] || [ -L "$api_file" ]; }; then
+  if [ -L "$cfg_dir" ]; then
+    echo "market-api: refusing to read API key from symlinked directory $cfg_dir." >&2
+    exit 1
+  fi
+  if [ -L "$api_file" ]; then
+    echo "market-api: refusing to read API key from symlink $api_file." >&2
+    exit 1
+  fi
+  if [ ! -f "$api_file" ] || [ ! -r "$api_file" ]; then
+    echo "market-api: cannot read API key at $api_file." >&2
+    exit 1
+  fi
+  raw_key=$(tr -d ' \t\r\n' <"$api_file")
+  if is_nlm "$raw_key"; then
+    key=$raw_key
+    key_kind=nlm
+  else
+    echo "market-api: $api_file does not hold a valid nlm_ API key." \
+      "Create one with the 'market' scope at https://mit.nonlocally.org/keys and run: pbpaste | save-api-key --replace" >&2
+    exit 1
+  fi
+fi
+
+if [ -z "$key" ]; then
+  echo "market-api: no key at $market_file or $api_file. Create an nlm_ key with the 'market' scope at https://mit.nonlocally.org/keys (save with save-api-key), or sign in at https://research.nonlocally.org/keys and save a bnty_ key with save-market-key." >&2
   exit 1
 fi
 
@@ -60,8 +151,11 @@ new_uuid() {
   fi
 }
 
-set -- --silent --show-error --fail-with-body --write-out '\n' --request "$method" \
-  --user-agent "nonlocally-plugin/0.11.7" --header "Accept: application/json"
+tmp_body=$(mktemp)
+trap 'rm -f "$tmp_body"' EXIT INT TERM
+
+set -- --silent --show-error --fail-with-body --output "$tmp_body" --write-out '%{http_code}' \
+  --request "$method" --user-agent "nonlocally-plugin/0.12.0" --header "Accept: application/json"
 if [ -n "$body" ]; then
   set -- "$@" --header "Content-Type: application/json" --data-binary "$body"
 fi
@@ -72,4 +166,19 @@ if [ "$method" = POST ]; then
     "MARKET_IDEMPOTENCY_KEY=$idempotency)" >&2
 fi
 
-printf 'header = "Authorization: Bearer %s"\n' "$key" | curl --config - "$@" "$base$path"
+curl_rc=0
+http_code=$(printf 'header = "Authorization: Bearer %s"\n' "$key" | curl --config - "$@" "$base$path") || curl_rc=$?
+
+if [ -s "$tmp_body" ]; then
+  cat "$tmp_body"
+  printf '\n'
+elif [ "$curl_rc" -eq 0 ]; then
+  printf '\n'
+fi
+
+if [ "$curl_rc" -ne 0 ]; then
+  if [ "$http_code" = "403" ] && [ "$key_kind" = "nlm" ]; then
+    echo "market-api: HTTP 403 with your nlm_ API key. Enable the 'market' scope at https://mit.nonlocally.org/keys and save with: pbpaste | save-api-key --replace (or keep a bnty_ key in $market_file via save-market-key)." >&2
+  fi
+  exit "$curl_rc"
+fi

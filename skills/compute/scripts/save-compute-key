@@ -54,8 +54,8 @@ fi
 
 case "$key" in
   nlm_*)
-    echo "Error: that looks like a model API key (nlm_), not a Propagator compute key (nlprop_)." \
-      "Save model keys with save-api-key instead. Nothing was saved." >&2
+    echo "Error: that looks like a central Nonlocally API key (nlm_), not a Propagator compute key (nlprop_)." \
+      "Save nlm_ keys with save-api-key instead (enable the 'compute' scope at https://mit.nonlocally.org/keys; nlprop and nlprop-api automatically fall back to ~/.config/nonlocally/api-key). Nothing was saved." >&2
     exit 1
     ;;
   bnty_*)
@@ -65,7 +65,7 @@ case "$key" in
     ;;
   sk-*)
     echo "Error: that looks like a website key (sk-), not a Propagator compute key (nlprop_)." \
-      "Create an nlprop_ key at https://propagator.nonlocally.org. Nothing was saved." >&2
+      "Create an nlm_ key with 'compute' scope at https://mit.nonlocally.org/keys or an nlprop_ key at https://propagator.nonlocally.org. Nothing was saved." >&2
     exit 1
     ;;
 esac

@@ -23,6 +23,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 REVOKED_AUTH = "Bearer nlprop_revoked_0000000000000000"
+REVOKED_NLM_AUTH = "Bearer nlm_ffffffffffffffffffffffffffffffff.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+NO_COMPUTE_SCOPE_AUTH = "Bearer nlm_66666666666666666666666666666666.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+NO_SCOPE_AUTH = "Bearer nlm_22222222222222222222222222222222.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 CURATED_AUTH = "Bearer nlprop_curated_server_key_0001"
 
 
@@ -325,10 +328,13 @@ def make_cp_handler(state: MockState):
 
         def _check_auth(self) -> bool:
             auth = self.headers.get("Authorization", "")
-            if auth == REVOKED_AUTH:
+            if auth in (REVOKED_AUTH, REVOKED_NLM_AUTH):
                 self._send_json(401, {"code": "unauthorized", "error": "key revoked"})
                 return False
-            if not auth.startswith("Bearer nlprop_"):
+            if auth in (NO_COMPUTE_SCOPE_AUTH, NO_SCOPE_AUTH):
+                self._send_json(403, {"code": "forbidden", "error": "API key lacks the 'compute' scope"})
+                return False
+            if not (auth.startswith("Bearer nlprop_") or auth.startswith("Bearer nlm_")):
                 self._send_json(401, {"code": "unauthorized", "error": "missing or invalid bearer key"})
                 return False
             return True
@@ -550,7 +556,11 @@ def make_cp_handler(state: MockState):
                         500,
                         {
                             "code": "internal_error",
-                            "error": "upstream failed with nlprop_leaked_secret_xyz987 and Bearer eyJfakebearertoken12345",
+                            "error": (
+                                "upstream failed with nlprop_leaked_secret_xyz987, "
+                                "nlm_0123456789abcdef0123456789abcdef.SECRETTOKEN01234567890123456789012345678901, "
+                                "and Bearer eyJfakebearertoken12345"
+                            ),
                         },
                     )
                     return

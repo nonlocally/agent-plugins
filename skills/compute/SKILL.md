@@ -56,28 +56,45 @@ Never downgrade `lab_private_nda` data to `mit_low_risk_research` in order to ru
 
 ## Key Setup (Stdin Only — Never Paste Keys in Chat)
 
-Never ask the user to paste an `nlprop_...` API key into chat. Never print, echo, log, or pass a key on a command line.
+Never ask the user to paste an `nlprop_...` or `nlm_...` API key into chat. Never print, echo, log, or pass a key on a command line.
 
-1. The user signs in at https://propagator.nonlocally.org to create a self-serve `nlprop_...` key (or obtains a scoped key from a Propagator admin) and copies it to their clipboard.
-2. They save it locally from a terminal (mode `0600` at `~/.config/nonlocally/propagator-key`, or `$XDG_CONFIG_HOME/nonlocally/propagator-key`):
+Both `nlprop` and `nlprop-api` support either a central Nonlocally `nlm_` API key (with the **`compute`** scope enabled at https://mit.nonlocally.org/keys) or a dedicated Propagator `nlprop_` key. Credential lookup precedence:
 
-   ```sh
-   pbpaste | <skill base directory>/scripts/save-compute-key
-   ```
+1. `NLPROP_API_KEY` env var (`nlprop_` or `nlm_`)
+2. `NLPROP_CONFIG_PATH` / `NLPROP_CONFIG` JSON (if explicitly set)
+3. `~/.config/nonlocally/propagator-key` (or `$XDG_CONFIG_HOME/nonlocally/propagator-key`; `nlprop_` or `nlm_`)
+4. Legacy `~/.config/nlprop/config.json` (if present)
+5. `NONLOCALLY_API_KEY` env var (central `nlm_` key)
+6. `~/.config/nonlocally/api-key` (or `$XDG_CONFIG_HOME/nonlocally/api-key`; central `nlm_` key)
 
-   - Reading from a file (`<skill base directory>/scripts/save-compute-key < key.txt`) or an interactive hidden prompt (`save-compute-key`) also works.
-   - To rotate an existing key, pass `--replace`: `pbpaste | <skill base directory>/scripts/save-compute-key --replace`
-   - Verify with `nlprop whoami` (or `<skill base directory>/scripts/nlprop-api GET /v1/whoami`) without echoing the key.
+- **Recommended (single central `nlm_` key):**
+  1. Sign in at https://mit.nonlocally.org/keys, create an `nlm_` key with the **`compute`** scope enabled (alongside any models, `assets`, or `market` scopes you want), and copy it.
+  2. Save it locally from a terminal (`~/.config/nonlocally/api-key`, mode `0600`):
+     ```sh
+     pbpaste | save-api-key            # first time
+     pbpaste | save-api-key --replace  # rotate an existing key
+     ```
+  3. Verify with `nlprop whoami` (if you get `403`, enable the `compute` scope at https://mit.nonlocally.org/keys and rerun `pbpaste | save-api-key --replace`).
 
-4. Or authenticate & verify in one step using the bundled `nlprop` CLI (interactive hidden prompt or `--key-stdin` — never pass a key as a CLI argument):
+- **Dedicated Propagator `nlprop_` key:**
+  1. Sign in at https://propagator.nonlocally.org to create a self-serve `nlprop_...` key (or obtain a scoped key from a Propagator admin) and copy it to your clipboard.
+  2. Save it locally from a terminal (mode `0600` at `~/.config/nonlocally/propagator-key`, or `$XDG_CONFIG_HOME/nonlocally/propagator-key`):
 
-   ```sh
-   nlprop login --url https://propagator.nonlocally.org
-   pbpaste | nlprop login --key-stdin
-   nlprop whoami
-   ```
+     ```sh
+     pbpaste | <skill base directory>/scripts/save-compute-key
+     ```
 
-   `nlprop` reads credentials from `NLPROP_API_KEY`, `~/.config/nonlocally/propagator-key` (or `$XDG_CONFIG_HOME/nonlocally/propagator-key`), or `~/.config/nlprop/config.json`.
+     - Reading from a file (`<skill base directory>/scripts/save-compute-key < key.txt`) or an interactive hidden prompt (`save-compute-key`) also works.
+     - To rotate an existing key, pass `--replace`: `pbpaste | <skill base directory>/scripts/save-compute-key --replace`
+     - Verify with `nlprop whoami` (or `<skill base directory>/scripts/nlprop-api GET /v1/whoami`) without echoing the key.
+
+  3. Or authenticate & verify in one step using the bundled `nlprop` CLI (interactive hidden prompt or `--key-stdin` — never pass a key as a CLI argument):
+
+     ```sh
+     nlprop login --url https://propagator.nonlocally.org
+     pbpaste | nlprop login --key-stdin
+     nlprop whoami
+     ```
 
    When targeting an IAM-authenticated Cloud Run endpoint directly, export `PROP_SERVERLESS_ID_TOKEN` in the shell (never commit or print it); both `nlprop` and `nlprop-api` send it via `X-Serverless-Authorization` on same-origin control-plane requests only (never to GCS signed blob URLs).
 
@@ -152,7 +169,7 @@ nlprop cancel <job_id>
 
 ## Thin REST Fallback: `nlprop-api`
 
-For direct `/v1/*` REST calls (or shell pipelines without Python), use `<skill base directory>/scripts/nlprop-api` (or `nlprop-api` on `PATH`). It reads `~/.config/nonlocally/propagator-key` (or `$XDG_CONFIG_HOME/nonlocally/propagator-key`) and passes the `Authorization` header to `curl` via `-K -` on stdin so the key never appears in process listings (`ps`).
+For direct `/v1/*` REST calls (or shell pipelines without Python), use `<skill base directory>/scripts/nlprop-api` (or `nlprop-api` on `PATH`). It uses the same credential fallback order as `nlprop` (`NLPROP_API_KEY` > `NLPROP_CONFIG_PATH` > `~/.config/nonlocally/propagator-key` > `~/.config/nlprop/config.json` > `NONLOCALLY_API_KEY` > `~/.config/nonlocally/api-key`) and passes the `Authorization` header to `curl` via `-K -` on stdin so the key never appears in process listings (`ps`).
 
 ```sh
 nlprop-api GET /v1/whoami

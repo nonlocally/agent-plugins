@@ -9,7 +9,7 @@
 <p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, Propagator GPU/CPU compute, and <code>artifact.nonlocally.org</code> publishing.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.11.7-111827?style=flat-square" alt="Version: v0.11.7" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.12.0-111827?style=flat-square" alt="Version: v0.12.0" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
   <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute%20%7C%20assets-10B981?style=flat-square" alt="Skills: models, bus, market, compute, assets" /></a>
@@ -33,7 +33,7 @@
 
 - **Side-by-side launchers, zero subscription clobbering:** `nl-claude` and `nl-codex` isolate routing and keys strictly per launched session (`--settings` + `apiKeyHelper` for Claude Code; `-c` Responses overrides for Codex) so your personal Anthropic/OpenAI accounts stay untouched.
 - **Lean context, event-driven wakeups:** `market` and `bus` ship stdlib-only MCP servers (`bus_wait` runs cleanly in the background in Antigravity alongside a `<2 ms` in-process `PreInvocation` unread-mailbox hook), while `models`, `compute`, and `assets` ship lightweight stdlib CLI scripts (`nlprop`, `nlprop-api`, `nl-status`, `nl-ask`, `nl-artifact` / `nl-asset`) with zero third-party runtime dependencies.
-- **Private keys on disk, never in chat:** Model (`nlm_`), market (`bnty_`), and compute (`nlprop_`) keys live in `0600` files under `~/.config/nonlocally/`—never pasted into chat, CLI args, or global agent configs.
+- **One central key on disk, never in chat:** A single scoped `nlm_` API key from [`mit.nonlocally.org/keys`](https://mit.nonlocally.org/keys) stored at `~/.config/nonlocally/api-key` (`0600`) works across `models`, `assets`, `market`, and `compute` (with seamless backwards-compatible precedence for existing `bnty_` `market-key` and `nlprop_` `propagator-key` files)—never pasted into chat, CLI args, or global agent configs.
 - **One package, three clients:** Native [Agent Plugins 1.0.0](https://agent-plugins.org/specification) + Claude Code + Codex manifests validated across `claude`, `codex`, and `agy` with zero third-party runtime dependencies.
 
 ---
@@ -53,7 +53,7 @@ nl-update          # upgrade all installed clients + shims
 nl-update --check  # read-only check against latest release
 ```
 
-Useful installer flags (append via `| sh -s -- <flags>`): `--claude`, `--codex`, `--agy`, `--no-key`, `--no-api-key`, `--no-market-key`, `--no-compute-key`, `--compute-key`, `--replace-api-key`, `--replace-key`, `--replace-compute-key`, `--api-key-stdin`, `--key-stdin`, `--compute-key-stdin`, `--no-bin`, `--shims-only`.
+Useful installer flags (append via `| sh -s -- <flags>`): `--claude`, `--codex`, `--agy`, `--no-key`, `--no-api-key`, `--no-market-key`, `--market-key`, `--no-compute-key`, `--compute-key`, `--replace-api-key`, `--replace-key`, `--replace-compute-key`, `--api-key-stdin`, `--key-stdin`, `--compute-key-stdin`, `--no-bin`, `--shims-only`.
 
 <details>
 <summary>Manual install (Claude Code, Codex, Antigravity)</summary>
@@ -136,13 +136,21 @@ Or just ask in chat:
 
 All keys stay in `0600` files under `~/.config/nonlocally/` (or `$XDG_CONFIG_HOME/nonlocally/`). Never paste keys into chat.
 
+**One key hub:** Create a single scoped `nlm_` API key at [mit.nonlocally.org/keys](https://mit.nonlocally.org/keys) and tick the models and scopes you need (`models`, `assets` / `assets:group:<slug>`, `market`, `compute`; do not use the `sk-` website key). Saving it to `~/.config/nonlocally/api-key` via `pbpaste | save-api-key` (or exporting `NONLOCALLY_API_KEY`) works automatically across Models, Artifacts, Research Market, and Propagator Compute!
+
+Legacy service-specific keys (`market-key` and `propagator-key`) remain 100% supported and take precedence over `~/.config/nonlocally/api-key` when present:
+
 | Key | Path | Create At | Save Privately (macOS) |
 |---|---|---|---|
-| Model API (`nlm_...`) | `~/.config/nonlocally/api-key` | [mit.nonlocally.org/workspaces/developer](https://mit.nonlocally.org/workspaces/developer) | `mkdir -p ~/.config/nonlocally && (umask 077; pbpaste > ~/.config/nonlocally/api-key)` |
-| Research market (`bnty_...`) | `~/.config/nonlocally/market-key` | [research.nonlocally.org/keys](https://research.nonlocally.org/keys) | `mkdir -p ~/.config/nonlocally && (umask 077; pbpaste > ~/.config/nonlocally/market-key)` |
-| Propagator compute (`nlprop_...`) | `~/.config/nonlocally/propagator-key` | [propagator.nonlocally.org](https://propagator.nonlocally.org) | `pbpaste \| save-compute-key` (or `pbpaste \| nlprop login --key-stdin`) |
+| **Central Nonlocally API (`nlm_...`)** *(models, assets, market, compute)* | `~/.config/nonlocally/api-key` | [mit.nonlocally.org/keys](https://mit.nonlocally.org/keys) | `pbpaste \| save-api-key` |
+| Research market (`bnty_...`, optional override) | `~/.config/nonlocally/market-key` | [research.nonlocally.org/keys](https://research.nonlocally.org/keys) | `pbpaste \| save-market-key` |
+| Propagator compute (`nlprop_...`, optional override) | `~/.config/nonlocally/propagator-key` | [propagator.nonlocally.org](https://propagator.nonlocally.org) | `pbpaste \| save-compute-key` (or `pbpaste \| nlprop login --key-stdin`) |
 
-Use a scoped `nlm_` API key for `models` and `assets` (tick the `assets` scope—or a group-scoped `assets:group:<slug>` scope for group-only publishing—alongside your models at [mit.nonlocally.org/workspaces/developer](https://mit.nonlocally.org/workspaces/developer); do not use the `sk-` website key). You can also ask your agent *"set up my model API key"*, *"set up my market key"*, or *"set up my compute key"* to run the plugin's `save-api-key` / `save-market-key` / `save-compute-key` scripts. After saving a market key, start a new session (or run `/mcp` in Claude Code) to reconnect `market`.
+Fallback precedence:
+- **Market (`market` MCP, `market-api`, `nl-artifact` project auto-link):** `NONLOCALLY_MARKET_API_KEY` (`bnty_` or `nlm_`) > `~/.config/nonlocally/market-key` (`bnty_`) > *(in `nl-artifact`: `--key-file`)* > `NONLOCALLY_API_KEY` (`nlm_`) > `~/.config/nonlocally/api-key` (`nlm_`).
+- **Compute (`nlprop`, `nlprop-api`):** `NLPROP_API_KEY` (`nlprop_` or `nlm_`) > `NLPROP_CONFIG_PATH` / `NLPROP_CONFIG` JSON > `~/.config/nonlocally/propagator-key` (`nlprop_` or `nlm_`) > `~/.config/nlprop/config.json` > `NONLOCALLY_API_KEY` (`nlm_`) > `~/.config/nonlocally/api-key` (`nlm_`).
+
+You can also ask your agent *"set up my API key"*, *"set up my market key"*, or *"set up my compute key"* to run `save-api-key` / `save-market-key` / `save-compute-key`. After saving or updating a key used by `market`, start a new session (or run `/mcp` in Claude Code) to reconnect `market`.
 
 ---
 

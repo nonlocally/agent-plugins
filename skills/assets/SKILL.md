@@ -15,11 +15,11 @@ Publish research PDFs, figures, working notes, raw assets, and custom interactiv
 `nl-artifact` (and its `nl-asset` alias) reuses your existing central Nonlocally API key (`nlm_...`) — no separate key file is needed:
 
 1. Credential lookup order: `--key-file` > `NONLOCALLY_API_KEY` > `~/.config/nonlocally/api-key` (or `$XDG_CONFIG_HOME/nonlocally/api-key`). Symlinked key paths are refused.
-2. Choose the right scope when creating an `nlm_` key at https://mit.nonlocally.org/workspaces/developer:
+2. Choose the right scope when creating an `nlm_` key at https://mit.nonlocally.org/keys:
    - **`assets`** — full publishing to your personal page (`/<handle>/`) and every Nonlocally group you belong to.
    - **`assets:group:<slug>`** (e.g. `assets:group:robotics`, `assets:group:lean`, `assets:group:tapeouts`) — group-scoped key restricted to publishing and managing releases/profile for that group only (personal publishing is disabled; ideal for CI or shared group agents).
 3. If you do not have a key yet, or `nl-artifact` reports **403** lacking the required scope:
-   - Create an `nlm_` key with **`assets`** (or **`assets:group:<slug>`**) ticked at https://mit.nonlocally.org/workspaces/developer and copy it.
+   - Create an `nlm_` key with **`assets`** (or **`assets:group:<slug>`**) ticked at https://mit.nonlocally.org/keys and copy it.
    - Save it privately from a terminal (never paste keys into chat):
      ```sh
      pbpaste | save-api-key            # first time
@@ -141,7 +141,7 @@ nl-artifact unpublish delay-bounds --yes
 
 ## Auto-Linking with `research.nonlocally.org`
 
-When `--project <project_id>` is passed (and neither `--no-link-research` nor `--unlisted` is set), `nl-artifact publish` checks for a saved research market key at `~/.config/nonlocally/market-key` (or `NONLOCALLY_MARKET_API_KEY`). If present and permitted, it appends the published URL (personal `/<handle>/<slug>/` or group `/g/<group>/<slug>/`) to `https://research.nonlocally.org/p/<project_id>`'s links (preserving all existing project settings, skipping duplicates, and refusing to write if the project contains unknown future schema fields). After `PUT`, `nl-artifact` re-fetches the project once to verify the link landed and retries `GET -> merge -> PUT` once if a concurrent publish overwrote the link list.
+When `--project <project_id>` is passed (and neither `--no-link-research` nor `--unlisted` is set), `nl-artifact publish` resolves a research market credential in order: `NONLOCALLY_MARKET_API_KEY` > `~/.config/nonlocally/market-key` (`bnty_`) > `--key-file` > `NONLOCALLY_API_KEY` > `~/.config/nonlocally/api-key` (central `nlm_` key with the `market` scope). If present and permitted, it appends the published URL (personal `/<handle>/<slug>/` or group `/g/<group>/<slug>/`) to `https://research.nonlocally.org/p/<project_id>`'s links (preserving all existing project settings, skipping duplicates, and refusing to write if the project contains unknown future schema fields). After `PUT`, `nl-artifact` re-fetches the project once to verify the link landed and retries `GET -> merge -> PUT` once if a concurrent publish overwrote the link list.
 
 **`--unlisted` releases always skip `--project` auto-linking** (with a stderr note) so unlisted URLs are never exposed publicly on `research.nonlocally.org`.
 
@@ -151,5 +151,5 @@ If no market key is configured or you do not have edit permissions on that proje
 
 - **Confirm before publishing or unpublishing:** Published assets are publicly reachable by URL (and public on `/`, `/<handle>/`, `/g/<group>/`, and `/p/<project>/` unless `--unlisted`). Never publish NDA, private, or credential-bearing files to `artifact.nonlocally.org`.
 - **401 Unauthorized:** Key is missing, wrong type (`sk-` instead of `nlm_`), expired, or revoked. Replace via `pbpaste | save-api-key --replace`.
-- **403 Forbidden:** Either your `nlm_` key lacks the `assets` / `assets:group:<slug>` scope, a group-scoped key (`assets:group:<slug>`) was used for a personal publish or different group, or your account is not a member of the target group. Check `nl-artifact whoami` or create a properly scoped key at https://mit.nonlocally.org/workspaces/developer and run `pbpaste | save-api-key --replace`.
+- **403 Forbidden:** Either your `nlm_` key lacks the `assets` / `assets:group:<slug>` scope, a group-scoped key (`assets:group:<slug>`) was used for a personal publish or different group, or your account is not a member of the target group. Check `nl-artifact whoami` or create a properly scoped key at https://mit.nonlocally.org/keys and run `pbpaste | save-api-key --replace`.
 - **Plain HTTP refused:** `NONLOCALLY_ARTIFACT_URL` and `NONLOCALLY_ASSETS_URL` require `https://` for all non-loopback hosts (`localhost`, `127.0.0.1`, `[::1]` are allowed for local testing).

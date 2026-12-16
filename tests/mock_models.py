@@ -24,6 +24,8 @@ class _LocalServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 REVOKED_API_AUTH = "Bearer nlm_ffffffffffffffffffffffffffffffff.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+NON_INFERENCE_API_AUTH = "Bearer nlm_55555555555555555555555555555555.ddddddddddddddddddddddddddddddddddddddddddd"
+EMPTY_MODELS_API_AUTH = "Bearer nlm_77777777777777777777777777777777.fffffffffffffffffffffffffffffffffffffffffff"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -124,6 +126,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/v1/models":
+            if auth == NON_INFERENCE_API_AUTH:
+                self._send_json(403, {"error": {"message": "Inference not enabled on this credential"}})
+                return
+            if auth == EMPTY_MODELS_API_AUTH:
+                self._send_json(200, {"object": "list", "data": []})
+                return
             if not auth or not auth.startswith("Bearer nlm_"):
                 self._send_json(401, {"error": {"message": "A named inference credential is required"}})
                 return
