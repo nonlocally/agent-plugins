@@ -163,3 +163,8 @@ nlprop-api GET /v1/jobs/<job_id>
 nlprop-api GET "/v1/jobs/<job_id>/logs?after_seq=0"
 nlprop-api POST /v1/jobs/<job_id>/cancel
 ```
+
+## TCB Verification & External Validation
+
+- Propagator (`nlprop`) is the isolated execution substrate for Lean 4 kernel verification (`LEAN_CERT.json` + negative controls against Locked Foundation Bundles from `Axiomatic-AI/AxQMLib` → `Englund-Garage/axiomatic-world-model`) and out-of-kernel external physics/numerical simulators (`ngspice`, `SAX`, `Tidy3D`, `Femwell`, KLayout/DRC).
+- Untrusted agent search runs outside Layer 1 TCB; keep Layer 1 verifier images, locked bundles, and **`neo4j-shared`** isolated from direct unreviewed writes (Loophole #4) and verify non-vacuity, validity-regime intersection, and domain-completeness checklists (Loopholes #1–#3) before promoting outputs to **`neo4j-shared`**.
