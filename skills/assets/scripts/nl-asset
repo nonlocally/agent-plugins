@@ -91,6 +91,9 @@ ALLOWED_COVER_MIMES: frozenset[str] = frozenset(
     ("image/png", "image/jpeg", "image/webp")
 )
 LOOPBACK_HOSTS: frozenset[str] = frozenset(("127.0.0.1", "localhost", "::1"))
+_NONLOCALLY_HOST_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org$"
+)
 _FORBIDDEN_UPLOAD_HEADERS: frozenset[str] = frozenset(
     (
         "authorization",
@@ -141,6 +144,7 @@ _MAX_ERROR_BODY_BYTES = 65_536
 _MAX_ERROR_SCRUB_CHARS = 4096
 _DEFAULT_TIMEOUT = 60.0
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 
@@ -358,6 +362,22 @@ def _normalize_social_handle(
     return cleaned
 
 
+def _is_trusted_central_nlm_url(url: str) -> bool:
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in LOOPBACK_HOSTS:
+        return scheme in ("http", "https")
+    return scheme == "https" and bool(_NONLOCALLY_HOST_RE.fullmatch(host))
+
+
 def _read_key_file_no_symlink(
     path: Path,
     label: str,
@@ -370,7 +390,7 @@ def _read_key_file_no_symlink(
         )
     if path.is_symlink():
         raise AssetCliError(f"Refusing to read {label} from symlink: {path}")
-    flags = os.O_RDONLY | _O_NOFOLLOW
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -465,15 +485,19 @@ def load_api_key(key_file: str | None = None) -> str:
     return _validate_api_key(key, source=str(default_path))
 
 
-def load_market_key_optional(key_file: str | None = None) -> tuple[str | None, str | None]:
+def load_market_key_optional(
+    key_file: str | None = None,
+    *,
+    market_url: str | None = None,
+) -> tuple[str | None, str | None]:
     """Read optional market credential for research.nonlocally.org auto-linking. Never raises.
 
     Precedence:
       1. NONLOCALLY_MARKET_API_KEY env var (bnty_ or nlm_)
       2. ~/.config/nonlocally/market-key (bnty_)
-      3. --key-file if explicitly passed (nlm_)
-      4. NONLOCALLY_API_KEY env var (nlm_)
-      5. ~/.config/nonlocally/api-key (central nlm_ key)
+      3. --key-file if explicitly passed (nlm_; trusted Nonlocally/loopback hosts only)
+      4. NONLOCALLY_API_KEY env var (nlm_; trusted Nonlocally/loopback hosts only)
+      5. ~/.config/nonlocally/api-key (central nlm_ key; trusted Nonlocally/loopback hosts only)
     """
     env_raw = os.environ.get("NONLOCALLY_MARKET_API_KEY")
     if env_raw is not None and env_raw.strip():
@@ -497,6 +521,22 @@ def load_market_key_optional(key_file: str | None = None) -> tuple[str | None, s
             return None, f"invalid bnty_ key in {market_path}"
         return key, None
 
+    effective_market_url = (
+        market_url
+        if market_url is not None
+        else os.environ.get("NONLOCALLY_MARKET_URL", DEFAULT_MARKET_URL)
+    )
+    env_api_raw = os.environ.get("NONLOCALLY_API_KEY")
+    has_env_api = env_api_raw is not None and bool(env_api_raw.strip())
+    api_path = _default_api_key_path()
+    has_central_source = bool(key_file) or has_env_api or api_path.is_symlink() or api_path.exists()
+    if has_central_source and not _is_trusted_central_nlm_url(effective_market_url):
+        return None, (
+            f"refusing to send central Nonlocally API key (nlm_) fallback to non-Nonlocally "
+            f"market host ({effective_market_url}); set NONLOCALLY_MARKET_API_KEY or save a "
+            f"bnty_ key in {market_path} for custom hosts"
+        )
+
     if key_file:
         explicit_path = Path(key_file).expanduser()
         try:
@@ -509,14 +549,12 @@ def load_market_key_optional(key_file: str | None = None) -> tuple[str | None, s
             return None, f"invalid nlm_ key in {explicit_path}"
         return key, None
 
-    env_api_raw = os.environ.get("NONLOCALLY_API_KEY")
-    if env_api_raw is not None and env_api_raw.strip():
+    if has_env_api and env_api_raw is not None:
         key = "".join(env_api_raw.split())
         if not API_KEY_RE.fullmatch(key):
             return None, "NONLOCALLY_API_KEY is not a valid nlm_ key"
         return key, None
 
-    api_path = _default_api_key_path()
     try:
         key = _read_key_file_no_symlink(
             api_path, "API key", check_parent_symlink=True
@@ -1057,7 +1095,13 @@ def _auto_link_research_project(
     key_file: str | None = None,
 ) -> tuple[str, str | None]:
     """Attach published_url to research.nonlocally.org/p/<project_id>. Never raises."""
-    market_key, key_err = load_market_key_optional(key_file=key_file)
+    raw_market_url = os.environ.get("NONLOCALLY_MARKET_URL", DEFAULT_MARKET_URL)
+    try:
+        market_base = _normalize_base_url(raw_market_url, label="NONLOCALLY_MARKET_URL")
+    except AssetCliError as exc:
+        return "failed", str(exc)
+
+    market_key, key_err = load_market_key_optional(key_file=key_file, market_url=market_base)
     if not market_key:
         return "failed", key_err or "no market key saved"
     is_nlm = market_key.startswith("nlm_")
@@ -1070,12 +1114,6 @@ def _auto_link_research_project(
                 "(or keep a bnty_ key in market-key)"
             )
         return err
-
-    raw_market_url = os.environ.get("NONLOCALLY_MARKET_URL", DEFAULT_MARKET_URL)
-    try:
-        market_base = _normalize_base_url(raw_market_url, label="NONLOCALLY_MARKET_URL")
-    except AssetCliError as exc:
-        return "failed", str(exc)
 
     proj_url = f"{market_base}/v1/projects/{urllib.parse.quote(project_id, safe='')}"
     clean_label = " ".join(label.split())[:100] or project_id

@@ -13,6 +13,7 @@ set -eu
 BNTY_RE='^bnty_[a-z2-7]{12}_[a-z2-7]{40}$'
 NLM_RE='^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$'
 
+base="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally"
 market_file="$cfg_dir/market-key"
 api_file="$cfg_dir/api-key"
@@ -23,6 +24,53 @@ is_bnty() {
 
 is_nlm() {
   printf '%s\n' "$1" | grep -Eq "$NLM_RE"
+}
+
+is_trusted_central_nlm_url() {
+  _raw=$1
+  if [ "$(printf '%sX' "$_raw" | LC_ALL=C tr -d '[:space:][:cntrl:]')" != "${_raw}X" ]; then
+    return 1
+  fi
+  case "$_raw" in
+    https://?*)
+      _scheme=https
+      _rest=${_raw#https://}
+      ;;
+    http://?*)
+      _scheme=http
+      _rest=${_raw#http://}
+      ;;
+    *) return 1 ;;
+  esac
+  _auth=${_rest%%/*}
+  _auth=${_auth%%\?*}
+  _auth=${_auth%%#*}
+  case "$_auth" in
+    "" | *@*) return 1 ;;
+  esac
+  _auth=$(printf '%s' "$_auth" | tr '[:upper:]' '[:lower:]')
+  case "$_auth" in
+    "[::1]" | "[::1]:"*)
+      _port=${_auth#"[::1]"}
+      [ -z "$_port" ] || printf '%s\n' "${_port#:}" | grep -Eq '^[0-9]+$' || return 1
+      return 0
+      ;;
+  esac
+  case "$_auth" in
+    *:*)
+      _host=${_auth%:*}
+      _port=${_auth##*:}
+      printf '%s\n' "$_port" | grep -Eq '^[0-9]+$' || return 1
+      ;;
+    *)
+      _host=$_auth
+      ;;
+  esac
+  case "$_host" in
+    127.0.0.1 | localhost) return 0 ;;
+  esac
+  [ "$_scheme" = "https" ] || return 1
+  printf '%s\n' "$_host" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org$'
 }
 
 key=""
@@ -69,6 +117,13 @@ fi
 
 if [ -z "$key" ]; then
   env_api=$(printf '%s' "${NONLOCALLY_API_KEY:-}" | tr -d ' \t\r\n')
+  if [ -n "$env_api" ] || [ -e "$api_file" ] || [ -L "$api_file" ]; then
+    if ! is_trusted_central_nlm_url "$base"; then
+      echo "nonlocally market: refusing to send central Nonlocally API key (nlm_) fallback to non-Nonlocally host ($base)." \
+        "Set NONLOCALLY_MARKET_API_KEY or save a bnty_ key in $market_file for custom hosts." >&2
+      exit 1
+    fi
+  fi
   if [ -n "$env_api" ]; then
     if is_nlm "$env_api"; then
       key=$env_api

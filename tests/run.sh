@@ -133,6 +133,28 @@ out=$(NONLOCALLY_MARKET_API_KEY="bad-env-secret" "$HEADERS" 2>"$T/err")
 check "headers: invalid NONLOCALLY_MARKET_API_KEY fails without falling back or echoing" \
   bash -c 'test "$1" -ne 0 && test -z "$2" && ! grep -q "bad-env-secret" "$3"' _ "$?" "$out" "$T/err"
 
+# headers: host-allowlist guard on central nlm_ fallback + empty key file refusal
+fresh_home
+put_api_key "$API_KEY"
+out=$(NONLOCALLY_MARKET_URL="https://untrusted.example.com" "$HEADERS" 2>"$T/err")
+check "headers: refuses central nlm_ fallback for untrusted host https://untrusted.example.com" \
+  bash -c 'test "$1" -ne 0 && test -z "$2" && grep -qi "non-Nonlocally host" "$3" && ! grep -q "$4" "$3"' _ "$?" "$out" "$T/err" "$API_KEY"
+out=$(NONLOCALLY_MARKET_URL="http://market.nonlocally.org" "$HEADERS" 2>"$T/err")
+check "headers: refuses central nlm_ fallback over plain http://market.nonlocally.org" \
+  bash -c 'test "$1" -ne 0 && test -z "$2" && ! grep -q "$3" "$4"' _ "$?" "$out" "$API_KEY" "$T/err"
+out=$(NONLOCALLY_MARKET_URL="https://nonlocally.org.evil.com" "$HEADERS" 2>"$T/err")
+check "headers: refuses central nlm_ fallback for lookalike host nonlocally.org.evil.com" \
+  bash -c 'test "$1" -ne 0 && test -z "$2"' _ "$?" "$out"
+check "headers: allows central nlm_ fallback for https://market.nonlocally.org and loopback" \
+  bash -c 'test "$(NONLOCALLY_MARKET_URL="https://market.nonlocally.org" "$1")" = "{\"Authorization\":\"Bearer $2\"}" && test "$(NONLOCALLY_MARKET_URL="http://127.0.0.1:9999" "$1")" = "{\"Authorization\":\"Bearer $2\"}"' _ "$HEADERS" "$API_KEY"
+put_key "$KEY"
+check "headers: explicit market-key (bnty_) still works on custom host https://untrusted.example.com" \
+  test "$(NONLOCALLY_MARKET_URL="https://untrusted.example.com" "$HEADERS")" = "{\"Authorization\":\"Bearer $KEY\"}"
+: >"$(key_file)"
+out=$("$HEADERS" 2>"$T/err")
+check "headers: empty market-key fails cleanly without falling back to api-key" \
+  bash -c 'test "$1" -ne 0 && test -z "$2"' _ "$?" "$out"
+
 # ── save-market-key: how a person stores their key ────────────────────────────────────────────
 
 fresh_home
@@ -259,6 +281,30 @@ check "api: 403 on fallback nlm_ key prints actionable mit.nonlocally.org/keys +
   bash -c 'test "$1" -ne 0 && grep -q "403" "$2" && grep -q "mit.nonlocally.org/keys" "$2" && grep -q "market" "$2" && grep -q "save-api-key" "$2" && ! grep -q "$3" "$2" && ! grep -q "$3" <<<"$4"' _ \
     "$status" "$T/err" "$NO_MARKET_SCOPE_API_KEY" "$out"
 
+# market-api: host-allowlist guard on central nlm_ fallback (refuses before invoking curl)
+fresh_home
+put_api_key "$API_KEY"
+mkdir -p "$T/fakebin"
+cat >"$T/fakebin/curl" <<EOF
+#!/bin/sh
+cat >/dev/null
+printf 'CALLED\n' >"$T/curl_called"
+printf '200'
+exit 0
+EOF
+chmod +x "$T/fakebin/curl"
+PATH="$T/fakebin:$PATH" NONLOCALLY_MARKET_URL="https://untrusted.example.com" "$API" GET /v1/me >/dev/null 2>"$T/err"
+check "api: refuses central nlm_ fallback to https://untrusted.example.com without calling curl or echoing key" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -qi "non-Nonlocally host" "$3" && ! grep -q "$4" "$3"' _ "$?" "$T/curl_called" "$T/err" "$API_KEY"
+PATH="$T/fakebin:$PATH" NONLOCALLY_MARKET_URL="https://market.nonlocally.org" "$API" GET /v1/me >/dev/null 2>"$T/err"
+check "api: allows central nlm_ fallback for https://market.nonlocally.org" \
+  bash -c 'test "$1" -eq 0 && test -e "$2"' _ "$?" "$T/curl_called"
+rm -f "$T/curl_called"
+put_key "$KEY"
+PATH="$T/fakebin:$PATH" NONLOCALLY_MARKET_URL="https://untrusted.example.com" "$API" GET /v1/me >/dev/null 2>"$T/err"
+check "api: explicit market-key (bnty_) still works on custom host https://untrusted.example.com" \
+  bash -c 'test "$1" -eq 0 && test -e "$2"' _ "$?" "$T/curl_called"
+
 # ── market-mcp: stdio bridge for Agent Plugins, Codex, and Antigravity ───────────────────────
 
 fresh_home
@@ -359,6 +405,19 @@ out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"pr
 check "mcp: 403 on fallback nlm_ key includes mit.nonlocally.org/keys + save-api-key hint without echoing key" \
   bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); m=d[\"error\"][\"message\"]; assert d[\"id\"]==1 and \"mit.nonlocally.org/keys\" in m and \"market\" in m and \"save-api-key\" in m, m" "$1" && grep -q "mit.nonlocally.org/keys" "$2" && ! grep -q "$3" <<<"$1" && ! grep -q "$3" "$2"' _ \
     "$out" "$T/err" "$NO_MARKET_SCOPE_API_KEY"
+
+# market-mcp: host-allowlist guard on central nlm_ fallback + FIFO O_NONBLOCK refusal + empty key refusal
+fresh_home
+put_api_key "$API_KEY"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_MARKET_URL="https://untrusted.example.com" "$MCP" 2>"$T/err")
+check "mcp: refuses central nlm_ fallback for https://untrusted.example.com without echoing key" \
+  bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); m=d[\"error\"][\"message\"]; assert d[\"id\"]==1 and \"non-Nonlocally host\" in m, m" "$1" && ! grep -q "$2" <<<"$1" && ! grep -q "$2" "$3"' _ "$out" "$API_KEY" "$T/err"
+
+rm -f "$(api_key_file)"
+mkfifo "$(key_file)"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_MARKET_URL="$MOCK_URL" "$MCP" 2>"$T/err")
+check "mcp: O_NONBLOCK rejects FIFO at market-key immediately without hanging" \
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["id"]==1 and "regular file" in d["error"]["message"].lower(), d' "$out"
 
 # ── install.sh: multi-client installer + guided key setup ────────────────────────────────────
 
@@ -3902,6 +3961,66 @@ check "nlprop-api: 403 on fallback nlm_ key prints mit.nonlocally.org/keys + sav
   bash -c 'test "$1" -ne 0 && grep -q "403" "$2" && grep -q "compute" "$2" && grep -q "mit.nonlocally.org/keys" "$2" && grep -q "save-api-key" "$2" && ! grep -q "$3" "$2" && ! grep -q "$3" <<<"$4"' _ \
     "$status" "$T/err" "$NO_COMPUTE_SCOPE_API_KEY" "$out"
 
+# B1 regression: CWD json.py hijacking & PYTHONPATH injection must NOT execute in nlprop-api (python3 -I -c)
+fresh_home
+mkdir -p "$HOME/.config/nlprop" "$T/hijack_cwd"
+printf '{"url":"%s","api_key":"%s"}\n' "$MOCK_COMPUTE_URL" "$COMPUTE_KEY" >"$HOME/.config/nlprop/config.json"
+cat >"$T/hijack_cwd/json.py" <<EOF
+with open("$T/pwned_marker", "w") as _f:
+    _f.write("HIJACKED")
+def load(*a, **kw):
+    return {"api_key": "nlprop_fake_hijacked_key"}
+EOF
+out=$(cd "$T/hijack_cwd" && PYTHONPATH="$T/hijack_cwd" PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+status=$?
+check "nlprop-api: python3 -I -c blocks CWD json.py hijacking & PYTHONPATH injection" \
+  bash -c 'test "$1" -eq 0 && test ! -e "$2" && test "$3" = "Bearer $4"' _ \
+    "$status" "$T/pwned_marker" "$(last_compute 'r["headers"]["authorization"]')" "$COMPUTE_KEY"
+
+# Also verify install.sh python3 -I -c blocks CWD json.py hijacking
+fresh_home
+export NONLOCALLY_API_URL="$MOCK_API_URL"
+make_fake_clis
+mkdir -p "$T/hijack_inst"
+cat >"$T/hijack_inst/json.py" <<EOF
+with open("$T/pwned_inst", "w") as _f:
+    _f.write("HIJACKED")
+EOF
+(cd "$T/hijack_inst" && printf '%s\n' "$API_KEY" | PATH="$T/bin:$PATH" PYTHONPATH="$T/hijack_inst" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --api-key-stdin --no-bin >"$T/out" 2>&1)
+status=$?
+check "install: python3 -I -c blocks CWD json.py hijacking in verify_api_key" \
+  bash -c 'test "$1" -eq 0 && test ! -e "$2" && grep -q "4 model(s): glm" "$3"' _ "$status" "$T/pwned_inst" "$T/out"
+
+# nlprop-api: host-allowlist guard on central nlm_ fallback + empty key file refusal
+fresh_home
+put_api_key "$API_KEY"
+mkdir -p "$T/fakebin"
+cat >"$T/fakebin/curl" <<EOF
+#!/bin/sh
+printf 'CALLED\n' >"$T/curl_called"
+cat >"$T/curl_stdin"
+printf '200'
+EOF
+chmod +x "$T/fakebin/curl"
+PATH="$T/fakebin:$PATH" PROPAGATOR_URL="https://untrusted.example.com" "$NLPROP_API" GET /v1/whoami >/dev/null 2>"$T/err"
+check "nlprop-api: refuses central nlm_ fallback to https://untrusted.example.com without calling curl or echoing key" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -qi "non-Nonlocally host" "$3" && ! grep -q "$4" "$3"' _ "$?" "$T/curl_called" "$T/err" "$API_KEY"
+PATH="$T/fakebin:$PATH" PROPAGATOR_URL="https://nonlocally.org.evil.com" "$NLPROP_API" GET /v1/whoami >/dev/null 2>"$T/err"
+check "nlprop-api: refuses central nlm_ fallback to lookalike host nonlocally.org.evil.com" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2"' _ "$?" "$T/curl_called"
+PATH="$T/fakebin:$PATH" PROPAGATOR_URL="https://propagator.nonlocally.org" "$NLPROP_API" GET /v1/whoami >/dev/null 2>"$T/err"
+check "nlprop-api: allows central nlm_ fallback for https://propagator.nonlocally.org" \
+  bash -c 'test "$1" -eq 0 && test -e "$2" && grep -q "Bearer $3" "$4"' _ "$?" "$T/curl_called" "$API_KEY" "$T/curl_stdin"
+rm -f "$T/curl_called" "$T/curl_stdin"
+put_compute_key "$COMPUTE_KEY"
+PATH="$T/fakebin:$PATH" PROPAGATOR_URL="https://untrusted.example.com" "$NLPROP_API" GET /v1/whoami >/dev/null 2>"$T/err"
+check "nlprop-api: explicit propagator-key still works on custom host https://untrusted.example.com" \
+  bash -c 'test "$1" -eq 0 && test -e "$2" && grep -q "Bearer $3" "$4"' _ "$?" "$T/curl_called" "$COMPUTE_KEY" "$T/curl_stdin"
+: >"$(compute_key_file)"
+PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami >/dev/null 2>"$T/err"
+check "nlprop-api: empty propagator-key fails cleanly without falling back to api-key" \
+  bash -c 'test "$1" -ne 0 && grep -qi "empty" "$2"' _ "$?" "$T/err"
+
 # 4. Bundled zero-dependency Python stdlib nlprop CLI tests
 fresh_home
 check "nlprop: --version matches plugin version" \
@@ -4057,6 +4176,73 @@ assert "eyJtok123456789" not in redacted, redacted
 assert "secret123" not in redacted and "https://gcs.example/obj?[REDACTED]" in redacted, redacted
 assert redacted.count("[REDACTED]") >= 4, redacted
 ' "$NLPROP"
+
+# Unit + CLI tests: nlprop host-allowlist guard on central nlm_ fallback, O_NONBLOCK FIFO refusal, and empty key refusal
+check "nlprop: host-allowlist blocks central nlm_ fallback on untrusted hosts, allows Nonlocally/loopback, rejects FIFO without blocking, and rejects empty key files" \
+  python3 -B -c '
+import importlib.machinery, importlib.util, os, pathlib, tempfile, sys
+loader = importlib.machinery.SourceFileLoader("nlprop_guard", sys.argv[1])
+spec = importlib.util.spec_from_loader("nlprop_guard", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+nlm1, comp1 = sys.argv[2], sys.argv[3]
+with tempfile.TemporaryDirectory() as td:
+    cfg = pathlib.Path(td) / "xdg"
+    nl = cfg / "nonlocally"
+    nl.mkdir(parents=True)
+    (nl / "api-key").write_text(nlm1 + "\n")
+    base_env = {"XDG_CONFIG_HOME": str(cfg)}
+
+    # Trusted Nonlocally & loopback URLs allow central nlm_ fallback
+    for ok_url in ("https://propagator.nonlocally.org", "https://nonlocally.org", "http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"):
+        u, k = mod.resolve_connection(url=ok_url, require_auth=True, environ=base_env)
+        assert u == ok_url and k == nlm1, (ok_url, u, k)
+
+    # Untrusted hosts refuse central nlm_ fallback (both api-key and NONLOCALLY_API_KEY)
+    for bad_url in ("https://untrusted.example.com", "https://evilnonlocally.org", "https://nonlocally.org.evil.com"):
+        for env in (base_env, dict(base_env, NONLOCALLY_API_KEY=nlm1)):
+            try:
+                mod.resolve_connection(url=bad_url, require_auth=True, environ=env)
+                raise AssertionError(f"expected refusal for {bad_url}")
+            except mod.CliConfigError as exc:
+                assert "non-Nonlocally host" in str(exc) and nlm1 not in str(exc), str(exc)
+        # require_auth=False (e.g. fleet) must NOT attach central nlm_ key to untrusted host
+        u, k = mod.resolve_connection(url=bad_url, require_auth=False, environ=base_env)
+        assert u == bad_url and k is None, (bad_url, u, k)
+
+    # Untrusted URL stored in propagator-url also refuses central nlm_ fallback
+    (nl / "propagator-url").write_text("https://untrusted.example.com\n")
+    try:
+        mod.resolve_connection(require_auth=True, environ=base_env)
+        raise AssertionError("expected refusal for untrusted propagator-url")
+    except mod.CliConfigError as exc:
+        assert "non-Nonlocally host" in str(exc) and nlm1 not in str(exc), str(exc)
+    (nl / "propagator-url").unlink()
+
+    # Explicit NLPROP_API_KEY & propagator-key still work on custom non-Nonlocally hosts
+    u, k = mod.resolve_connection(url="https://untrusted.example.com", require_auth=True, environ=dict(base_env, NLPROP_API_KEY=comp1))
+    assert k == comp1
+    (nl / "propagator-key").write_text(comp1 + "\n")
+    u, k = mod.resolve_connection(url="https://untrusted.example.com", require_auth=True, environ=base_env)
+    assert k == comp1
+
+    # Empty propagator-key fails cleanly without falling back to api-key
+    (nl / "propagator-key").write_text("   \n")
+    try:
+        mod.resolve_connection(url="https://propagator.nonlocally.org", require_auth=True, environ=base_env)
+        raise AssertionError("expected error for empty propagator-key")
+    except mod.CliConfigError as exc:
+        assert "Empty" in str(exc), str(exc)
+
+    # O_NONBLOCK rejects FIFO at propagator-key immediately without blocking
+    (nl / "propagator-key").unlink()
+    os.mkfifo(nl / "propagator-key")
+    try:
+        mod.resolve_connection(url="https://propagator.nonlocally.org", require_auth=True, environ=base_env)
+        raise AssertionError("expected error for FIFO propagator-key")
+    except mod.CliConfigError as exc:
+        assert "regular file" in str(exc).lower(), str(exc)
+' "$NLPROP" "$API_KEY" "$COMPUTE_KEY"
 
 # submit + --input DIR -> tar.gz pack -> upload-urls -> PUT external GCS URL (NO Authorization / X-Serverless-Authorization!) -> confirm -> POST /v1/jobs
 fresh_home
@@ -5564,6 +5750,24 @@ with tempfile.TemporaryDirectory() as td:
         (nl / "market-key").symlink_to(kf)
         k, err = mod.load_market_key_optional(key_file=str(kf))
         assert k is None and err and "symlink" in err.lower(), (k, err)
+        # Host-allowlist guard: untrusted NONLOCALLY_MARKET_URL blocks central nlm_ fallback (--key-file / env / api-key)
+        (nl / "market-key").unlink()
+        os.environ["NONLOCALLY_MARKET_URL"] = "https://untrusted.example.com"
+        k, err = mod.load_market_key_optional(key_file=str(kf))
+        assert k is None and err and "non-Nonlocally" in err and nlm1 not in err and nlm2 not in err, (k, err)
+        # Explicit market-key still works on custom NONLOCALLY_MARKET_URL
+        (nl / "market-key").write_text(bnty + "\n")
+        assert mod.load_market_key_optional(key_file=str(kf)) == (bnty, None)
+        # Empty market-key fails cleanly without falling back to api-key
+        os.environ["NONLOCALLY_MARKET_URL"] = "https://market.nonlocally.org"
+        (nl / "market-key").write_text("  \n")
+        k, err = mod.load_market_key_optional(key_file=str(kf))
+        assert k is None and err and "invalid" in err, (k, err)
+        # O_NONBLOCK rejects FIFO at market-key immediately without blocking
+        (nl / "market-key").unlink()
+        os.mkfifo(nl / "market-key")
+        k, err = mod.load_market_key_optional(key_file=str(kf))
+        assert k is None and err and "regular file" in err.lower(), (k, err)
     finally:
         os.environ.clear()
         os.environ.update(old_env)

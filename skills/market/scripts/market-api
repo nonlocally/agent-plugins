@@ -32,6 +32,53 @@ is_nlm() {
   printf '%s\n' "$1" | grep -Eq "$NLM_RE"
 }
 
+is_trusted_central_nlm_url() {
+  _raw=$1
+  if [ "$(printf '%sX' "$_raw" | LC_ALL=C tr -d '[:space:][:cntrl:]')" != "${_raw}X" ]; then
+    return 1
+  fi
+  case "$_raw" in
+    https://?*)
+      _scheme=https
+      _rest=${_raw#https://}
+      ;;
+    http://?*)
+      _scheme=http
+      _rest=${_raw#http://}
+      ;;
+    *) return 1 ;;
+  esac
+  _auth=${_rest%%/*}
+  _auth=${_auth%%\?*}
+  _auth=${_auth%%#*}
+  case "$_auth" in
+    "" | *@*) return 1 ;;
+  esac
+  _auth=$(printf '%s' "$_auth" | tr '[:upper:]' '[:lower:]')
+  case "$_auth" in
+    "[::1]" | "[::1]:"*)
+      _port=${_auth#"[::1]"}
+      [ -z "$_port" ] || printf '%s\n' "${_port#:}" | grep -Eq '^[0-9]+$' || return 1
+      return 0
+      ;;
+  esac
+  case "$_auth" in
+    *:*)
+      _host=${_auth%:*}
+      _port=${_auth##*:}
+      printf '%s\n' "$_port" | grep -Eq '^[0-9]+$' || return 1
+      ;;
+    *)
+      _host=$_auth
+      ;;
+  esac
+  case "$_host" in
+    127.0.0.1 | localhost) return 0 ;;
+  esac
+  [ "$_scheme" = "https" ] || return 1
+  printf '%s\n' "$_host" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org$'
+}
+
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then
   usage
   exit 2
@@ -103,6 +150,13 @@ fi
 
 if [ -z "$key" ]; then
   env_api=$(printf '%s' "${NONLOCALLY_API_KEY:-}" | tr -d ' \t\r\n')
+  if [ -n "$env_api" ] || [ -e "$api_file" ] || [ -L "$api_file" ]; then
+    if ! is_trusted_central_nlm_url "$base"; then
+      echo "market-api: refusing to send central Nonlocally API key (nlm_) fallback to non-Nonlocally host ($base)." \
+        "Set NONLOCALLY_MARKET_API_KEY or save a bnty_ key in $market_file for custom hosts." >&2
+      exit 1
+    fi
+  fi
   if [ -n "$env_api" ]; then
     if is_nlm "$env_api"; then
       key=$env_api
@@ -147,7 +201,7 @@ new_uuid() {
   if command -v uuidgen >/dev/null 2>&1; then
     uuidgen | tr '[:upper:]' '[:lower:]'
   else
-    python3 -c 'import uuid; print(uuid.uuid4())'
+    python3 -I -c 'import uuid; print(uuid.uuid4())'
   fi
 }
 

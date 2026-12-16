@@ -110,13 +110,44 @@ is_nlm() {
   printf '%s\n' "$1" | grep -Eq "$NLM_RE"
 }
 
+is_trusted_central_nlm_target() {
+  _scheme=$1
+  _auth=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+  case "$_auth" in
+    "[::1]" | "[::1]:"*)
+      _port=${_auth#"[::1]"}
+      [ -z "$_port" ] || printf '%s\n' "${_port#:}" | grep -Eq '^[0-9]+$' || return 1
+      [ "$_scheme" = "http" ] || [ "$_scheme" = "https" ]
+      return $?
+      ;;
+  esac
+  case "$_auth" in
+    *:*)
+      _host=${_auth%:*}
+      _port=${_auth##*:}
+      printf '%s\n' "$_port" | grep -Eq '^[0-9]+$' || return 1
+      ;;
+    *)
+      _host=$_auth
+      ;;
+  esac
+  case "$_host" in
+    127.0.0.1 | localhost)
+      [ "$_scheme" = "http" ] || [ "$_scheme" = "https" ]
+      return $?
+      ;;
+  esac
+  [ "$_scheme" = "https" ] || return 1
+  printf '%s\n' "$_host" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org$'
+}
+
 read_json_api_key() {
   cfg_path=$1
   if ! command -v python3 >/dev/null 2>&1; then
     echo "nlprop-api: python3 is required to read JSON config at $cfg_path." >&2
     exit 1
   fi
-  python3 -c '
+  python3 -I -c '
 import json, sys
 path = sys.argv[1]
 try:
@@ -198,17 +229,19 @@ if [ -z "$key" ] && { [ -e "$prop_file" ] || [ -L "$prop_file" ]; }; then
     exit 1
   fi
   raw_key=$(strip_ws "$(cat "$prop_file")")
-  if [ -n "$raw_key" ]; then
-    if is_nlprop "$raw_key"; then
-      key=$raw_key
-      key_kind=nlprop
-    elif is_nlm "$raw_key"; then
-      key=$raw_key
-      key_kind=nlm
-    else
-      echo "nlprop-api: $prop_file does not hold a valid nlprop_ or nlm_ API key." >&2
-      exit 1
-    fi
+  if [ -z "$raw_key" ]; then
+    echo "nlprop-api: $prop_file is empty." >&2
+    exit 1
+  fi
+  if is_nlprop "$raw_key"; then
+    key=$raw_key
+    key_kind=nlprop
+  elif is_nlm "$raw_key"; then
+    key=$raw_key
+    key_kind=nlm
+  else
+    echo "nlprop-api: $prop_file does not hold a valid nlprop_ or nlm_ API key." >&2
+    exit 1
   fi
 fi
 
@@ -229,9 +262,16 @@ if [ -z "$key" ] && [ -z "$explicit_cfg" ] && [ -r "$legacy_cfg_file" ]; then
   fi
 fi
 
-# 5. NONLOCALLY_API_KEY env var (central nlm_ key)
+# 5. NONLOCALLY_API_KEY env var (central nlm_ key; trusted Nonlocally/loopback hosts only)
 if [ -z "$key" ]; then
   env_api=$(strip_ws "${NONLOCALLY_API_KEY:-}")
+  if [ -n "$env_api" ] || [ -e "$api_file" ] || [ -L "$api_file" ]; then
+    if ! is_trusted_central_nlm_target "$base_scheme" "$base_authority"; then
+      echo "nlprop-api: refusing to send central Nonlocally API key (nlm_) fallback to non-Nonlocally host '$base_authority'." \
+        "Set NLPROP_API_KEY or save an explicit key in $prop_file for custom hosts." >&2
+      exit 1
+    fi
+  fi
   if [ -n "$env_api" ]; then
     if is_nlm "$env_api"; then
       key=$env_api
@@ -258,14 +298,16 @@ if [ -z "$key" ] && { [ -e "$api_file" ] || [ -L "$api_file" ]; }; then
     exit 1
   fi
   raw_key=$(strip_ws "$(cat "$api_file")")
-  if [ -n "$raw_key" ]; then
-    if is_nlm "$raw_key"; then
-      key=$raw_key
-      key_kind=nlm
-    else
-      echo "nlprop-api: $api_file does not hold a valid nlm_ API key (create one with 'compute' scope at https://mit.nonlocally.org/keys and run: pbpaste | save-api-key --replace)." >&2
-      exit 1
-    fi
+  if [ -z "$raw_key" ]; then
+    echo "nlprop-api: $api_file is empty." >&2
+    exit 1
+  fi
+  if is_nlm "$raw_key"; then
+    key=$raw_key
+    key_kind=nlm
+  else
+    echo "nlprop-api: $api_file does not hold a valid nlm_ API key (create one with 'compute' scope at https://mit.nonlocally.org/keys and run: pbpaste | save-api-key --replace)." >&2
+    exit 1
   fi
 fi
 
