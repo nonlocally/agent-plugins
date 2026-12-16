@@ -149,7 +149,7 @@ def _load_key() -> str:
     except OSError:
         sys.stderr.write(
             f"nl-codex: no model API key at {path}. Create an nlm_ key at "
-            "https://mit.nonlocally.org/workspaces/developer and save it with save-api-key.\n"
+            "https://mit.nonlocally.org/keys and save it with save-api-key.\n"
         )
         raise SystemExit(1)
     key = "".join(raw.split())
