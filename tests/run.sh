@@ -31,6 +31,9 @@ REVOKED_API_KEY="nlm_ffffffffffffffffffffffffffffffff.zzzzzzzzzzzzzzzzzzzzzzzzzz
 NO_SCOPE_API_KEY="nlm_22222222222222222222222222222222.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 REDIRECT_API_KEY="nlm_33333333333333333333333333333333.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 ROBOTICS_ONLY_API_KEY="nlm_44444444444444444444444444444444.ccccccccccccccccccccccccccccccccccccccccccc"
+NO_MARKET_SCOPE_API_KEY="nlm_55555555555555555555555555555555.ddddddddddddddddddddddddddddddddddddddddddd"
+NO_COMPUTE_SCOPE_API_KEY="nlm_66666666666666666666666666666666.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+EMPTY_MODELS_API_KEY="nlm_77777777777777777777777777777777.fffffffffffffffffffffffffffffffffffffffffff"
 COMPUTE_KEY="nlprop_test_valid_key_0123456789abcdef"
 COMPUTE_KEY_2="nlprop_rotated_key_fedcba9876543210"
 REVOKED_COMPUTE_KEY="nlprop_revoked_0000000000000000"
@@ -54,7 +57,7 @@ fresh_home() {
   T=$(mktemp -d)
   export HOME="$T/home"
   mkdir -p "$HOME"
-  unset CI XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID PROPAGATOR_URL NLPROP_URL NLPROP_API_KEY NLPROP_CONFIG_PATH PROP_SERVERLESS_ID_TOKEN PROP_CURATED_IMAGES_JSON NONLOCALLY_UPDATE_URL NONLOCALLY_NO_UPDATE_CHECK NONLOCALLY_PLUGIN_DIR HOMEBREW_PREFIX NONLOCALLY_ARTIFACT_URL NONLOCALLY_ASSETS_URL NONLOCALLY_API_KEY NONLOCALLY_MARKET_API_KEY
+  unset CI XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME COMM_STATE COMMUNICATE_STATE_DIR NONLOCALLY_BUS_URL CLAUDE_CODE_MESSAGING_SOCKET CODEX_THREAD_ID PROPAGATOR_URL NLPROP_URL NLPROP_API_KEY NLPROP_CONFIG_PATH NLPROP_CONFIG PROP_SERVERLESS_ID_TOKEN PROP_CURATED_IMAGES_JSON NONLOCALLY_UPDATE_URL NONLOCALLY_NO_UPDATE_CHECK NONLOCALLY_PLUGIN_DIR HOMEBREW_PREFIX NONLOCALLY_ARTIFACT_URL NONLOCALLY_ASSETS_URL NONLOCALLY_API_KEY NONLOCALLY_MARKET_API_KEY
 }
 
 mode() { # permission bits, GNU stat first (BSD stat -f means something else on Linux)
@@ -113,6 +116,22 @@ export XDG_CONFIG_HOME="$T/xdg"
 put_key "$KEY"
 check "headers: honours XDG_CONFIG_HOME" test "$("$HEADERS")" = "{\"Authorization\":\"Bearer $KEY\"}"
 unset XDG_CONFIG_HOME
+
+# headers: central nlm_ fallback & precedence
+fresh_home
+put_api_key "$API_KEY"
+check "headers: falls back to ~/.config/nonlocally/api-key (nlm_) when market-key is absent" \
+  test "$("$HEADERS")" = "{\"Authorization\":\"Bearer $API_KEY\"}"
+check "headers: NONLOCALLY_API_KEY overrides api-key" \
+  test "$(NONLOCALLY_API_KEY="$API_KEY_2" "$HEADERS")" = "{\"Authorization\":\"Bearer $API_KEY_2\"}"
+put_key "$KEY"
+check "headers: market-key (bnty_) takes precedence over NONLOCALLY_API_KEY and api-key" \
+  test "$(NONLOCALLY_API_KEY="$API_KEY_2" "$HEADERS")" = "{\"Authorization\":\"Bearer $KEY\"}"
+check "headers: NONLOCALLY_MARKET_API_KEY (nlm_) takes precedence over market-key" \
+  test "$(NONLOCALLY_MARKET_API_KEY="$API_KEY_2" "$HEADERS")" = "{\"Authorization\":\"Bearer $API_KEY_2\"}"
+out=$(NONLOCALLY_MARKET_API_KEY="bad-env-secret" "$HEADERS" 2>"$T/err")
+check "headers: invalid NONLOCALLY_MARKET_API_KEY fails without falling back or echoing" \
+  bash -c 'test "$1" -ne 0 && test -z "$2" && ! grep -q "bad-env-secret" "$3"' _ "$?" "$out" "$T/err"
 
 # ── save-market-key: how a person stores their key ────────────────────────────────────────────
 
@@ -197,10 +216,50 @@ check "api: never prints the key" bash -c "! grep -q '$KEY' <<<'$out'"
 "$API" GET me >/dev/null 2>&1
 check "api: refuses a path that is not under /v1/" test $? -ne 0
 
-# ── market-mcp: stdio bridge for Agent Plugins, Codex, and Antigravity ───────────────────────
-
 MOCK_URL="$NONLOCALLY_MARKET_URL"
 MOCK_LOG="$T/log"
+last_mkt() { tail -1 "$MOCK_LOG" | python3 -c "import json,sys; r=json.load(sys.stdin); print($1)"; }
+
+# market-api: central nlm_ fallback, full precedence, and 403 market-scope hint
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+put_api_key "$API_KEY"
+out=$("$API" GET /v1/me 2>"$T/err")
+check "api: falls back to ~/.config/nonlocally/api-key (nlm_) when market-key is absent" \
+  bash -c 'test "$(python3 -c "import json,sys; print(json.loads(sys.argv[1])[\"handle\"])" "$1")" = ada && test "$2" = "Bearer $3" && ! grep -q "$3" "$4"' _ \
+    "$out" "$(last_mkt 'r["headers"]["authorization"]')" "$API_KEY" "$T/err"
+
+out=$(NONLOCALLY_API_KEY="$API_KEY_2" "$API" GET /v1/me 2>"$T/err")
+check "api: NONLOCALLY_API_KEY overrides api-key when market-key is absent" \
+  test "$(last_mkt 'r["headers"]["authorization"]')" = "Bearer $API_KEY_2"
+
+put_key "$KEY"
+out=$(NONLOCALLY_API_KEY="$API_KEY_2" "$API" GET /v1/me 2>"$T/err")
+check "api: market-key (bnty_) takes precedence over NONLOCALLY_API_KEY and api-key" \
+  test "$(last_mkt 'r["headers"]["authorization"]')" = "Bearer $KEY"
+
+out=$(NONLOCALLY_MARKET_API_KEY="$API_KEY_2" "$API" GET /v1/me 2>"$T/err")
+check "api: NONLOCALLY_MARKET_API_KEY (nlm_) overrides market-key" \
+  test "$(last_mkt 'r["headers"]["authorization"]')" = "Bearer $API_KEY_2"
+
+out=$(NONLOCALLY_MARKET_API_KEY="$KEY" "$API" GET /v1/me 2>"$T/err")
+check "api: NONLOCALLY_MARKET_API_KEY (bnty_) overrides market-key" \
+  test "$(last_mkt 'r["headers"]["authorization"]')" = "Bearer $KEY"
+
+NONLOCALLY_MARKET_API_KEY="invalid-mkt-token-secret" "$API" GET /v1/me >/dev/null 2>"$T/err"
+check "api: invalid NONLOCALLY_MARKET_API_KEY fails without falling back or echoing" \
+  bash -c 'test "$1" -ne 0 && ! grep -q "invalid-mkt-token-secret" "$2"' _ "$?" "$T/err"
+
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+put_api_key "$NO_MARKET_SCOPE_API_KEY"
+out=$("$API" GET /v1/me 2>"$T/err")
+status=$?
+check "api: 403 on fallback nlm_ key prints actionable mit.nonlocally.org/keys + save-api-key hint without echoing key" \
+  bash -c 'test "$1" -ne 0 && grep -q "403" "$2" && grep -q "mit.nonlocally.org/keys" "$2" && grep -q "market" "$2" && grep -q "save-api-key" "$2" && ! grep -q "$3" "$2" && ! grep -q "$3" <<<"$4"' _ \
+    "$status" "$T/err" "$NO_MARKET_SCOPE_API_KEY" "$out"
+
+# ── market-mcp: stdio bridge for Agent Plugins, Codex, and Antigravity ───────────────────────
 
 fresh_home
 export NONLOCALLY_MARKET_URL="$MOCK_URL"
@@ -266,6 +325,40 @@ put_key "$REVOKED_KEY"
 out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | "$MCP" 2>"$T/err")
 check "mcp: 401 returns JSON-RPC error with server message" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["id"]==1 and "key revoked" in d["error"]["message"]' "$out"
 check "mcp: 401 never echoes the key" bash -c "! grep -q '$REVOKED_KEY' <<<'$out' && ! grep -q '$REVOKED_KEY' '$T/err'"
+
+# market-mcp: central nlm_ fallback, precedence, and 403 market-scope hint
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+put_api_key "$API_KEY"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | "$MCP" 2>"$T/err")
+check "mcp: falls back to ~/.config/nonlocally/api-key (nlm_) when market-key is absent" \
+  bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"result\"][\"serverInfo\"][\"name\"]==\"mock-market\"" "$1" && test "$2" = "Bearer $3" && ! grep -q "$3" <<<"$1" && ! grep -q "$3" "$4"' _ \
+    "$out" "$(last_mkt 'r["headers"]["authorization"]')" "$API_KEY" "$T/err"
+
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_API_KEY="$API_KEY_2" "$MCP" 2>"$T/err")
+check "mcp: NONLOCALLY_API_KEY overrides api-key when market-key is absent" \
+  test "$(last_mkt 'r["headers"]["authorization"]')" = "Bearer $API_KEY_2"
+
+put_key "$KEY"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_API_KEY="$API_KEY_2" "$MCP" 2>"$T/err")
+check "mcp: market-key (bnty_) takes precedence over NONLOCALLY_API_KEY and api-key" \
+  test "$(last_mkt 'r["headers"]["authorization"]')" = "Bearer $KEY"
+
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_MARKET_API_KEY="$API_KEY_2" "$MCP" 2>"$T/err")
+check "mcp: NONLOCALLY_MARKET_API_KEY (nlm_) takes precedence over market-key" \
+  test "$(last_mkt 'r["headers"]["authorization"]')" = "Bearer $API_KEY_2"
+
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_MARKET_API_KEY="bad-mcp-secret" "$MCP" 2>"$T/err")
+check "mcp: invalid NONLOCALLY_MARKET_API_KEY returns JSON-RPC error without echoing" \
+  bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"id\"]==1 and \"error\" in d" "$1" && ! grep -q "bad-mcp-secret" <<<"$1" && ! grep -q "bad-mcp-secret" "$2"' _ "$out" "$T/err"
+
+fresh_home
+export NONLOCALLY_MARKET_URL="$MOCK_URL"
+put_api_key "$NO_MARKET_SCOPE_API_KEY"
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | "$MCP" 2>"$T/err")
+check "mcp: 403 on fallback nlm_ key includes mit.nonlocally.org/keys + save-api-key hint without echoing key" \
+  bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); m=d[\"error\"][\"message\"]; assert d[\"id\"]==1 and \"mit.nonlocally.org/keys\" in m and \"market\" in m and \"save-api-key\" in m, m" "$1" && grep -q "mit.nonlocally.org/keys" "$2" && ! grep -q "$3" <<<"$1" && ! grep -q "$3" "$2"' _ \
+    "$out" "$T/err" "$NO_MARKET_SCOPE_API_KEY"
 
 # ── install.sh: multi-client installer + guided key setup ────────────────────────────────────
 
@@ -353,18 +446,23 @@ unset XDG_CONFIG_HOME
 fresh_home
 printf 'sk-website-secret-token\n' | "$SAVE_API" >/dev/null 2>"$T/err"
 status=$?
-check "save-api-key: rejects sk- website key with hint and no echo" \
-  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -q "sk-" "$3" && ! grep -q "website-secret-token" "$3"' _ "$status" "$(api_key_file)" "$T/err"
+check "save-api-key: rejects sk- website key with mit.nonlocally.org/keys hint and no echo" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -q "sk-" "$3" && grep -q "https://mit.nonlocally.org/keys" "$3" && ! grep -q "website-secret-token" "$3"' _ "$status" "$(api_key_file)" "$T/err"
 
 printf '%s\n' "$KEY" | "$SAVE_API" >/dev/null 2>"$T/err"
 status=$?
 check "save-api-key: rejects bnty_ market key with hint and no echo" \
-  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -q "save-market-key" "$3" && ! grep -q "$4" "$3"' _ "$status" "$(api_key_file)" "$T/err" "$KEY"
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -q "save-market-key" "$3" && grep -q "https://mit.nonlocally.org/keys" "$3" && ! grep -q "$4" "$3"' _ "$status" "$(api_key_file)" "$T/err" "$KEY"
+
+printf '%s\n' "$COMPUTE_KEY" | "$SAVE_API" >/dev/null 2>"$T/err"
+status=$?
+check "save-api-key: rejects nlprop_ compute key with mit.nonlocally.org/keys + save-compute-key hint and no echo" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -q "save-compute-key" "$3" && grep -q "https://mit.nonlocally.org/keys" "$3" && ! grep -q "$4" "$3"' _ "$status" "$(api_key_file)" "$T/err" "$COMPUTE_KEY"
 
 printf 'nlm_too_short\n' | "$SAVE_API" >/dev/null 2>"$T/err"
 status=$?
-check "save-api-key: rejects malformed nlm_ key without echoing" \
-  bash -c 'test "$1" -ne 0 && test ! -e "$2" && ! grep -q "nlm_too_short" "$3"' _ "$status" "$(api_key_file)" "$T/err"
+check "save-api-key: rejects malformed nlm_ key with mit.nonlocally.org/keys hint and without echoing" \
+  bash -c 'test "$1" -ne 0 && test ! -e "$2" && grep -q "https://mit.nonlocally.org/keys" "$3" && ! grep -q "nlm_too_short" "$3"' _ "$status" "$(api_key_file)" "$T/err"
 
 # ── mock mit.nonlocally.org server for nl-status, nl-ask, and install.sh --api-key-stdin ─────
 
@@ -419,8 +517,8 @@ check "nl-status: --check-key fails on 401 without echoing revoked key" \
 fresh_home
 out=$("$NL_CLAUDE" --dry-run glm 2>"$T/err")
 status=$?
-check "nl-claude: missing key fails and points to developer page" \
-  bash -c 'test "$1" -ne 0 && grep -q "mit.nonlocally.org/workspaces/developer" "$2"' _ "$status" "$T/err"
+check "nl-claude: missing key fails and points to mit.nonlocally.org/keys" \
+  bash -c 'test "$1" -ne 0 && grep -q "mit.nonlocally.org/keys" "$2"' _ "$status" "$T/err"
 
 check "nl-claude: --list prints canonical Messages models and omits Chat-only atarray-scientist-v2" \
   bash -c 'out=$("$1" --list); grep -q "glm" <<<"$out" && grep -q "inkling-2-mini" <<<"$out" && ! grep -q "atarray-scientist-v2" <<<"$out"' _ "$NL_CLAUDE"
@@ -3533,14 +3631,45 @@ check "install: --no-bin skips installing ~/.local/bin shims" test ! -e "$HOME/.
 PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --key-stdin --api-key-stdin >/dev/null 2>&1
 check "install: refuses combining --key-stdin and --api-key-stdin" test $? -eq 2
 
-# Revoked API key warns on 401 without failing or echoing
+# Revoked / non-inference API keys warn gently without failing or echoing
 fresh_home
 export NONLOCALLY_API_URL="$MOCK_API_URL"
 make_fake_clis
 printf '%s\n' "$REVOKED_API_KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --api-key-stdin --no-bin >"$T/out" 2>&1
 status=$?
-check "install: warns cleanly on 401 model API key without echoing" \
-  bash -c 'test "$1" -eq 0 && grep -q "401" "$2" && ! grep -q "$3" "$2"' _ "$status" "$T/out" "$REVOKED_API_KEY"
+check "install: warns cleanly on 401 API key without echoing" \
+  bash -c 'test "$1" -eq 0 && grep -q "401" "$2" && grep -q "mit.nonlocally.org/keys" "$2" && ! grep -q "$3" "$2"' _ "$status" "$T/out" "$REVOKED_API_KEY"
+
+fresh_home
+export NONLOCALLY_API_URL="$MOCK_API_URL"
+make_fake_clis
+printf '%s\n' "$NO_MARKET_SCOPE_API_KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --api-key-stdin --no-bin >"$T/out" 2>&1
+status=$?
+check "install: verify_api_key handles 403 non-inference nlm_ key gracefully without echoing" \
+  bash -c 'test "$1" -eq 0 && grep -q "403" "$2" && grep -qi "inference is not enabled" "$2" && grep -q "mit.nonlocally.org/keys" "$2" && ! grep -q "$3" "$2"' _ "$status" "$T/out" "$NO_MARKET_SCOPE_API_KEY"
+
+fresh_home
+export NONLOCALLY_API_URL="$MOCK_API_URL"
+make_fake_clis
+printf '%s\n' "$EMPTY_MODELS_API_KEY" | PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --agy --api-key-stdin --no-bin >"$T/out" 2>&1
+status=$?
+check "install: verify_api_key handles 200 with empty models list gracefully" \
+  bash -c 'test "$1" -eq 0 && grep -qi "no inference models enabled" "$2" && ! grep -q "$3" "$2"' _ "$status" "$T/out" "$EMPTY_MODELS_API_KEY"
+
+# When api-key (nlm_) is already saved and market-key is absent: skip separate market-key prompt by default, unless --market-key is passed
+fresh_home
+export NONLOCALLY_API_URL="$MOCK_API_URL"
+make_fake_clis
+put_api_key "$API_KEY"
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --no-bin >"$T/out" 2>&1
+status=$?
+check "install: skips separate market-key prompt when central nlm_ api-key is configured" \
+  bash -c 'test "$1" -eq 0 && grep -q "Skipping separate market-key prompt" "$2" && grep -q "mit.nonlocally.org/keys" "$2" && grep -q -- "--market-key" "$2" && ! grep -q "Set up your nonlocally research market key" "$2"' _ "$status" "$T/out"
+
+PATH="$T/bin:$PATH" NONLOCALLY_NO_TTY=1 "$INSTALL" --from "$ROOT" --agy --market-key --no-bin >"$T/out" 2>&1
+status=$?
+check "install: --market-key opts back into market-key setup even when api-key is saved" \
+  bash -c 'test "$1" -eq 0 && grep -q "Set up your nonlocally research market key" "$2"' _ "$status" "$T/out"
 
 # Non---from shim resolves installed Claude Code plugin cache dynamically
 fresh_home
@@ -3573,8 +3702,8 @@ check "save-compute-key: rejects CLI argument with exit 2 without echoing" \
   bash -c 'test "$1" -eq 2 && test ! -e "$2" && ! grep -q "nlprop_never_pass_as_arg" "$3"' _ "$?" "$(compute_key_file)" "$T/err"
 
 printf '%s\n' "$API_KEY" | "$SAVE_COMPUTE" >/dev/null 2>"$T/err"
-check "save-compute-key: rejects nlm_ model key with hint and no echo" \
-  bash -c 'test "$1" -eq 1 && test ! -e "$2" && grep -q "save-api-key" "$3" && ! grep -q "$4" "$3"' _ "$?" "$(compute_key_file)" "$T/err" "$API_KEY"
+check "save-compute-key: rejects nlm_ key with save-api-key + mit.nonlocally.org/keys hint and no echo" \
+  bash -c 'test "$1" -eq 1 && test ! -e "$2" && grep -q "save-api-key" "$3" && grep -q "https://mit.nonlocally.org/keys" "$3" && ! grep -q "$4" "$3"' _ "$?" "$(compute_key_file)" "$T/err" "$API_KEY"
 
 printf '%s\n' "$KEY" | "$SAVE_COMPUTE" >/dev/null 2>"$T/err"
 check "save-compute-key: rejects bnty_ market key with hint and no echo" \
@@ -3725,6 +3854,54 @@ check "nlprop-api: real curl ignores malicious ~/.curlrc (blocks 302 redirect & 
   bash -c 'test ! -s "$1" && ! grep -q "$2" <<<"$3" && ! grep -q "$4" <<<"$3" && ! grep -q "Authorization: Bearer" <<<"$3"' _ \
     "$MOCK_BLOB_LOG" "$COMPUTE_KEY" "$out" "$ID_TOK"
 
+# nlprop-api: central nlm_ fallback, 6-level precedence, and 403 compute-scope hint
+fresh_home
+put_api_key "$API_KEY"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+check "nlprop-api: falls back to ~/.config/nonlocally/api-key (nlm_)" \
+  bash -c 'test "$(python3 -c "import json,sys; print(json.loads(sys.argv[1])[\"handle\"])" "$1")" = "ada" && test "$2" = "Bearer $3" && ! grep -q "$3" "$4"' _ \
+    "$out" "$(last_compute 'r["headers"]["authorization"]')" "$API_KEY" "$T/err"
+
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NONLOCALLY_API_KEY="$API_KEY_2" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+check "nlprop-api: NONLOCALLY_API_KEY overrides api-key" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $API_KEY_2"
+
+mkdir -p "$HOME/.config/nlprop"
+printf '{"url":"%s","api_key":"%s"}\n' "$MOCK_COMPUTE_URL" "$COMPUTE_KEY_2" >"$HOME/.config/nlprop/config.json"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NONLOCALLY_API_KEY="$API_KEY_2" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+check "nlprop-api: legacy ~/.config/nlprop/config.json overrides NONLOCALLY_API_KEY" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $COMPUTE_KEY_2"
+
+put_compute_key "$COMPUTE_KEY"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NONLOCALLY_API_KEY="$API_KEY_2" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+check "nlprop-api: propagator-key overrides legacy config.json and NONLOCALLY_API_KEY" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $COMPUTE_KEY"
+
+printf '{"url":"%s","api_key":"%s"}\n' "$MOCK_COMPUTE_URL" "$API_KEY_2" >"$T/explicit_cfg.json"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NLPROP_CONFIG="$T/explicit_cfg.json" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+check "nlprop-api: explicit NLPROP_CONFIG JSON overrides propagator-key (and accepts nlm_)" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $API_KEY_2"
+
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NLPROP_CONFIG="$T/explicit_cfg.json" NLPROP_API_KEY="$COMPUTE_KEY_2" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+check "nlprop-api: NLPROP_API_KEY (nlprop_) takes highest precedence" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $COMPUTE_KEY_2"
+
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NLPROP_API_KEY="$API_KEY" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+check "nlprop-api: NLPROP_API_KEY accepts nlm_ key" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $API_KEY"
+
+PROPAGATOR_URL="$MOCK_COMPUTE_URL" NLPROP_API_KEY="bad-nlprop-env-secret" "$NLPROP_API" GET /v1/whoami >/dev/null 2>"$T/err"
+check "nlprop-api: invalid NLPROP_API_KEY fails without falling back or echoing" \
+  bash -c 'test "$1" -ne 0 && ! grep -q "bad-nlprop-env-secret" "$2"' _ "$?" "$T/err"
+
+fresh_home
+put_api_key "$NO_COMPUTE_SCOPE_API_KEY"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP_API" GET /v1/whoami 2>"$T/err")
+status=$?
+check "nlprop-api: 403 on fallback nlm_ key prints mit.nonlocally.org/keys + save-api-key hint without echoing key" \
+  bash -c 'test "$1" -ne 0 && grep -q "403" "$2" && grep -q "compute" "$2" && grep -q "mit.nonlocally.org/keys" "$2" && grep -q "save-api-key" "$2" && ! grep -q "$3" "$2" && ! grep -q "$3" <<<"$4"' _ \
+    "$status" "$T/err" "$NO_COMPUTE_SCOPE_API_KEY" "$out"
+
 # 4. Bundled zero-dependency Python stdlib nlprop CLI tests
 fresh_home
 check "nlprop: --version matches plugin version" \
@@ -3810,7 +3987,7 @@ assert "0123456789abcdef0123456789abcdef112233445566778899aabbccddeeff00" in d["
 assert "custom-sci" in txt and "pinned" in txt and "11111111" not in txt and "(digest resolved by server)" not in txt, txt
 ' "$out_live" "$txt_live"
 
-# Legacy ~/.config/nlprop/config.json fallback
+# Legacy ~/.config/nlprop/config.json fallback + full central nlm_ precedence & 403 hint
 fresh_home
 mkdir -p "$HOME/.config/nlprop"
 printf '{"url":"%s","api_key":"%s"}\n' "$MOCK_COMPUTE_URL" "$COMPUTE_KEY" >"$HOME/.config/nlprop/config.json"
@@ -3818,6 +3995,68 @@ chmod 600 "$HOME/.config/nlprop/config.json"
 out=$("$NLPROP" whoami --json)
 check "nlprop: falls back cleanly to ~/.config/nlprop/config.json" \
   python3 -c 'import json,sys; assert json.loads(sys.argv[1])["handle"] == "ada"' "$out"
+
+fresh_home
+put_api_key "$API_KEY"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP" whoami --json 2>"$T/err")
+check "nlprop: falls back to ~/.config/nonlocally/api-key (nlm_) when propagator-key is absent" \
+  bash -c 'python3 -c "import json,sys; assert json.loads(sys.argv[1])[\"handle\"] == \"ada\"" "$1" && test "$2" = "Bearer $3" && ! grep -q "$3" <<<"$1" && ! grep -q "$3" "$4"' _ \
+    "$out" "$(last_compute 'r["headers"]["authorization"]')" "$API_KEY" "$T/err"
+
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NONLOCALLY_API_KEY="$API_KEY_2" "$NLPROP" whoami --json 2>"$T/err")
+check "nlprop: NONLOCALLY_API_KEY (nlm_) overrides ~/.config/nonlocally/api-key" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $API_KEY_2"
+
+mkdir -p "$HOME/.config/nlprop"
+printf '{"url":"%s","api_key":"%s"}\n' "$MOCK_COMPUTE_URL" "$COMPUTE_KEY_2" >"$HOME/.config/nlprop/config.json"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NONLOCALLY_API_KEY="$API_KEY_2" "$NLPROP" whoami --json 2>"$T/err")
+check "nlprop: legacy ~/.config/nlprop/config.json overrides NONLOCALLY_API_KEY" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $COMPUTE_KEY_2"
+
+put_compute_key "$COMPUTE_KEY"
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NONLOCALLY_API_KEY="$API_KEY_2" "$NLPROP" whoami --json 2>"$T/err")
+check "nlprop: propagator-key (nlprop_) overrides legacy config.json and NONLOCALLY_API_KEY" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $COMPUTE_KEY"
+
+printf '{"url":"%s","api_key":"%s"}\n' "$MOCK_COMPUTE_URL" "$API_KEY_2" >"$T/nlprop_explicit.json"
+out=$(NLPROP_CONFIG="$T/nlprop_explicit.json" "$NLPROP" whoami --json 2>"$T/err")
+check "nlprop: explicit NLPROP_CONFIG overrides propagator-key (and accepts nlm_)" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $API_KEY_2"
+
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NLPROP_CONFIG="$T/nlprop_explicit.json" NLPROP_API_KEY="$COMPUTE_KEY_2" "$NLPROP" whoami --json 2>"$T/err")
+check "nlprop: NLPROP_API_KEY (nlprop_) takes highest precedence" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $COMPUTE_KEY_2"
+
+out=$(PROPAGATOR_URL="$MOCK_COMPUTE_URL" NLPROP_API_KEY="$API_KEY" "$NLPROP" whoami --json 2>"$T/err")
+check "nlprop: NLPROP_API_KEY accepts nlm_ key" \
+  test "$(last_compute 'r["headers"]["authorization"]')" = "Bearer $API_KEY"
+
+fresh_home
+put_api_key "$NO_COMPUTE_SCOPE_API_KEY"
+PROPAGATOR_URL="$MOCK_COMPUTE_URL" "$NLPROP" whoami >/dev/null 2>"$T/err"
+status=$?
+check "nlprop: 403 on fallback nlm_ key prints mit.nonlocally.org/keys + save-api-key hint without echoing key" \
+  bash -c 'test "$1" -ne 0 && grep -q "compute" "$2" && grep -q "mit.nonlocally.org/keys" "$2" && grep -q "save-api-key --replace" "$2" && ! grep -q "$3" "$2"' _ \
+    "$status" "$T/err" "$NO_COMPUTE_SCOPE_API_KEY"
+
+# Unit test: scrub_secrets() redacts naked nlm_... tokens (not just Bearer / nlprop_)
+check "nlprop: scrub_secrets() unit test redacts naked nlm_, nlprop_, Bearer, and query secrets" \
+  python3 -B -c '
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("nlprop_scrub", sys.argv[1])
+spec = importlib.util.spec_from_loader("nlprop_scrub", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+naked_nlm = "nlm_0123456789abcdef0123456789abcdef.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcde"
+naked_nlprop = "nlprop_secret_compute_token_12345"
+raw = f"error: key={naked_nlm} alt={naked_nlprop} auth=Bearer eyJtok123456789 url=https://gcs.example/obj?sig=secret123"
+redacted = mod.scrub_secrets(raw)
+assert naked_nlm not in redacted and "nlm_" not in redacted, redacted
+assert naked_nlprop not in redacted and "nlprop_" not in redacted, redacted
+assert "eyJtok123456789" not in redacted, redacted
+assert "secret123" not in redacted and "https://gcs.example/obj?[REDACTED]" in redacted, redacted
+assert redacted.count("[REDACTED]") >= 4, redacted
+' "$NLPROP"
 
 # submit + --input DIR -> tar.gz pack -> upload-urls -> PUT external GCS URL (NO Authorization / X-Serverless-Authorization!) -> confirm -> POST /v1/jobs
 fresh_home
@@ -3952,8 +4191,8 @@ check "nlprop: scrubs signed URL query strings from HTTP error messages" \
 
 # Secret scrubbing from server 500 error & redirect refusal on control plane
 "$NLPROP" submit -- echo-secret-error >/dev/null 2>"$T/err"
-check "nlprop: scrubs nlprop_ and Bearer tokens echoed by server errors" \
-  bash -c 'test "$1" -ne 0 && ! grep -q "nlprop_leaked_secret_xyz987" "$2" && ! grep -q "eyJfakebearertoken12345" "$2" && grep -q "REDACTED" "$2"' _ "$?" "$T/err"
+check "nlprop: scrubs nlprop_, naked nlm_, and Bearer tokens echoed by server errors" \
+  bash -c 'test "$1" -ne 0 && ! grep -q "nlprop_leaked_secret_xyz987" "$2" && ! grep -q "SECRETTOKEN0123456789" "$2" && ! grep -q "nlm_" "$2" && ! grep -q "eyJfakebearertoken12345" "$2" && grep -q "REDACTED" "$2"' _ "$?" "$T/err"
 
 : >"$MOCK_BLOB_LOG"
 python3 -B -c '
@@ -5203,13 +5442,13 @@ mkt_hits_after=$(wc -l <"$MOCK_LOG" | tr -d ' ')
 check "nl-asset: --no-link-research skips market API calls" \
   bash -c 'test "$1" -eq 0 && test "$2" -eq "$3"' _ "$status" "$mkt_hits_after" "$mkt_hits_before"
 
-# Non-fatal auto-link cases: missing market key, 403 readonly project, 404 missing project, and --json cleanliness
+# Non-fatal auto-link cases: nlm_ lacking market scope (403), 403 readonly project, 404 missing project, and --json cleanliness
 fresh_home
-put_api_key "$API_KEY"
+put_api_key "$NO_MARKET_SCOPE_API_KEY"
 out_nomkt=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" \
   "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug nomkt-test --project system-rsi --json 2>"$T/err")
 status=$?
-check "nl-asset: missing market-key is non-fatal, prints Note to stderr, and keeps --json stdout valid" \
+check "nl-asset: fallback nlm_ key lacking market scope (403) is non-fatal, prints mit.nonlocally.org/keys hint to stderr, never echoes key, and keeps --json stdout valid" \
   python3 -c '
 import json, sys
 assert int(sys.argv[1]) == 0
@@ -5217,7 +5456,118 @@ d = json.loads(sys.argv[2])
 assert d["slug"] == "nomkt-test"
 err = open(sys.argv[3]).read()
 assert "Note: could not auto-link on https://research.nonlocally.org/p/system-rsi" in err, err
-' "$status" "$out_nomkt" "$T/err"
+assert "403" in err and "mit.nonlocally.org/keys" in err and "save-api-key --replace" in err, err
+assert sys.argv[4] not in err and sys.argv[4] not in sys.argv[2]
+' "$status" "$out_nomkt" "$T/err" "$NO_MARKET_SCOPE_API_KEY"
+
+# Auto-link fallback precedence: api-key (nlm_), NONLOCALLY_API_KEY, --key-file, and market-key precedence over nlm_
+fresh_home
+put_api_key "$API_KEY"
+out_fb_api=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" \
+  "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug fb-api-key --title "Fallback API Key" --project nlm-fallback-proj 2>"$T/err")
+status=$?
+check "nl-asset: auto-link falls back to ~/.config/nonlocally/api-key (nlm_) when market-key is absent" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 0, open(sys.argv[5]).read()
+assert "Research Link:" in sys.argv[2] and "linked on https://research.nonlocally.org/p/nlm-fallback-proj" in sys.argv[2], sys.argv[2]
+mkt_logs = [json.loads(l) for l in open(sys.argv[3]) if l.strip()]
+puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/nlm-fallback-proj"]
+assert puts and puts[-1]["headers"]["authorization"] == "Bearer " + sys.argv[4], puts[-1]
+' "$status" "$out_fb_api" "$MOCK_LOG" "$API_KEY" "$T/err"
+
+printf '%s\n' "$API_KEY_2" >"$T/explicit-nlm-key"
+chmod 600 "$T/explicit-nlm-key"
+out_fb_env=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" NONLOCALLY_API_KEY="$API_KEY_2" \
+  "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --slug fb-env-key --title "Fallback Env Key" --project nlm-fallback-proj 2>"$T/err")
+status=$?
+check "nl-asset: auto-link uses NONLOCALLY_API_KEY over api-key when market-key is absent" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 0, open(sys.argv[4]).read()
+mkt_logs = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/nlm-fallback-proj"]
+assert puts and puts[-1]["headers"]["authorization"] == "Bearer " + sys.argv[3], puts[-1]
+' "$status" "$MOCK_LOG" "$API_KEY_2" "$T/err"
+
+out_fb_kf=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" NONLOCALLY_API_KEY="$NO_MARKET_SCOPE_API_KEY" \
+  "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --key-file "$T/explicit-nlm-key" --slug fb-kf-key --title "Fallback KeyFile" --project nlm-fallback-proj 2>"$T/err")
+status=$?
+check "nl-asset: auto-link uses --key-file over NONLOCALLY_API_KEY and api-key when market-key is absent" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 0, open(sys.argv[4]).read()
+mkt_logs = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/nlm-fallback-proj"]
+assert puts and puts[-1]["headers"]["authorization"] == "Bearer " + sys.argv[3], puts[-1]
+' "$status" "$MOCK_LOG" "$API_KEY_2" "$T/err"
+
+put_key "$KEY"
+out_fb_pref=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" NONLOCALLY_API_KEY="$API_KEY_2" \
+  "$NL_ASSET" publish "$ASSETS_FIX/delay_bounds.pdf" --key-file "$T/explicit-nlm-key" --slug fb-mkt-wins --title "Market Key Wins" --project nlm-fallback-proj 2>"$T/err")
+status=$?
+check "nl-asset: market-key (bnty_) takes precedence over --key-file, NONLOCALLY_API_KEY, and api-key during auto-link" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 0, open(sys.argv[4]).read()
+mkt_logs = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+puts = [r for r in mkt_logs if r["method"] == "PUT" and r["path"] == "/v1/projects/nlm-fallback-proj"]
+assert puts and puts[-1]["headers"]["authorization"] == "Bearer " + sys.argv[3], puts[-1]
+' "$status" "$MOCK_LOG" "$KEY" "$T/err"
+
+# Unit test of load_market_key_optional() full precedence & symlink refusal
+check "nl-asset: load_market_key_optional() enforces exact 5-step precedence and no-symlink check" \
+  python3 -B -c '
+import importlib.machinery, importlib.util, os, tempfile, pathlib, sys
+loader = importlib.machinery.SourceFileLoader("nl_asset_prec", sys.argv[1])
+spec = importlib.util.spec_from_loader("nl_asset_prec", loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["nl_asset_prec"] = mod
+loader.exec_module(mod)
+bnty, nlm1, nlm2 = sys.argv[2], sys.argv[3], sys.argv[4]
+with tempfile.TemporaryDirectory() as td:
+    cfg = pathlib.Path(td) / "xdg"
+    nl = cfg / "nonlocally"
+    nl.mkdir(parents=True)
+    kf = pathlib.Path(td) / "kf"
+    kf.write_text(nlm2 + "\n")
+    old_env = dict(os.environ)
+    try:
+        for k in ("NONLOCALLY_MARKET_API_KEY", "NONLOCALLY_API_KEY", "XDG_CONFIG_HOME"):
+            os.environ.pop(k, None)
+        os.environ["XDG_CONFIG_HOME"] = str(cfg)
+        # No keys at all -> (None, err)
+        k, err = mod.load_market_key_optional()
+        assert k is None and err and "market-key" in err and "api-key" in err, (k, err)
+        # 5. api-key fallback
+        (nl / "api-key").write_text(nlm1 + "\n")
+        assert mod.load_market_key_optional() == (nlm1, None)
+        # 4. NONLOCALLY_API_KEY overrides api-key
+        os.environ["NONLOCALLY_API_KEY"] = nlm2
+        assert mod.load_market_key_optional() == (nlm2, None)
+        # 3. --key-file overrides NONLOCALLY_API_KEY
+        os.environ["NONLOCALLY_API_KEY"] = nlm1
+        assert mod.load_market_key_optional(key_file=str(kf)) == (nlm2, None)
+        # 2. market-key overrides --key-file
+        (nl / "market-key").write_text(bnty + "\n")
+        assert mod.load_market_key_optional(key_file=str(kf)) == (bnty, None)
+        # 1. NONLOCALLY_MARKET_API_KEY (nlm_) overrides market-key
+        os.environ["NONLOCALLY_MARKET_API_KEY"] = nlm2
+        assert mod.load_market_key_optional(key_file=str(kf)) == (nlm2, None)
+        # Invalid NONLOCALLY_MARKET_API_KEY rejected cleanly
+        os.environ["NONLOCALLY_MARKET_API_KEY"] = "not-valid"
+        k, err = mod.load_market_key_optional(key_file=str(kf))
+        assert k is None and err and "not-valid" not in err, (k, err)
+        # Symlinked market-key refused (never falls back past symlink!)
+        os.environ.pop("NONLOCALLY_MARKET_API_KEY")
+        (nl / "market-key").unlink()
+        (nl / "market-key").symlink_to(kf)
+        k, err = mod.load_market_key_optional(key_file=str(kf))
+        assert k is None and err and "symlink" in err.lower(), (k, err)
+    finally:
+        os.environ.clear()
+        os.environ.update(old_env)
+' "$NL_ASSET" "$KEY" "$API_KEY" "$API_KEY_2"
 
 put_key "$KEY"
 out_403=$(NONLOCALLY_ASSETS_URL="$MOCK_ASSETS_URL" NONLOCALLY_MARKET_URL="$MOCK_URL" \
@@ -5803,12 +6153,16 @@ for token in (
     "g/tapeouts/",
     "save-api-key",
     "research.nonlocally.org",
-    "mit.nonlocally.org/workspaces/developer",
+    "mit.nonlocally.org/keys",
     "index.html",
     "--unlisted",
     "--no-link-research",
 ):
     assert token in skill_md, f"missing {token!r} in skills/assets/SKILL.md"
+for doc_rel in ("skills/models/SKILL.md", "skills/market/SKILL.md", "skills/compute/SKILL.md", "README.md"):
+    doc_txt = open(os.path.join(root, doc_rel), encoding="utf-8").read()
+    assert "https://mit.nonlocally.org/keys" in doc_txt, f"missing central keys URL in {doc_rel}"
+    assert "workspaces/developer" not in doc_txt, f"stale workspaces/developer URL in {doc_rel}"
 ' "$PLUGIN"
 
 check "manifests: Agent Plugins 1.0.0 schemas, closed keys, and executable command" python3 -c '

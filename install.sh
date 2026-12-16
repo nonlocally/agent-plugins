@@ -10,7 +10,7 @@ set -eu
 
 REPO="nonlocally/agent-plugins"
 REPO_URL="https://github.com/$REPO"
-API_KEYS_URL="https://mit.nonlocally.org/workspaces/developer"
+API_KEYS_URL="https://mit.nonlocally.org/keys"
 MARKET_KEYS_URL="https://research.nonlocally.org/keys"
 COMPUTE_KEYS_URL="https://propagator.nonlocally.org"
 API_URL="${NONLOCALLY_API_URL:-https://mit.nonlocally.org}"
@@ -22,7 +22,7 @@ MARKET_URL="${NONLOCALLY_MARKET_URL:-https://market.nonlocally.org}"
 MARKET_URL="${MARKET_URL%/}"
 PROPAGATOR_URL="${PROPAGATOR_URL:-${NLPROP_URL:-https://propagator.nonlocally.org}}"
 PROPAGATOR_URL="${PROPAGATOR_URL%/}"
-VERSION="0.11.6"
+VERSION="0.12.0"
 
 want_claude=0
 want_codex=0
@@ -31,6 +31,7 @@ any_explicit=0
 skip_market_key=0
 skip_api_key=0
 skip_compute_key=0
+want_market_key_prompt=0
 want_compute_key_prompt=0
 replace_market_key=0
 replace_api_key=0
@@ -51,15 +52,16 @@ Usage: install.sh [options]
   --codex                 Install for Codex
   --agy                   Install for Antigravity (agy)
   --all                   Install for all detected clients (default)
-  --no-key                Skip model API key, market key, and compute key setup
-  --no-api-key            Skip mit.nonlocally.org model API key (nlm_) setup
+  --no-key                Skip central API key, market key, and compute key setup
+  --no-api-key            Skip central Nonlocally API key (nlm_) setup
   --no-market-key         Skip research.nonlocally.org market key (bnty_) setup
+  --market-key            Prompt interactively for a legacy research.nonlocally.org key (bnty_)
   --no-compute-key        Skip propagator.nonlocally.org compute key (nlprop_) check/setup
-  --compute-key           Prompt interactively for your propagator.nonlocally.org key (nlprop_)
-  --replace-api-key       Prompt to replace an existing model API key
-  --replace-key           Prompt to replace an existing market key
-  --replace-compute-key   Prompt/replace an existing Propagator compute key
-  --api-key-stdin         Read the model API key (nlm_) non-interactively from stdin
+  --compute-key           Prompt interactively for a propagator.nonlocally.org key (nlprop_)
+  --replace-api-key       Prompt to replace an existing central Nonlocally API key (nlm_)
+  --replace-key           Prompt to replace an existing market key (bnty_)
+  --replace-compute-key   Prompt/replace an existing Propagator compute key (nlprop_)
+  --api-key-stdin         Read the central Nonlocally API key (nlm_) non-interactively from stdin
   --key-stdin             Read the market key (bnty_) non-interactively from stdin
   --compute-key-stdin     Read the compute key (nlprop_) non-interactively from stdin
   --no-bin                Skip installing nl-*/nlprop*/save-compute-key shims in ~/.local/bin
@@ -78,6 +80,7 @@ while [ $# -gt 0 ]; do
     --no-key) skip_market_key=1; skip_api_key=1; skip_compute_key=1 ;;
     --no-api-key) skip_api_key=1 ;;
     --no-market-key) skip_market_key=1 ;;
+    --market-key) want_market_key_prompt=1 ;;
     --no-compute-key) skip_compute_key=1 ;;
     --compute-key) want_compute_key_prompt=1 ;;
     --replace-key) replace_market_key=1 ;;
@@ -442,15 +445,20 @@ except Exception:
       summary=""
     fi
     if [ -n "$summary" ]; then
-      echo "Verified model API key: access to $summary."
+      echo "Verified Nonlocally API key: access to $summary."
     else
-      echo "Verified model API key against $API_URL."
+      echo "Verified Nonlocally API key against $API_URL (no inference models enabled on this key; other scopes such as assets, market, or compute may still be active)."
     fi
+  elif [ "$code" = "403" ]; then
+    echo "Note: $API_URL/v1/models returned 403 — model inference is not enabled on this nlm_ key (non-inference scopes such as assets, market, or compute may still work)." >&2
+    echo "Manage key scopes at $API_KEYS_URL and rerun with --replace-api-key if you also want model access." >&2
   elif [ "$code" = "401" ]; then
-    echo "Warning: the saved model API key was rejected by $API_URL (401)." >&2
-    echo "Create a fresh nlm_ key at $API_KEYS_URL and rerun with --replace-api-key." >&2
+    echo "Note: $API_URL/v1/models returned 401 — model inference is not enabled on this key, or the key may be expired/revoked (non-inference scopes such as assets, market, or compute may still work)." >&2
+    echo "Check or recreate your nlm_ key at $API_KEYS_URL and rerun with --replace-api-key if needed." >&2
+  elif [ "$code" = "000" ]; then
+    echo "Note: skipped live API key check (could not reach $API_URL)."
   else
-    echo "Note: skipped live model API key check (could not reach $API_URL)."
+    echo "Note: skipped live API key check ($API_URL/v1/models returned HTTP $code)."
   fi
   rm -f "$body_file"
 }
@@ -655,34 +663,34 @@ if [ "$skip_api_key" -eq 0 ]; then
   fi
 
   if [ "$has_valid_api" -eq 1 ] && [ "$replace_api_key" -eq 0 ]; then
-    echo "==> Model API key already saved at $api_key_file (keeping it; pass --replace-api-key to swap)."
+    echo "==> Nonlocally API key already saved at $api_key_file (keeping it; pass --replace-api-key to swap)."
     verify_api_key
   elif [ "$api_key_stdin" -eq 1 ]; then
     IFS= read -r raw || raw=""
     k=$(printf '%s' "$raw" | tr -d ' \t\r\n')
     if ! is_valid_api_key "$k"; then
-      echo "That is not a model API key (keys start with nlm_). Nothing was saved." >&2
+      echo "That is not a Nonlocally API key (keys start with nlm_). Nothing was saved." >&2
       exit 1
     fi
-    write_private_file "$api_key_file" "$k" "model API key"
+    write_private_file "$api_key_file" "$k" "Nonlocally API key"
     verify_api_key
   else
-    echo "==> Set up your mit.nonlocally.org model API key (optional)"
+    echo "==> Set up your central Nonlocally API key (optional)"
     echo "    1. Open $API_KEYS_URL and create an nlm_ credential (not the sk- website key)"
-    echo "    2. Tick the models you want (glm, deepseek-v4.1-flash, kimi-k3.1-pro, inkling-2-mini, ...)"
+    echo "    2. Tick the models and scopes you want (models, assets, market, compute)"
     echo ""
     if [ "${NONLOCALLY_NO_TTY:-0}" != "1" ] && [ -t 0 ]; then
       read_api_key_tty /dev/stdin
     elif [ "${NONLOCALLY_NO_TTY:-0}" != "1" ] && ( : </dev/tty ) 2>/dev/null; then
       read_api_key_tty /dev/tty
     else
-      echo "Non-interactive shell: skipping model API key prompt."
+      echo "Non-interactive shell: skipping Nonlocally API key prompt."
       echo "Save a key later with: pbpaste | save-api-key (or rerun with --api-key-stdin)."
     fi
   fi
 fi
 
-# ── Market key setup (bnty_) ─────────────────────────────────────────────────
+# ── Market key setup (bnty_, skipped when central nlm_ key is configured unless --market-key) ──
 
 if [ "$skip_market_key" -eq 0 ]; then
   echo ""
@@ -691,6 +699,13 @@ if [ "$skip_market_key" -eq 0 ]; then
     existing=$(tr -d ' \t\r\n' <"$market_key_file")
     if is_valid_market_key "$existing"; then
       has_valid_existing=1
+    fi
+  fi
+  has_valid_api_now=0
+  if [ -r "$api_key_file" ]; then
+    existing_api=$(tr -d ' \t\r\n' <"$api_key_file")
+    if is_valid_api_key "$existing_api"; then
+      has_valid_api_now=1
     fi
   fi
 
@@ -706,8 +721,13 @@ if [ "$skip_market_key" -eq 0 ]; then
     fi
     write_private_file "$market_key_file" "$k" "market key"
     verify_market_key
+  elif [ "$has_valid_api_now" -eq 1 ] && [ "$replace_market_key" -eq 0 ] && [ "$want_market_key_prompt" -eq 0 ]; then
+    echo "==> Skipping separate market-key prompt: your central nlm_ key ($api_key_file) also covers Research Market when the 'market' scope is enabled at $API_KEYS_URL."
+    echo "    (Legacy bnty_ keys remain supported via save-market-key or --market-key.)"
   else
     echo "==> Set up your nonlocally research market key (optional)"
+    echo "    Tip: a central nlm_ key from $API_KEYS_URL with the 'market' scope works automatically."
+    echo "    Or to use a legacy bnty_ market key:"
     echo "    1. Open $MARKET_KEYS_URL and sign in with your mit.nonlocally.org account"
     echo "    2. Create a key (your first key creates your account with 1000 TFT)"
     echo ""

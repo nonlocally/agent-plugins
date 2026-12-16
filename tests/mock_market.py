@@ -17,6 +17,9 @@ class _LocalServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 REVOKED_AUTH = "Bearer bnty_zzzzzzzzzzzz_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+REVOKED_NLM_AUTH = "Bearer nlm_ffffffffffffffffffffffffffffffff.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+NO_MARKET_SCOPE_AUTH = "Bearer nlm_55555555555555555555555555555555.ddddddddddddddddddddddddddddddddddddddddddd"
+NO_SCOPE_AUTH = "Bearer nlm_22222222222222222222222222222222.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 PROJECT_SAVE_FIELDS = frozenset(
     (
@@ -125,6 +128,25 @@ PROJECTS = {
         "created_at": "2026-09-01T00:00:00Z",
         "updated_at": "2026-10-01T00:00:00Z",
     },
+    "nlm-fallback-proj": {
+        "project_id": "nlm-fallback-proj",
+        "direction_id": "autoformalization",
+        "direction_title": "Autoformalization",
+        "title": "NLM Fallback Project",
+        "summary": "Tests nlm_ fallback auto-linking precedence",
+        "body": "Used by nl-asset auto-linking fallback tests.",
+        "links": [],
+        "status": "active",
+        "position": 10,
+        "archived": False,
+        "lean_required": False,
+        "default_bus": None,
+        "project_kind": "general",
+        "progress": dict(_DEFAULT_PROGRESS),
+        "solvers": [],
+        "created_at": "2026-09-01T00:00:00Z",
+        "updated_at": "2026-10-01T00:00:00Z",
+    },
 }
 
 RACY_PUT_COUNT = 0
@@ -156,10 +178,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _answer_mcp(self, body: str) -> None:
-        if self.headers.get("Authorization") == REVOKED_AUTH:
+        auth = self.headers.get("Authorization")
+        if auth in (REVOKED_AUTH, REVOKED_NLM_AUTH):
             self._send_json(
                 401,
                 {"error": {"code": "unauthorized", "message": "key revoked"}},
+            )
+            return
+        if auth in (NO_MARKET_SCOPE_AUTH, NO_SCOPE_AUTH):
+            self._send_json(
+                403,
+                {"error": {"code": "forbidden", "message": "API key lacks the 'market' scope"}},
             )
             return
 
@@ -229,14 +258,28 @@ class Handler(BaseHTTPRequestHandler):
             self._answer_mcp(body)
             return
 
-        if self.path == "/v1/me" and self.headers.get("Authorization") == REVOKED_AUTH:
-            self._send_json(401, {"error": {"code": "unauthorized", "message": "key revoked"}})
-            return
+        auth = self.headers.get("Authorization")
+        if self.path == "/v1/me":
+            if auth in (REVOKED_AUTH, REVOKED_NLM_AUTH):
+                self._send_json(401, {"error": {"code": "unauthorized", "message": "key revoked"}})
+                return
+            if auth in (NO_MARKET_SCOPE_AUTH, NO_SCOPE_AUTH):
+                self._send_json(
+                    403,
+                    {"error": {"code": "forbidden", "message": "API key lacks the 'market' scope"}},
+                )
+                return
 
         if self.path.startswith("/v1/projects/"):
             proj_id = self.path[len("/v1/projects/"):].split("?", 1)[0]
-            if self.headers.get("Authorization") == REVOKED_AUTH:
+            if auth in (REVOKED_AUTH, REVOKED_NLM_AUTH):
                 self._send_json(401, {"error": {"code": "unauthorized", "message": "key revoked"}})
+                return
+            if auth in (NO_MARKET_SCOPE_AUTH, NO_SCOPE_AUTH):
+                self._send_json(
+                    403,
+                    {"error": {"code": "forbidden", "message": "API key lacks the 'market' scope"}},
+                )
                 return
             if self.command == "GET":
                 if proj_id == "forbidden-proj":

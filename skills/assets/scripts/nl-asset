@@ -28,11 +28,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.11.6"
+VERSION = "0.12.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_ASSETS_URL = "https://artifact.nonlocally.org"
 DEFAULT_MARKET_URL = "https://market.nonlocally.org"
-DEVELOPER_KEYS_URL = "https://mit.nonlocally.org/workspaces/developer"
+DEVELOPER_KEYS_URL = "https://mit.nonlocally.org/keys"
 RESEARCH_SITE_URL = "https://research.nonlocally.org"
 
 API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
@@ -465,27 +465,69 @@ def load_api_key(key_file: str | None = None) -> str:
     return _validate_api_key(key, source=str(default_path))
 
 
-def load_market_key_optional() -> tuple[str | None, str | None]:
-    """Read optional bnty_ key for research.nonlocally.org auto-linking. Never raises."""
+def load_market_key_optional(key_file: str | None = None) -> tuple[str | None, str | None]:
+    """Read optional market credential for research.nonlocally.org auto-linking. Never raises.
+
+    Precedence:
+      1. NONLOCALLY_MARKET_API_KEY env var (bnty_ or nlm_)
+      2. ~/.config/nonlocally/market-key (bnty_)
+      3. --key-file if explicitly passed (nlm_)
+      4. NONLOCALLY_API_KEY env var (nlm_)
+      5. ~/.config/nonlocally/api-key (central nlm_ key)
+    """
     env_raw = os.environ.get("NONLOCALLY_MARKET_API_KEY")
     if env_raw is not None and env_raw.strip():
         key = "".join(env_raw.split())
-        if not MARKET_KEY_RE.fullmatch(key):
-            return None, "NONLOCALLY_MARKET_API_KEY is not a valid bnty_ key"
-        return key, None
+        if MARKET_KEY_RE.fullmatch(key) or API_KEY_RE.fullmatch(key):
+            return key, None
+        return None, "NONLOCALLY_MARKET_API_KEY is not a valid bnty_ or nlm_ key"
 
-    path = _default_market_key_path()
+    market_path = _default_market_key_path()
     try:
         key = _read_key_file_no_symlink(
-            path, "market key", check_parent_symlink=True
+            market_path, "market key", check_parent_symlink=True
         )
     except FileNotFoundError:
-        return None, f"no market key saved at {path}"
+        key = None
     except AssetCliError as exc:
         return None, str(exc)
 
-    if not MARKET_KEY_RE.fullmatch(key):
-        return None, f"invalid bnty_ key in {path}"
+    if key is not None:
+        if not MARKET_KEY_RE.fullmatch(key):
+            return None, f"invalid bnty_ key in {market_path}"
+        return key, None
+
+    if key_file:
+        explicit_path = Path(key_file).expanduser()
+        try:
+            key = _read_key_file_no_symlink(explicit_path, "API key")
+        except FileNotFoundError:
+            return None, f"API key file not found: {explicit_path}"
+        except AssetCliError as exc:
+            return None, str(exc)
+        if not API_KEY_RE.fullmatch(key):
+            return None, f"invalid nlm_ key in {explicit_path}"
+        return key, None
+
+    env_api_raw = os.environ.get("NONLOCALLY_API_KEY")
+    if env_api_raw is not None and env_api_raw.strip():
+        key = "".join(env_api_raw.split())
+        if not API_KEY_RE.fullmatch(key):
+            return None, "NONLOCALLY_API_KEY is not a valid nlm_ key"
+        return key, None
+
+    api_path = _default_api_key_path()
+    try:
+        key = _read_key_file_no_symlink(
+            api_path, "API key", check_parent_symlink=True
+        )
+    except FileNotFoundError:
+        return None, f"no market key saved at {market_path} and no API key saved at {api_path}"
+    except AssetCliError as exc:
+        return None, str(exc)
+
+    if not API_KEY_RE.fullmatch(key):
+        return None, f"invalid nlm_ key in {api_path}"
     return key, None
 
 
@@ -1012,11 +1054,22 @@ def _auto_link_research_project(
     label: str,
     *,
     timeout: float = 15.0,
+    key_file: str | None = None,
 ) -> tuple[str, str | None]:
     """Attach published_url to research.nonlocally.org/p/<project_id>. Never raises."""
-    market_key, key_err = load_market_key_optional()
+    market_key, key_err = load_market_key_optional(key_file=key_file)
     if not market_key:
         return "failed", key_err or "no market key saved"
+    is_nlm = market_key.startswith("nlm_")
+
+    def _with_market_403_hint(status: int, err: str) -> str:
+        if status == 403 and is_nlm:
+            return (
+                f"{err} — if this nlm_ key lacks the 'market' scope, enable 'market' at "
+                f"{DEVELOPER_KEYS_URL} and save with: pbpaste | save-api-key --replace "
+                "(or keep a bnty_ key in market-key)"
+            )
+        return err
 
     raw_market_url = os.environ.get("NONLOCALLY_MARKET_URL", DEFAULT_MARKET_URL)
     try:
@@ -1031,7 +1084,7 @@ def _auto_link_research_project(
     def _fetch_project() -> tuple[dict[str, Any] | None, str | None]:
         st, raw, err = _market_request_json("GET", proj_url, market_key, timeout=timeout)
         if st < 200 or st >= 300:
-            return None, err or f"HTTP {st}"
+            return None, _with_market_403_hint(st, err or f"HTTP {st}")
         obj = _extract_project_payload(raw)
         if obj is None:
             return None, "unexpected project response format"
@@ -1074,7 +1127,7 @@ def _auto_link_research_project(
             timeout=timeout,
         )
         if put_status < 200 or put_status >= 300:
-            return "failed", put_err or f"HTTP {put_status}"
+            return "failed", _with_market_403_hint(put_status, put_err or f"HTTP {put_status}")
 
         # Re-GET once after PUT to detect concurrent writes that may have overwritten our link.
         verify_proj, verify_err = _fetch_project()
@@ -1479,6 +1532,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
                     target_url,
                     effective_title or slug,
                     timeout=min(client._timeout, 20.0),
+                    key_file=getattr(args, "key_file", None),
                 )
                 if link_status == "skipped_unknown_fields":
                     link_note = (

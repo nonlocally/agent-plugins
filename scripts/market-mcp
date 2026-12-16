@@ -2,28 +2,42 @@
 """Stdio-to-Streamable-HTTP MCP bridge for the nonlocally research market.
 
 Reads JSON-RPC 2.0 messages (one per line) on stdin, attaches your saved market
-key from ~/.config/nonlocally/market-key (or $XDG_CONFIG_HOME/nonlocally/market-key),
-forwards each message to https://market.nonlocally.org/mcp/, and writes responses
-on stdout. The key stays in its file and is never printed or written elsewhere.
+key (NONLOCALLY_MARKET_API_KEY > ~/.config/nonlocally/market-key >
+NONLOCALLY_API_KEY > ~/.config/nonlocally/api-key), forwards each message to
+https://market.nonlocally.org/mcp/, and writes responses on stdout. The key
+stays in its file (or env) and is never printed or written elsewhere.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
+import errno
 import json
 import os
 import re
 import signal
+import stat
 import sys
 import threading
 import urllib.error
 import urllib.request
 from typing import Any
 
-VERSION = "0.11.6"
+VERSION = "0.12.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
-KEY_RE = re.compile(r"^bnty_[a-z2-7]{12}_[a-z2-7]{40}$")
+BNTY_KEY_RE = re.compile(r"^bnty_[a-z2-7]{12}_[a-z2-7]{40}$")
+NLM_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
+_NLM_SECRET_RE = re.compile(r"nlm_[A-Za-z0-9._-]+")
+_BNTY_SECRET_RE = re.compile(r"bnty_[A-Za-z0-9_-]+")
+_BEARER_SECRET_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_MAX_KEY_FILE_BYTES = 4096
 DEFAULT_TIMEOUT = 120
+_NLM_403_HINT = (
+    " (if using a central nlm_ API key, enable the 'market' scope at "
+    "https://mit.nonlocally.org/keys and save with: pbpaste | save-api-key --replace, "
+    "or keep a bnty_ key in ~/.config/nonlocally/market-key via save-market-key)"
+)
 
 _stdout_lock = threading.Lock()
 _state_lock = threading.Lock()
@@ -31,31 +45,125 @@ _session_id: str | None = None
 _protocol_version: str | None = None
 
 
-def _key_path() -> str:
+def _scrub_secrets(text: str, extra: str | None = None) -> str:
+    cleaned = text
+    if extra and len(extra) >= 6 and extra in cleaned:
+        cleaned = cleaned.replace(extra, "[REDACTED]")
+    cleaned = _NLM_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = _BNTY_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = _BEARER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
+    return cleaned
+
+
+def _config_dir() -> str:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "nonlocally", "market-key")
+    return os.path.join(base, "nonlocally")
+
+
+def _key_path() -> str:
+    return os.path.join(_config_dir(), "market-key")
+
+
+def _api_key_path() -> str:
+    return os.path.join(_config_dir(), "api-key")
+
+
+def _read_key_file_no_symlink(path: str, label: str) -> tuple[str | None, str | None, bool]:
+    """Read a private key file safely without following symlinks.
+
+    Returns (key, error_message, file_existed).
+    """
+    parent = os.path.dirname(path)
+    if os.path.islink(parent):
+        return None, f"nonlocally market: refusing to read {label} from symlinked directory {parent}.", True
+    if os.path.islink(path):
+        return None, f"nonlocally market: refusing to read {label} from symlink {path}.", True
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, None, False
+        if exc.errno == errno.ELOOP:
+            return None, f"nonlocally market: refusing to read {label} from symlink {path}.", True
+        return None, f"nonlocally market: cannot read {label} at {path}: {exc.strerror or exc}", True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"nonlocally market: {label} path is not a regular file: {path}", True
+        if st.st_size > _MAX_KEY_FILE_BYTES:
+            return None, f"nonlocally market: {label} file is unexpectedly large: {path}", True
+        with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as handle:
+            fd = -1
+            raw = handle.read(_MAX_KEY_FILE_BYTES + 1)
+    except UnicodeDecodeError:
+        return None, f"nonlocally market: {label} file is not valid UTF-8: {path}", True
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return "".join(raw.split()), None, True
 
 
 def _load_key() -> tuple[str | None, str | None]:
-    path = _key_path()
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            raw = handle.read()
-    except OSError:
+    env_market = os.environ.get("NONLOCALLY_MARKET_API_KEY")
+    if env_market is not None and env_market.strip():
+        key = "".join(env_market.split())
+        if BNTY_KEY_RE.fullmatch(key) or NLM_KEY_RE.fullmatch(key):
+            return key, None
         return None, (
-            f"nonlocally market: no key at {path}. Sign in at "
-            "https://research.nonlocally.org/keys, create a key, and save it "
-            "with the plugin's save-market-key script."
+            "nonlocally market: NONLOCALLY_MARKET_API_KEY does not hold a valid "
+            "bnty_ or nlm_ key."
         )
-    key = "".join(raw.split())
-    if not KEY_RE.match(key):
+
+    market_path = _key_path()
+    api_path = _api_key_path()
+
+    raw_mkt, mkt_err, mkt_existed = _read_key_file_no_symlink(market_path, "market key")
+    if mkt_existed:
+        if mkt_err is not None or raw_mkt is None:
+            return None, mkt_err
+        if BNTY_KEY_RE.fullmatch(raw_mkt):
+            return raw_mkt, None
+        if raw_mkt.startswith("nlm_"):
+            return None, (
+                f"nonlocally market: {market_path} holds an nlm_ key; save nlm_ keys at "
+                f"{api_path} with save-api-key (or put a bnty_ key in {market_path})."
+            )
         return None, (
-            f"nonlocally market: {path} does not hold a market key "
+            f"nonlocally market: {market_path} does not hold a market key "
             "(keys start with bnty_). Save one from "
-            "https://research.nonlocally.org/keys there."
+            "https://research.nonlocally.org/keys there, or save an nlm_ key from "
+            "https://mit.nonlocally.org/keys with save-api-key."
         )
-    return key, None
+
+    env_api = os.environ.get("NONLOCALLY_API_KEY")
+    if env_api is not None and env_api.strip():
+        key = "".join(env_api.split())
+        if NLM_KEY_RE.fullmatch(key):
+            return key, None
+        return None, (
+            "nonlocally market: NONLOCALLY_API_KEY does not hold a valid nlm_ key "
+            "(create one at https://mit.nonlocally.org/keys)."
+        )
+
+    raw_api, api_err, api_existed = _read_key_file_no_symlink(api_path, "API key")
+    if api_existed:
+        if api_err is not None or raw_api is None:
+            return None, api_err
+        if NLM_KEY_RE.fullmatch(raw_api):
+            return raw_api, None
+        return None, (
+            f"nonlocally market: {api_path} does not hold a valid nlm_ API key. "
+            "Create one with the 'market' scope at https://mit.nonlocally.org/keys "
+            "and run: pbpaste | save-api-key --replace"
+        )
+
+    return None, (
+        f"nonlocally market: no key at {market_path} or {api_path}. "
+        "Create an nlm_ key with the 'market' scope at https://mit.nonlocally.org/keys "
+        "(save with save-api-key), or sign in at https://research.nonlocally.org/keys "
+        "and save a bnty_ key with the plugin's save-market-key script."
+    )
 
 
 def _endpoint() -> str:
@@ -210,6 +318,7 @@ def _handle_message(msg: Any) -> None:
         if exc.code == 404:
             with _state_lock:
                 _session_id = None
+        is_nlm = key.startswith("nlm_")
         if err_body:
             try:
                 parsed = json.loads(err_body.decode("utf-8", errors="replace"))
@@ -218,20 +327,30 @@ def _handle_message(msg: Any) -> None:
                     and parsed.get("jsonrpc") == "2.0"
                     and "error" in parsed
                 ):
+                    err_obj = parsed.get("error")
+                    if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                        msg_text = _scrub_secrets(err_obj["message"], key)
+                        if exc.code == 403 and is_nlm:
+                            msg_text = f"{msg_text}{_NLM_403_HINT}"
+                            sys.stderr.write(f"nonlocally market: {msg_text}\n")
+                            sys.stderr.flush()
+                        err_obj["message"] = msg_text
                     if msg_id is not None:
                         parsed["id"] = msg_id
                         _emit(parsed)
                     return
             except json.JSONDecodeError:
                 pass
-        detail = _format_http_error(exc.code, err_body)
-        if exc.code == 401:
+        detail = _scrub_secrets(_format_http_error(exc.code, err_body), key)
+        if exc.code == 403 and is_nlm:
+            detail = f"{detail}{_NLM_403_HINT}"
+        if exc.code in (401, 403):
             sys.stderr.write(f"nonlocally market: {detail}\n")
             sys.stderr.flush()
         _emit_error(msg_id, -32000, f"nonlocally market: {detail}")
     except Exception as exc:
         # Never risk echoing secrets in exception messages.
-        detail = f"{type(exc).__name__}: {exc}"
+        detail = _scrub_secrets(f"{type(exc).__name__}: {exc}", key)
         sys.stderr.write(f"nonlocally market: request failed ({detail})\n")
         sys.stderr.flush()
         _emit_error(msg_id, -32000, f"nonlocally market: request failed ({detail})")
