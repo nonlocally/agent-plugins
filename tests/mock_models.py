@@ -90,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
                         {"id": "glm", "hosting": "OpenRouter ZDR", "status": "operational", "response_seconds": 3.2},
                         {
                             "id": "deepseek-v4-1-flash",
-                            "hosting": "OpenRouter ZDR",
+                            "hosting": "Engaging",
                             "status": "operational",
                             "response_seconds": 4.1,
                         },

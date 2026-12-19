@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-VERSION = "0.11.6"
+VERSION = "0.11.7"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 SEMVER_RE = re.compile(r"^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})$")
@@ -39,10 +39,10 @@ CATALOGUE: tuple[dict[str, Any], ...] = (
         "id": "deepseek-v4.1-flash",
         "name": "DeepSeek V4.1 Flash",
         "status_id": "deepseek-v4-1-flash",
-        "routing": "OpenRouter ZDR",
+        "routing": "Self-hosted (Engaging)",
         "vision": True,
-        "context": 131072,
-        "best_for": "Fast reasoning, coding, screenshots/plots (vision)",
+        "context": 262144,
+        "best_for": "Fast self-hosted 8xB200 reasoning, coding, screenshots/plots (vision, OpenRouter ZDR fallback)",
     },
     {
         "id": "kimi-k3.1-pro",
@@ -70,15 +70,6 @@ CATALOGUE: tuple[dict[str, Any], ...] = (
         "vision": True,
         "context": 65536,
         "best_for": "Neutral-atom array physics specialist + vision (Chat Completions / nl-ask)",
-    },
-    {
-        "id": "ergo",
-        "name": "Amazon Ergo",
-        "status_id": "ergo",
-        "routing": "Self-hosted (Engaging)",
-        "vision": False,
-        "context": 262144,
-        "best_for": "Fast self-hosted 8xB200 coding & reasoning, text-only",
     },
     {
         "id": "claude-opus-5-5",
