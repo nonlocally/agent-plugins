@@ -334,7 +334,7 @@ trap 'rm -f "$tmp_body"' EXIT INT TERM
 
 set -- --silent --show-error --fail-with-body --output "$tmp_body" --write-out '%{http_code}' \
   --request "$method" \
-  --user-agent "nonlocally-plugin/0.12.0" \
+  --user-agent "nonlocally-plugin/0.12.1" \
   --header "Accept: application/json"
 
 if [ -n "$body" ]; then

@@ -23,17 +23,9 @@ from typing import Any
 
 API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-DEFAULT_MODEL = "glm"
+DEFAULT_MODEL = "deepseek-v4.1-flash"
 
 MODELS: dict[str, dict[str, Any]] = {
-    "glm": {
-        "label": "GLM-5.3-Flash",
-        "description": "Nonlocally model (OpenRouter ZDR)",
-        "auto_compact_window": None,
-        "max_output_tokens": None,
-        "behaves_as": "claude-sonnet-4-6",
-        "default_effort": "medium",
-    },
     "deepseek-v4.1-flash": {
         "label": "DeepSeek V4.1 Flash",
         "description": "Self-hosted 8xB200 (Engaging, vision, 262k context, OpenRouter ZDR fallback)",
@@ -41,6 +33,14 @@ MODELS: dict[str, dict[str, Any]] = {
         "max_output_tokens": "64000",
         "behaves_as": "claude-sonnet-4-6",
         "default_effort": "high",
+    },
+    "glm": {
+        "label": "GLM-5.3-Flash",
+        "description": "Nonlocally model (OpenRouter ZDR)",
+        "auto_compact_window": None,
+        "max_output_tokens": None,
+        "behaves_as": "claude-sonnet-4-6",
+        "default_effort": "medium",
     },
     "kimi-k3.1-pro": {
         "label": "Kimi K3.1 Pro",

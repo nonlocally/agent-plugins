@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.12.0"
+VERSION = "0.12.1"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_ASSETS_URL = "https://artifact.nonlocally.org"
 DEFAULT_MARKET_URL = "https://market.nonlocally.org"

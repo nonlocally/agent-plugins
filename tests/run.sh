@@ -650,6 +650,21 @@ assert senv["CLAUDE_CODE_USE_MANTLE"] == ""
 assert senv["CLAUDE_CODE_USE_ANTHROPIC_AWS"] == ""
 ' "$out" "$API_KEY"
 
+out=$("$NL_CLAUDE" --dry-run -p "Reply PONG")
+check "nl-claude: bare invocation defaults to deepseek-v4.1-flash (180k auto-compact, 64k output, high effort)" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+s = json.load(open(d["settings_path"]))
+assert d["env"]["ANTHROPIC_MODEL"] == "deepseek-v4.1-flash"
+assert d["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "180000"
+assert d["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "64000"
+assert d["effort_level"] == "high"
+assert s["effortLevel"] == "high"
+assert s["modelPicker"]["options"][0]["model"] == "deepseek-v4.1-flash"
+assert d["command"][-2:] == ["-p", "Reply PONG"]
+' "$out"
+
 out=$("$NL_CLAUDE" --dry-run claude-opus-5-5)
 check "nl-claude: claude-opus-5-5 caps max_output_tokens at 128000 and omits Sonnet behavesAs" \
   python3 -c '
@@ -914,12 +929,12 @@ check "nl-codex: --list omits retired ergo and shows deepseek (262144) + short a
   bash -c '! grep -q "^ergo " <<<"$1" && grep -q "^deepseek-v4.1-flash.*context 262144" <<<"$1" && grep -q "\[alias: deepseek\]" <<<"$1" && grep -q "\[alias: kimi\]" <<<"$1" && grep -q "\[alias: inkling\]" <<<"$1" && grep -q "\[alias: opus\]" <<<"$1" && grep -q "\[alias: sol\]" <<<"$1"' _ "$out"
 
 out=$("$NL_CODEX" --dry-run exec "default model")
-check "nl-codex: bare subcommand defaults to glm (262144 ctx)" \
-  python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"glm\"" in cmd and "model_context_window=262144" in cmd and cmd[-2:]==["exec","default model"]' "$out"
+check "nl-codex: bare subcommand defaults to deepseek-v4.1-flash (262144 ctx, 180k auto-compact, high effort)" \
+  python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"deepseek-v4.1-flash\"" in cmd and "model_context_window=262144" in cmd and "model_auto_compact_token_limit=180000" in cmd and "model_reasoning_effort=\"high\"" in cmd and cmd[-2:]==["exec","default model"]' "$out"
 
 out=$("$NL_CODEX" --dry-run e "short alias")
-check "nl-codex: bare 'e' subcommand alias defaults to glm" \
-  python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"glm\"" in cmd and cmd[-2:]==["e","short alias"]' "$out"
+check "nl-codex: bare 'e' subcommand alias defaults to deepseek-v4.1-flash" \
+  python3 -c 'import json,sys; cmd=json.loads(sys.argv[1])["command"]; assert "model=\"deepseek-v4.1-flash\"" in cmd and cmd[-2:]==["e","short alias"]' "$out"
 
 cat >"$T/fake-codex" <<'EOF'
 #!/usr/bin/env python3
@@ -943,6 +958,10 @@ check "nl-ask: sends Bearer key and versioned user-agent" \
   bash -c 'test "$1" = "Bearer $2" && test "$3" = "nonlocally-plugin/$4"' _ \
     "$(last_models 'r["headers"]["authorization"]')" "$API_KEY" \
     "$(last_models 'r["headers"]["user-agent"]')" "$version"
+
+out=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" "default ping")
+check "nl-ask: bare prompt without -m defaults to deepseek-v4.1-flash" \
+  test "$out" = "ECHO[deepseek-v4.1-flash]: default ping"
 
 out=$(printf 'diff line\n' | NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_ASK" -m glm "review this")
 check "nl-ask: combines prompt arg and piped stdin" grep -q "review this" <<<"$out"
