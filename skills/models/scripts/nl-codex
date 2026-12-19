@@ -33,9 +33,9 @@ MODELS: dict[str, dict[str, Any]] = {
     },
     "deepseek-v4.1-flash": {
         "label": "DeepSeek V4.1 Flash",
-        "context_window": 131072,
-        "auto_compact_limit": 100000,
-        "default_effort": "medium",
+        "context_window": 262144,
+        "auto_compact_limit": 180000,
+        "default_effort": "high",
     },
     "kimi-k3.1-pro": {
         "label": "Kimi K3.1 Pro",
@@ -47,12 +47,6 @@ MODELS: dict[str, dict[str, Any]] = {
         "label": "Inkling 2 Mini",
         "context_window": 131072,
         "auto_compact_limit": 100000,
-        "default_effort": "medium",
-    },
-    "ergo": {
-        "label": "Amazon Ergo",
-        "context_window": 262144,
-        "auto_compact_limit": 210000,
         "default_effort": "medium",
     },
     "claude-opus-5-5": {
@@ -79,7 +73,7 @@ MODEL_ALIASES: dict[str, str] = {
     "opus": "claude-opus-5-5",
     "sol": "gpt-6.1-sol",
 }
-VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 CODEX_SUBCOMMANDS = frozenset(
     {
         "exec",
@@ -124,7 +118,7 @@ def _usage() -> str:
     names = ", ".join(MODELS)
     short = ", ".join(alias for alias, target in MODEL_ALIASES.items() if target in MODELS)
     return (
-        "usage: nl-codex [<model>] [--model <id>] [--effort <minimal|low|medium|high|xhigh>] [--keep-apps] [--list] [--dry-run] [--] [codex args...]\n"
+        "usage: nl-codex [<model>] [--model <id>] [--effort <minimal|low|medium|high|xhigh|max>] [--keep-apps] [--list] [--dry-run] [--] [codex args...]\n"
         f"canonical models (default: {DEFAULT_MODEL}): {names}\n"
         f"short aliases: {short}"
     )
@@ -193,7 +187,7 @@ def _parse_args(argv: list[str]) -> tuple[str, str | None, bool, bool, bool, lis
             continue
         if arg == "--effort" and not rest:
             if i + 1 >= len(argv):
-                sys.stderr.write("nl-codex: --effort requires a level (minimal, low, medium, high, xhigh)\n")
+                sys.stderr.write("nl-codex: --effort requires a level (minimal, low, medium, high, xhigh, max)\n")
                 raise SystemExit(2)
             effort = argv[i + 1].strip().lower()
             i += 2
