@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-VERSION = "0.11.7"
+VERSION = "0.12.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 SEMVER_RE = re.compile(r"^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})$")
@@ -118,7 +118,7 @@ def _load_key() -> tuple[str | None, str | None]:
     except OSError:
         return None, (
             f"no model API key at {path}. Create an nlm_ key at "
-            "https://mit.nonlocally.org/workspaces/developer and save it with save-api-key."
+            "https://mit.nonlocally.org/keys and save it with save-api-key."
         )
     key = "".join(raw.split())
     if not API_KEY_RE.match(key):
@@ -346,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
             elif k_code == 401:
                 key_error = (
                     "saved model API key was rejected (401). Create a fresh nlm_ key at "
-                    "https://mit.nonlocally.org/workspaces/developer and run save-api-key --replace."
+                    "https://mit.nonlocally.org/keys and run save-api-key --replace."
                 )
             else:
                 key_error = f"/v1/models check failed ({k_err or f'HTTP {k_code}'})"

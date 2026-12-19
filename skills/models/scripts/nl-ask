@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-VERSION = "0.11.7"
+VERSION = "0.12.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -61,7 +61,7 @@ def _load_key() -> str:
     except OSError:
         sys.stderr.write(
             f"nl-ask: no model API key at {path}. Create an nlm_ key at "
-            "https://mit.nonlocally.org/workspaces/developer and save it with save-api-key.\n"
+            "https://mit.nonlocally.org/keys and save it with save-api-key.\n"
         )
         raise SystemExit(1)
     key = "".join(raw.split())
@@ -129,7 +129,7 @@ def _explain_http_error(code: int, body: bytes, retry_after: str | None, model: 
     detail = detail[:400]
     hint = ""
     if code == 401:
-        hint = " (check or replace your nlm_ key at https://mit.nonlocally.org/workspaces/developer)"
+        hint = " (check or replace your nlm_ key at https://mit.nonlocally.org/keys)"
     elif code == 403:
         hint = f" (make sure '{model}' is ticked on your nlm_ key)"
     elif code == 429:

@@ -95,22 +95,231 @@ case "$lower_path_only/" in
     ;;
 esac
 
-file="${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/propagator-key"
-if [ ! -r "$file" ]; then
-  echo "nlprop-api: no saved key at $file. Get an nlprop_ key at https://propagator.nonlocally.org and save it with save-compute-key first." >&2
-  exit 1
+NLPROP_RE='^nlprop_[A-Za-z0-9_-]+$'
+NLM_RE='^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$'
+
+strip_ws() {
+  printf '%s' "$1" | tr -d '\r\n' | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//'
+}
+
+is_nlprop() {
+  printf '%s\n' "$1" | grep -Eq "$NLPROP_RE"
+}
+
+is_nlm() {
+  printf '%s\n' "$1" | grep -Eq "$NLM_RE"
+}
+
+is_trusted_central_nlm_target() {
+  _scheme=$1
+  _auth=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+  case "$_auth" in
+    "[::1]" | "[::1]:"*)
+      _port=${_auth#"[::1]"}
+      [ -z "$_port" ] || printf '%s\n' "${_port#:}" | grep -Eq '^[0-9]+$' || return 1
+      [ "$_scheme" = "http" ] || [ "$_scheme" = "https" ]
+      return $?
+      ;;
+  esac
+  case "$_auth" in
+    *:*)
+      _host=${_auth%:*}
+      _port=${_auth##*:}
+      printf '%s\n' "$_port" | grep -Eq '^[0-9]+$' || return 1
+      ;;
+    *)
+      _host=$_auth
+      ;;
+  esac
+  case "$_host" in
+    127.0.0.1 | localhost)
+      [ "$_scheme" = "http" ] || [ "$_scheme" = "https" ]
+      return $?
+      ;;
+  esac
+  [ "$_scheme" = "https" ] || return 1
+  printf '%s\n' "$_host" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org$'
+}
+
+read_json_api_key() {
+  cfg_path=$1
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "nlprop-api: python3 is required to read JSON config at $cfg_path." >&2
+    exit 1
+  fi
+  python3 -I -c '
+import json, sys
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except FileNotFoundError:
+    sys.exit(0)
+except Exception as exc:
+    sys.stderr.write(f"nlprop-api: failed to parse config file {path}: {exc}\n")
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.stderr.write(f"nlprop-api: config file {path} must contain a JSON object.\n")
+    sys.exit(1)
+val = data.get("api_key")
+if val is not None and not isinstance(val, str):
+    sys.stderr.write(f"nlprop-api: config file {path} field api_key must be a string.\n")
+    sys.exit(1)
+if isinstance(val, str):
+    cleaned = val.replace("\r", "").replace("\n", "").strip(" \t")
+    if cleaned:
+        sys.stdout.write(cleaned)
+' "$cfg_path"
+}
+
+xdg_root="${XDG_CONFIG_HOME:-$HOME/.config}"
+cfg_dir="$xdg_root/nonlocally"
+prop_file="$cfg_dir/propagator-key"
+api_file="$cfg_dir/api-key"
+legacy_cfg_file="$xdg_root/nlprop/config.json"
+explicit_cfg=$(strip_ws "${NLPROP_CONFIG_PATH:-${NLPROP_CONFIG:-}}")
+
+key=""
+key_kind=""
+
+# 1. NLPROP_API_KEY env var (nlprop_ or nlm_)
+env_nlprop=$(strip_ws "${NLPROP_API_KEY:-}")
+if [ -n "$env_nlprop" ]; then
+  if is_nlprop "$env_nlprop"; then
+    key=$env_nlprop
+    key_kind=nlprop
+  elif is_nlm "$env_nlprop"; then
+    key=$env_nlprop
+    key_kind=nlm
+  else
+    echo "nlprop-api: NLPROP_API_KEY does not hold a valid nlprop_ or nlm_ API key." >&2
+    exit 1
+  fi
 fi
 
-key=$(tr -d '\r\n' <"$file" | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
-if ! printf '%s\n' "$key" | grep -Eq '^nlprop_[A-Za-z0-9_-]+$'; then
-  echo "nlprop-api: $file does not hold a valid nlprop_ API key." >&2
+# 2. NLPROP_CONFIG_PATH / NLPROP_CONFIG JSON (if explicitly set)
+if [ -z "$key" ] && [ -n "$explicit_cfg" ]; then
+  cfg_key=$(read_json_api_key "$explicit_cfg")
+  if [ -n "$cfg_key" ]; then
+    if is_nlprop "$cfg_key"; then
+      key=$cfg_key
+      key_kind=nlprop
+    elif is_nlm "$cfg_key"; then
+      key=$cfg_key
+      key_kind=nlm
+    else
+      echo "nlprop-api: $explicit_cfg does not hold a valid nlprop_ or nlm_ API key." >&2
+      exit 1
+    fi
+  fi
+fi
+
+# 3. ${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/propagator-key (nlprop_ or nlm_)
+if [ -z "$key" ] && { [ -e "$prop_file" ] || [ -L "$prop_file" ]; }; then
+  if [ -L "$cfg_dir" ]; then
+    echo "nlprop-api: refusing to read compute key from symlinked directory $cfg_dir." >&2
+    exit 1
+  fi
+  if [ -L "$prop_file" ]; then
+    echo "nlprop-api: refusing to read compute key from symlink $prop_file." >&2
+    exit 1
+  fi
+  if [ ! -f "$prop_file" ] || [ ! -r "$prop_file" ]; then
+    echo "nlprop-api: cannot read compute key at $prop_file." >&2
+    exit 1
+  fi
+  raw_key=$(strip_ws "$(cat "$prop_file")")
+  if [ -z "$raw_key" ]; then
+    echo "nlprop-api: $prop_file is empty." >&2
+    exit 1
+  fi
+  if is_nlprop "$raw_key"; then
+    key=$raw_key
+    key_kind=nlprop
+  elif is_nlm "$raw_key"; then
+    key=$raw_key
+    key_kind=nlm
+  else
+    echo "nlprop-api: $prop_file does not hold a valid nlprop_ or nlm_ API key." >&2
+    exit 1
+  fi
+fi
+
+# 4. Legacy ~/.config/nlprop/config.json (if present and explicit config env was not set)
+if [ -z "$key" ] && [ -z "$explicit_cfg" ] && [ -r "$legacy_cfg_file" ]; then
+  cfg_key=$(read_json_api_key "$legacy_cfg_file")
+  if [ -n "$cfg_key" ]; then
+    if is_nlprop "$cfg_key"; then
+      key=$cfg_key
+      key_kind=nlprop
+    elif is_nlm "$cfg_key"; then
+      key=$cfg_key
+      key_kind=nlm
+    else
+      echo "nlprop-api: $legacy_cfg_file does not hold a valid nlprop_ or nlm_ API key." >&2
+      exit 1
+    fi
+  fi
+fi
+
+# 5. NONLOCALLY_API_KEY env var (central nlm_ key; trusted Nonlocally/loopback hosts only)
+if [ -z "$key" ]; then
+  env_api=$(strip_ws "${NONLOCALLY_API_KEY:-}")
+  if [ -n "$env_api" ] || [ -e "$api_file" ] || [ -L "$api_file" ]; then
+    if ! is_trusted_central_nlm_target "$base_scheme" "$base_authority"; then
+      echo "nlprop-api: refusing to send central Nonlocally API key (nlm_) fallback to non-Nonlocally host '$base_authority'." \
+        "Set NLPROP_API_KEY or save an explicit key in $prop_file for custom hosts." >&2
+      exit 1
+    fi
+  fi
+  if [ -n "$env_api" ]; then
+    if is_nlm "$env_api"; then
+      key=$env_api
+      key_kind=nlm
+    else
+      echo "nlprop-api: NONLOCALLY_API_KEY does not hold a valid nlm_ API key (create one at https://mit.nonlocally.org/keys)." >&2
+      exit 1
+    fi
+  fi
+fi
+
+# 6. ${XDG_CONFIG_HOME:-$HOME/.config}/nonlocally/api-key (central nlm_ key)
+if [ -z "$key" ] && { [ -e "$api_file" ] || [ -L "$api_file" ]; }; then
+  if [ -L "$cfg_dir" ]; then
+    echo "nlprop-api: refusing to read API key from symlinked directory $cfg_dir." >&2
+    exit 1
+  fi
+  if [ -L "$api_file" ]; then
+    echo "nlprop-api: refusing to read API key from symlink $api_file." >&2
+    exit 1
+  fi
+  if [ ! -f "$api_file" ] || [ ! -r "$api_file" ]; then
+    echo "nlprop-api: cannot read API key at $api_file." >&2
+    exit 1
+  fi
+  raw_key=$(strip_ws "$(cat "$api_file")")
+  if [ -z "$raw_key" ]; then
+    echo "nlprop-api: $api_file is empty." >&2
+    exit 1
+  fi
+  if is_nlm "$raw_key"; then
+    key=$raw_key
+    key_kind=nlm
+  else
+    echo "nlprop-api: $api_file does not hold a valid nlm_ API key (create one with 'compute' scope at https://mit.nonlocally.org/keys and run: pbpaste | save-api-key --replace)." >&2
+    exit 1
+  fi
+fi
+
+if [ -z "$key" ]; then
+  echo "nlprop-api: no saved key at $prop_file or $api_file. Create an nlm_ key with the 'compute' scope at https://mit.nonlocally.org/keys (save with save-api-key), or get an nlprop_ key at https://propagator.nonlocally.org (save with save-compute-key)." >&2
   exit 1
 fi
 
 curl_cfg=$(printf 'header = "Authorization: Bearer %s"\n' "$key")
 
 if [ -n "${PROP_SERVERLESS_ID_TOKEN:-}" ]; then
-  id_token=$(printf '%s' "$PROP_SERVERLESS_ID_TOKEN" | tr -d '\r\n' | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')
+  id_token=$(strip_ws "$PROP_SERVERLESS_ID_TOKEN")
   if [ -n "$id_token" ]; then
     if ! printf '%s\n' "$id_token" | grep -Eq '^[A-Za-z0-9._-]+$'; then
       echo "nlprop-api: PROP_SERVERLESS_ID_TOKEN contains invalid header characters." >&2
@@ -120,13 +329,31 @@ if [ -n "${PROP_SERVERLESS_ID_TOKEN:-}" ]; then
   fi
 fi
 
-set -- --silent --show-error --fail-with-body --write-out '\n' \
+tmp_body=$(mktemp)
+trap 'rm -f "$tmp_body"' EXIT INT TERM
+
+set -- --silent --show-error --fail-with-body --output "$tmp_body" --write-out '%{http_code}' \
   --request "$method" \
-  --user-agent "nonlocally-plugin/0.11.7" \
+  --user-agent "nonlocally-plugin/0.12.0" \
   --header "Accept: application/json"
 
 if [ -n "$body" ]; then
   set -- "$@" --header "Content-Type: application/json" --data-binary "$body"
 fi
 
-printf '%s\n' "$curl_cfg" | curl -q -g --proto =https,http --max-redirs 0 -K - "$@" "$base$path"
+curl_rc=0
+http_code=$(printf '%s\n' "$curl_cfg" | curl -q -g --proto =https,http --max-redirs 0 -K - "$@" "$base$path") || curl_rc=$?
+
+if [ -s "$tmp_body" ]; then
+  cat "$tmp_body"
+  printf '\n'
+elif [ "$curl_rc" -eq 0 ]; then
+  printf '\n'
+fi
+
+if [ "$curl_rc" -ne 0 ]; then
+  if [ "$http_code" = "403" ] && [ "$key_kind" = "nlm" ]; then
+    echo "nlprop-api: HTTP 403 with your nlm_ API key. Enable the 'compute' scope at https://mit.nonlocally.org/keys and run 'pbpaste | save-api-key --replace' (or save an nlprop_ key with save-compute-key)." >&2
+  fi
+  exit "$curl_rc"
+fi

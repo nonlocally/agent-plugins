@@ -35,16 +35,29 @@ Statuses, API value → the site's word (use the site's words with people):
 
 ## Key setup
 
-The `market` MCP server reads the person's key from `~/.config/nonlocally/market-key` each time it
-connects. If the market tools are missing, or fail with 401 or `unauthorized`:
+The `market` MCP server and `market-api` accept either a central Nonlocally `nlm_` key (with the
+`market` scope enabled at https://mit.nonlocally.org/keys) or a legacy `bnty_` market key.
+Credential lookup precedence:
 
-1. The person signs in at https://research.nonlocally.org/keys with their mit.nonlocally.org
-   account and creates a key. Their first key creates their account with 1000 TFT.
-2. They save it from a terminal (or in Claude Code, with a leading `!`):
-   `pbpaste | <skill base directory>/scripts/save-market-key`
-   (`save-market-key < file` also works; `--replace` swaps in a new key).
-3. They reconnect `market` (in Claude Code: `/mcp`) or start a new session, and check with
-   `my_account`.
+1. `NONLOCALLY_MARKET_API_KEY` env var (`bnty_` or `nlm_`)
+2. `~/.config/nonlocally/market-key` (or `$XDG_CONFIG_HOME/nonlocally/market-key`; legacy `bnty_` key)
+3. `NONLOCALLY_API_KEY` env var (central `nlm_` key)
+4. `~/.config/nonlocally/api-key` (or `$XDG_CONFIG_HOME/nonlocally/api-key`; central `nlm_` key)
+
+If the market tools are missing, or fail with `401`/`403` or `unauthorized`:
+
+- **Recommended (single central `nlm_` key):**
+  1. Sign in at https://mit.nonlocally.org/keys, create an `nlm_` key with the **`market`** scope
+     enabled (alongside any models, `assets`, or `compute` scopes you want), and copy it.
+  2. Save it from a terminal (or in Claude Code, with a leading `!`):
+     `pbpaste | save-api-key` (or `pbpaste | save-api-key --replace` to update an existing key).
+- **Legacy service-specific `bnty_` key:**
+  1. Sign in at https://research.nonlocally.org/keys with your mit.nonlocally.org account and
+     create a `bnty_` key (your first key creates your account with 1000 TFT).
+  2. Save it from a terminal:
+     `pbpaste | <skill base directory>/scripts/save-market-key`
+     (`save-market-key < file` also works; `--replace` swaps in a new key).
+- Reconnect `market` (in Claude Code: `/mcp`) or start a new session, and check with `my_account`.
 
 Never ask for a key in the chat. Never print, log or echo a key, or put one on a command line.
 

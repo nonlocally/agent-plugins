@@ -25,16 +25,18 @@ https://docs.nonlocally.org/models/ and https://docs.nonlocally.org/connect-codi
 OpenRouter ZDR routes enforce zero data retention and carry per-user ($7/day) and site-wide
 ($50/day) caps that reset at 00:00 UTC. Every account may run up to 8 concurrent requests.
 
-## Key setup (`nlm_` model API key)
+## Key setup (central `nlm_` API key)
 
-All `models` scripts read the scoped `nlm_` inference key from `~/.config/nonlocally/api-key`
-(or `$XDG_CONFIG_HOME/nonlocally/api-key`). The key stays in that `0600` file and never enters
-global Claude Code or Codex settings.
+All `models` scripts read the scoped `nlm_` key from `~/.config/nonlocally/api-key`
+(or `$XDG_CONFIG_HOME/nonlocally/api-key`). That same central `nlm_` key also works automatically
+for `assets`, `market`, and `compute` when those scopes are ticked. The key stays in that `0600`
+file and never enters global Claude Code or Codex settings.
 
 If a script reports a missing or rejected key:
 
-1. The person signs in at https://mit.nonlocally.org/workspaces/developer, clicks **Create
-   credential**, ticks the models they want, and copies the `nlm_` key (shown once).
+1. The person signs in at https://mit.nonlocally.org/keys, clicks **Create credential**, ticks the
+   models and scopes they want (`models`, `assets`, `market`, `compute`), and copies the `nlm_`
+   key (shown once).
    Do not use the `sk-` website key from Settings → Account: the gateway rejects it with `401`.
 2. They save it from a terminal (or in Claude Code with a leading `!`):
    `pbpaste | <skill base directory>/scripts/save-api-key`

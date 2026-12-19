@@ -32,14 +32,17 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.11.7"
+VERSION = "0.12.0"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 DEFAULT_URL = "https://propagator.nonlocally.org"
+CENTRAL_KEYS_URL = "https://mit.nonlocally.org/keys"
 
 ENV_URL = "NLPROP_URL"
 ENV_PROPAGATOR_URL = "PROPAGATOR_URL"
 ENV_API_KEY = "NLPROP_API_KEY"
+ENV_CENTRAL_API_KEY = "NONLOCALLY_API_KEY"
 ENV_CONFIG_PATH = "NLPROP_CONFIG_PATH"
+ENV_CONFIG_ALT = "NLPROP_CONFIG"
 ENV_SERVERLESS_ID_TOKEN = "PROP_SERVERLESS_ID_TOKEN"
 
 MAX_BLOB_BYTES = 268_435_456  # 256 MiB
@@ -50,6 +53,7 @@ MAX_JOB_SPEC_JSON_BYTES = 98_304  # 96 KiB
 _CHUNK_SIZE = 65_536
 _MAX_ERROR_BODY_BYTES = 65_536
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 DATA_CLASSIFICATIONS = (
@@ -120,7 +124,9 @@ DEFAULT_ALLOWED_IMAGE_PREFIXES: tuple[str, ...] = (
 )
 
 _API_KEY_RE = re.compile(r"^nlprop_[A-Za-z0-9_-]+$")
+_NLM_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 _NLPROP_TOKEN_RE = re.compile(r"nlprop_[A-Za-z0-9_-]+")
+_NLM_TOKEN_RE = re.compile(r"nlm_[A-Za-z0-9._-]+")
 _BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s\"'<>?]+)\?[^\s\"'<>]+")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -130,6 +136,11 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _SAFE_GPU_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$")
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+_TRUSTED_NLM_NETLOC_RE = re.compile(
+    r"^(\[::1\]|127\.0\.0\.1|localhost|"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org)"
+    r"(?::([0-9]{1,5}))?$"
+)
 
 _RESERVED_ENV_EXACT: frozenset[str] = frozenset(
     (
@@ -208,7 +219,7 @@ class PropagatorNetworkError(PropagatorError):
 
 
 def scrub_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
-    """Redact nlprop_ keys, Bearer tokens, signed URL query strings, and explicit secrets."""
+    """Redact nlprop_/nlm_ keys, Bearer tokens, signed URL query strings, and explicit secrets."""
     cleaned = text
     for secret in sorted(
         {s for s in extra_secrets if isinstance(s, str) and len(s) >= 6},
@@ -218,6 +229,7 @@ def scrub_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
         if secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     cleaned = _NLPROP_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _NLM_TOKEN_RE.sub("[REDACTED]", cleaned)
     cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _URL_QUERY_RE.sub(r"\1?[REDACTED]", cleaned)
     return cleaned
@@ -239,13 +251,21 @@ def default_key_path(environ: Mapping[str, str] | None = None) -> Path:
     return _nonlocally_config_dir(environ) / "propagator-key"
 
 
+def default_central_api_key_path(environ: Mapping[str, str] | None = None) -> Path:
+    return _nonlocally_config_dir(environ) / "api-key"
+
+
 def default_url_path(environ: Mapping[str, str] | None = None) -> Path:
     return _nonlocally_config_dir(environ) / "propagator-url"
 
 
-def legacy_config_path(environ: Mapping[str, str] | None = None) -> Path:
+def _explicit_config_env(environ: Mapping[str, str] | None = None) -> str:
     env = os.environ if environ is None else environ
-    override = env.get(ENV_CONFIG_PATH, "").strip()
+    return env.get(ENV_CONFIG_PATH, "").strip() or env.get(ENV_CONFIG_ALT, "").strip()
+
+
+def legacy_config_path(environ: Mapping[str, str] | None = None) -> Path:
+    override = _explicit_config_env(environ)
     if override:
         return Path(override).expanduser()
     return _xdg_config_root(environ) / "nlprop" / "config.json"
@@ -255,27 +275,38 @@ def _strip_key_ws(raw: str) -> str:
     return raw.replace("\r", "").replace("\n", "").strip(" \t")
 
 
-def validate_api_key(raw: str) -> str:
+def validate_api_key(raw: str, *, allow_nlprop: bool = True) -> str:
     cleaned = _strip_key_ws(raw)
     if not cleaned:
         raise CliConfigError("Empty Propagator API key.")
-    if cleaned.startswith("nlm_"):
-        raise CliConfigError(
-            "That looks like a model API key (nlm_), not a Propagator compute key (nlprop_)."
-        )
     if cleaned.startswith("bnty_"):
         raise CliConfigError(
-            "That looks like a research market key (bnty_), not a Propagator compute key (nlprop_)."
+            "That looks like a research market key (bnty_), not a Propagator compute key (nlprop_) "
+            "or central Nonlocally API key (nlm_)."
         )
     if cleaned.startswith("sk-"):
         raise CliConfigError(
-            "That looks like a website key (sk-), not a Propagator compute key (nlprop_)."
+            "That looks like a website key (sk-), not a Propagator compute key (nlprop_) "
+            f"or central Nonlocally API key (nlm_). Create an nlm_ key with the 'compute' scope at "
+            f"{CENTRAL_KEYS_URL} or an nlprop_ key at {DEFAULT_URL}."
         )
-    if not _API_KEY_RE.fullmatch(cleaned):
+    if allow_nlprop and _API_KEY_RE.fullmatch(cleaned):
+        return cleaned
+    if _NLM_KEY_RE.fullmatch(cleaned):
+        return cleaned
+    if not allow_nlprop and cleaned.startswith("nlprop_"):
         raise CliConfigError(
-            "Invalid Propagator API key (must start with 'nlprop_' followed by URL-safe characters)."
+            "Expected a central Nonlocally API key (nlm_) in NONLOCALLY_API_KEY / api-key "
+            "(save nlprop_ keys in ~/.config/nonlocally/propagator-key via save-compute-key)."
         )
-    return cleaned
+    if allow_nlprop:
+        raise CliConfigError(
+            f"Invalid Propagator API key (expected an nlprop_ key from {DEFAULT_URL} "
+            f"or a central nlm_ key from {CENTRAL_KEYS_URL})."
+        )
+    raise CliConfigError(
+        f"Invalid central Nonlocally API key (expected nlm_<32 hex>.<43 url-safe chars> from {CENTRAL_KEYS_URL})."
+    )
 
 
 def normalize_url(url: str) -> str:
@@ -350,6 +381,65 @@ def _read_text_if_exists(path: Path) -> str | None:
         raise CliConfigError(f"Failed to read {path}: {exc}") from exc
 
 
+def _is_trusted_central_nlm_url(url: str) -> bool:
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    scheme = parsed.scheme.lower()
+    match = _TRUSTED_NLM_NETLOC_RE.fullmatch(parsed.netloc.lower())
+    if not match:
+        return False
+    host_part, port_part = match.group(1), match.group(2)
+    if port_part is not None:
+        port = int(port_part)
+        if port < 1 or port > 65535:
+            return False
+    if host_part in ("[::1]", "127.0.0.1", "localhost"):
+        return scheme in ("http", "https")
+    return scheme == "https"
+
+
+def _read_key_file_no_symlink(
+    path: Path,
+    label: str,
+    *,
+    check_parent_symlink: bool = False,
+) -> str | None:
+    if check_parent_symlink and path.parent.is_symlink():
+        raise CliConfigError(f"Refusing to read {label} from symlinked directory: {path.parent}")
+    if path.is_symlink():
+        raise CliConfigError(f"Refusing to read {label} from symlink: {path}")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None
+        if exc.errno == errno.ELOOP:
+            raise CliConfigError(f"Refusing to read {label} from symlink: {path}") from exc
+        raise CliConfigError(f"Failed to read {label} at {path}: {exc.strerror or exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CliConfigError(f"{label} path is not a regular file: {path}")
+        if st.st_size > 4096:
+            raise CliConfigError(f"{label} file is unexpectedly large: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as handle:
+            fd = -1
+            return handle.read(4097)
+    except UnicodeDecodeError as exc:
+        raise CliConfigError(f"{label} file is not valid UTF-8: {path}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _load_legacy_json(path: Path) -> tuple[str | None, str | None]:
     raw_text = _read_text_if_exists(path)
     if raw_text is None:
@@ -378,23 +468,28 @@ def resolve_connection(
     require_auth: bool = True,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[str, str | None]:
-    """Resolve (base_url, api_key) with precedence: CLI > env > saved files > default URL."""
+    """Resolve (base_url, api_key).
+
+    Key precedence:
+      1. NLPROP_API_KEY env var (nlprop_ or nlm_)
+      2. NLPROP_CONFIG_PATH / NLPROP_CONFIG JSON (if explicitly set)
+      3. ~/.config/nonlocally/propagator-key (nlprop_ or nlm_)
+      4. Legacy ~/.config/nlprop/config.json
+      5. NONLOCALLY_API_KEY env var (nlm_)
+      6. ~/.config/nonlocally/api-key (central nlm_ key)
+    """
     env = os.environ if environ is None else environ
-    explicit_cfg_env = bool(env.get(ENV_CONFIG_PATH, "").strip())
+    explicit_cfg_env = bool(_explicit_config_env(env))
     legacy_path = legacy_config_path(env)
     legacy_url, legacy_key = _load_legacy_json(legacy_path)
 
     saved_url_raw = _read_text_if_exists(default_url_path(env))
     saved_url = saved_url_raw.strip() if saved_url_raw and saved_url_raw.strip() else None
-    saved_key_raw = _read_text_if_exists(default_key_path(env))
-    saved_key = _strip_key_ws(saved_key_raw) if saved_key_raw and _strip_key_ws(saved_key_raw) else None
 
     if explicit_cfg_env:
         file_url = legacy_url or saved_url
-        file_key = legacy_key or saved_key
     else:
         file_url = saved_url or legacy_url
-        file_key = saved_key or legacy_key
 
     raw_url = (
         (url.strip() if url and url.strip() else None)
@@ -405,16 +500,55 @@ def resolve_connection(
     )
     normalized_url = normalize_url(raw_url)
 
+    resolved_key: str | None = None
     env_key = _strip_key_ws(env.get(ENV_API_KEY, ""))
-    raw_key = env_key or file_key or None
-    if raw_key is not None:
-        raw_key = validate_api_key(raw_key)
-    elif require_auth:
-        raise CliConfigError(
-            f"Missing Propagator API key. Get an nlprop_ key at {DEFAULT_URL}, "
-            "run 'nlprop login', pipe it into 'save-compute-key', or set NLPROP_API_KEY."
+    if env_key:
+        resolved_key = validate_api_key(env_key, allow_nlprop=True)
+    elif explicit_cfg_env and legacy_key:
+        resolved_key = validate_api_key(legacy_key, allow_nlprop=True)
+    else:
+        saved_key_raw = _read_key_file_no_symlink(
+            default_key_path(env), "Propagator API key", check_parent_symlink=True
         )
-    return normalized_url, raw_key
+        if saved_key_raw is not None:
+            resolved_key = validate_api_key(saved_key_raw, allow_nlprop=True)
+        elif not explicit_cfg_env and legacy_key:
+            resolved_key = validate_api_key(legacy_key, allow_nlprop=True)
+        else:
+            central_env_key = _strip_key_ws(env.get(ENV_CENTRAL_API_KEY, ""))
+            central_path = default_central_api_key_path(env)
+            has_central_env = bool(central_env_key)
+            has_central_file = (
+                not has_central_env
+                and (central_path.is_symlink() or central_path.exists())
+            )
+            if has_central_env or has_central_file:
+                if not _is_trusted_central_nlm_url(normalized_url):
+                    if require_auth:
+                        host = urllib.parse.urlsplit(normalized_url).hostname or normalized_url
+                        raise CliConfigError(
+                            f"Refusing to send central Nonlocally API key (nlm_) fallback to "
+                            f"non-Nonlocally host '{host}'. Provide an explicit compute credential "
+                            f"via {ENV_API_KEY} or {default_key_path(env)} (save-compute-key) for custom hosts."
+                        )
+                elif has_central_env:
+                    resolved_key = validate_api_key(central_env_key, allow_nlprop=False)
+                else:
+                    central_raw = _read_key_file_no_symlink(
+                        central_path,
+                        "central Nonlocally API key",
+                        check_parent_symlink=True,
+                    )
+                    if central_raw is not None:
+                        resolved_key = validate_api_key(central_raw, allow_nlprop=False)
+
+    if resolved_key is None and require_auth:
+        raise CliConfigError(
+            f"Missing Propagator API key. Create an nlm_ key with the 'compute' scope at {CENTRAL_KEYS_URL} "
+            f"(save with 'save-api-key'), or get an nlprop_ key at {DEFAULT_URL} "
+            "(run 'nlprop login', pipe it into 'save-compute-key', or set NLPROP_API_KEY)."
+        )
+    return normalized_url, resolved_key
 
 
 def save_credentials(
@@ -428,7 +562,7 @@ def save_credentials(
     normalized_url = normalize_url(url)
     cleaned_key = validate_api_key(api_key)
 
-    if env.get(ENV_CONFIG_PATH, "").strip():
+    if _explicit_config_env(env):
         cfg_path = legacy_config_path(env)
         payload = json.dumps({"url": normalized_url, "api_key": cleaned_key}, indent=2) + "\n"
         _safe_write_private_file(cfg_path, payload)
@@ -1052,7 +1186,9 @@ class PropagatorClient:
             headers["X-Serverless-Authorization"] = f"Bearer {self._serverless_id_token}"
         return headers
 
-    def _raise_for_http_error(self, status: int, raw_body: bytes) -> None:
+    def _raise_for_http_error(
+        self, status: int, raw_body: bytes, *, is_api_request: bool = True
+    ) -> None:
         secrets = self._configured_secrets()
         code = _STATUS_TO_CODE.get(status, "internal_error")
         message = f"HTTP {status}"
@@ -1085,6 +1221,12 @@ class PropagatorClient:
                 elif isinstance(payload, str) and payload.strip():
                     scrubbed = scrub_secrets(payload.strip(), secrets)[:300]
                     message = f"HTTP {status}: {scrubbed}"
+        if is_api_request and status == 403 and self._api_key and self._api_key.startswith("nlm_"):
+            message = (
+                f"{message} — if using a central nlm_ API key, enable the 'compute' scope at "
+                f"{CENTRAL_KEYS_URL} and run 'pbpaste | save-api-key --replace' "
+                "(or save an nlprop_ key with save-compute-key)."
+            )
         raise PropagatorApiError(message, code=code, http_status=status)
 
     def _request_raw(
@@ -1095,6 +1237,7 @@ class PropagatorClient:
         headers: dict[str, str],
         body: bytes | None = None,
         timeout: float | None = None,
+        is_api_request: bool = True,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
@@ -1108,7 +1251,7 @@ class PropagatorClient:
                 err_body = exc.read(_MAX_ERROR_BODY_BYTES)
             with contextlib.suppress(Exception):
                 exc.close()
-            self._raise_for_http_error(exc.code, err_body)
+            self._raise_for_http_error(exc.code, err_body, is_api_request=is_api_request)
             raise AssertionError("unreachable")
         except PropagatorError:
             raise
@@ -1262,6 +1405,7 @@ class PropagatorClient:
 
     def upload_blob(self, target: Mapping[str, Any], data: bytes) -> str | None:
         method, resolved_url, headers = self._prepare_transfer(target)
+        is_api = bool(target.get("requires_api_auth"))
         lower_keys = {k.lower() for k in headers}
         if "content-length" not in lower_keys:
             headers["Content-Length"] = str(len(data))
@@ -1273,9 +1417,10 @@ class PropagatorClient:
             headers=headers,
             body=data,
             timeout=max(self._timeout, 120.0),
+            is_api_request=is_api,
         )
         if not (200 <= status < 300):
-            self._raise_for_http_error(status, resp_body)
+            self._raise_for_http_error(status, resp_body, is_api_request=is_api)
 
         receipt: str | None = None
         hdr_receipt = resp_headers.get("X-Lab-Blob-Receipt")
@@ -1292,6 +1437,7 @@ class PropagatorClient:
 
     def download_blob(self, target: Mapping[str, Any]) -> bytes:
         method, resolved_url, headers = self._prepare_transfer(target)
+        is_api = bool(target.get("requires_api_auth"))
         req = urllib.request.Request(resolved_url, headers=headers, method=method)
         chunks: list[bytes] = []
         total = 0
@@ -1311,7 +1457,7 @@ class PropagatorClient:
                 err_body = exc.read(_MAX_ERROR_BODY_BYTES)
             with contextlib.suppress(Exception):
                 exc.close()
-            self._raise_for_http_error(exc.code, err_body)
+            self._raise_for_http_error(exc.code, err_body, is_api_request=is_api)
             raise AssertionError("unreachable")
         except PropagatorError:
             raise
@@ -2162,10 +2308,10 @@ def _cmd_login(args: argparse.Namespace) -> int:
         raw_key = sys.stdin.readline(4096)
     elif sys.stdin.isatty():
         print(
-            f"Create a self-serve Propagator compute API key (nlprop_...) at {normalized_url}",
+            f"Create an nlm_ key with the 'compute' scope at {CENTRAL_KEYS_URL} (or an nlprop_ key at {normalized_url})",
             file=sys.stderr,
         )
-        raw_key = getpass.getpass("Propagator API key (nlprop_..., hidden): ", stream=sys.stderr)
+        raw_key = getpass.getpass("Propagator API key (nlprop_... or nlm_..., hidden): ", stream=sys.stderr)
     elif os.environ.get(ENV_API_KEY, "").strip():
         raw_key = os.environ[ENV_API_KEY]
     else:
@@ -2795,7 +2941,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _env_secrets() -> list[str]:
     secrets: list[str] = []
-    for var in (ENV_API_KEY, ENV_SERVERLESS_ID_TOKEN):
+    for var in (ENV_API_KEY, ENV_CENTRAL_API_KEY, ENV_SERVERLESS_ID_TOKEN):
         val = os.environ.get(var, "").strip()
         if val:
             secrets.append(val)

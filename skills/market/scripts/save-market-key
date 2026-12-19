@@ -36,6 +36,13 @@ else
 fi
 
 key=$(printf '%s' "$line" | tr -d ' \t\r\n')
+case "$key" in
+  nlm_*)
+    echo "That looks like a central Nonlocally API key (nlm_), not a bnty_ market key." \
+      "Save nlm_ keys with save-api-key instead (enable the 'market' scope at https://mit.nonlocally.org/keys). Nothing was saved." >&2
+    exit 1
+    ;;
+esac
 if ! printf '%s' "$key" | grep -Eq '^bnty_[a-z2-7]{12}_[a-z2-7]{40}$'; then
   echo "That is not a market key: keys look like bnty_ followed by lowercase letters and digits." \
     "Nothing was saved." >&2
