@@ -264,9 +264,6 @@ def _validate_wc_report(
     elif q_mp is not None and q_env is not None and (q_mp <= 0.0 or q_env <= 0.0):
         violations.append(f"non-positive benchmark Q (Q_mp={q_mp}, Q_env={q_env})")
 
-    if metrics.get("q_is_lower_bound") is True:
-        warnings.append(f"Q is a lower bound (decay_times_covered={metrics.get('decay_times_covered')} < 3.0)")
-
     neo4j = receipt.get("neo4j_shared_refs")
     if isinstance(neo4j, dict):
         if neo4j.get("direct_write_forbidden") is not True:
@@ -274,10 +271,24 @@ def _validate_wc_report(
         if effective_cls == "lab_private_nda" and neo4j.get("eligible") is True:
             violations.append("lab_private_nda run cannot be neo4j_shared eligible")
 
+    seen_norm: set[str] = set()
+    has_lower_bound_warn = False
     if isinstance(validity.get("caveats"), list):
         for cav in validity["caveats"]:
-            if isinstance(cav, str) and cav not in warnings:
-                warnings.append(cav)
+            if not isinstance(cav, str) or not cav.strip():
+                continue
+            norm = " ".join(cav.strip().lower().split())
+            is_lb = "lower bound" in norm and ("q " in norm or norm.startswith("q") or "decay" in norm)
+            if is_lb:
+                if has_lower_bound_warn:
+                    continue
+                has_lower_bound_warn = True
+            if norm not in seen_norm:
+                seen_norm.add(norm)
+                warnings.append(cav.strip())
+
+    if metrics.get("q_is_lower_bound") is True and not has_lower_bound_warn:
+        warnings.append(f"Q is a lower bound (decay_times_covered={metrics.get('decay_times_covered')} < 3.0)")
 
     summary = {
         "wc_id": receipt.get("wc_id"),

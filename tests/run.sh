@@ -6286,7 +6286,7 @@ wc_pass = {
         "mirror_decay_left_slope": 2.73, "mirror_decay_right_slope": -2.74,
         "center_to_edge_drop_db": 52.2, "decay_times_covered": 0.87, "q_is_lower_bound": True,
     },
-    "validity_regime": {"solver_model": "3D FDTD", "dx_nm": 16.0, "run_ps": 40.0, "subpixel_smoothing": True, "symmetry": [0, 0, 0], "caveats": ["Q is a lower bound"]},
+    "validity_regime": {"solver_model": "3D FDTD", "dx_nm": 16.0, "run_ps": 40.0, "subpixel_smoothing": True, "symmetry": [0, 0, 0], "caveats": ["Q is a lower bound: trace (38.0 ps) covers 0.87 decay times (< 3.0)", "Q is a lower bound (decay_times_covered=0.87 < 3.0)"]},
     "domain_completeness": {"full_domain": True, "ringdown_only_analysis": True},
     "criteria": {"estimators_agreement": {"passed": True, "status": "PASS"}, "mode_profile": {"passed": True, "status": "PASS"}},
     "neo4j_shared_refs": {"staging_only": True, "direct_write_forbidden": True, "eligible": True},
@@ -6416,13 +6416,15 @@ sparam_nonpassive["sparam_metrics"]["max_power_sum"] = 1.05
 PYEOF
 
 out=$("$FDTD_SIM_CHECK" "$T/wc_pass.json" --run-manifest "$T/run_pub.json" --job-id job_pub_1 --require-digest --classification public --next "Run dx 12.8 nm convergence" --json)
-check "fdtd-sim-check: validates passing public wc_report + run_manifest and emits markdown receipt with caveats" \
+check "fdtd-sim-check: validates passing public wc_report + run_manifest and emits deduplicated markdown receipt with caveats" \
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["verdict"] == "PASS" and d["receipt_kind"] == "wc_report", d
 assert d["classification"] == "public" and d["job_id"] == "job_pub_1", d
-assert "Q is a lower bound" in d["markdown"] and "foundry_signoff: false" in d["markdown"] and "gs://nonlocally-fdtd-outputs" in d["markdown"], d["markdown"]
+lb_warns = [w for w in d["warnings"] if "lower bound" in w.lower()]
+assert len(lb_warns) == 1 and d["markdown"].lower().count("lower bound") == 1, (lb_warns, d["markdown"])
+assert "foundry_signoff: false" in d["markdown"] and "gs://nonlocally-fdtd-outputs" in d["markdown"], d["markdown"]
 assert "Run dx 12.8 nm convergence" in d["markdown"], d["markdown"]
 ' "$out"
 
@@ -6714,10 +6716,11 @@ for token in (
     "wc_report.json", "photonics_receipt.json",
     "Q_mp", "Q_env", "30 dB", "foundry_signoff: false",
     "lab_private_nda", "nlprop-lab-blobs", "gs://nonlocally-fdtd-outputs",
-    "fdtdx-package-run", "fdtd-sim-check", "fdtd-sim-expert", "Plan-Before-Burn",
+    "fdtdx-package-run", "/output/_raw_tmp", "64 MiB", "show_progress=False",
+    "fdtd-sim-check", "fdtd-sim-expert", "Plan-Before-Burn",
 ):
     assert token in skill_md, f"missing {token!r} in skills/photonics-fdtd/SKILL.md"
-for token in ("compute_modes", "n_si_li", "n_sio2_malitson", "te_fraction", "femwell.thermal", "slab_h", "L_pi", "sax.circuit", "fdtdx-wc-run", "fdtdx.sparam_report.v1", "fdtd-sim-check"):
+for token in ("compute_modes", "n_si_li", "n_sio2_malitson", "te_fraction", "femwell.thermal", "slab_h", "L_pi", "sax.circuit", "fdtdx-wc-run", "/output/_raw_tmp", "64 MiB", "show_progress=False", "fdtdx.sparam_report.v1", "fdtd-sim-check"):
     assert token in recipes_md, f"missing {token!r} in references/solver-recipes.md"
 for token in ("Plan-Before-Burn", "Proof-Carrying Deliverable", "lab_private_nda", "foundry_signoff"):
     assert token in proto_md, f"missing {token!r} in references/contract-protocol.md"

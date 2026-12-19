@@ -2,8 +2,11 @@
 
 Copy-paste recipes aligned with `photonics` (v2) and `fdtdx-gpu` (v2) Propagator images. All
 containers run offline (`--network=none`, `--read-only`, `--tmpfs /tmp`, `UID 1000:1000`); write
-outputs strictly to `/output` (`$NLPROP_OUTPUT_DIR`) and scratch files to `/tmp`. Every recipe
-emits a receipt directly checkable by `fdtd-sim-check`.
+outputs strictly to `/output` (`$NLPROP_OUTPUT_DIR`) and small scratch files (e.g., Gmsh `.msh`
+under a few MB) to `/tmp`. **Never write multi-MB 3D FDTD `.npz` dumps to `/tmp`** (on
+`slurm-aicr` Apptainer, `/tmp` is a `64 MiB` `tmpfs`) — stage large FDTD raw files in
+`/output/_raw_tmp` and remove it after packaging. Every recipe emits a receipt directly checkable
+by `fdtd-sim-check`.
 
 ---
 
@@ -249,25 +252,35 @@ if __name__ == "__main__":
 
 ## Tier 3a/3b — Pinned Work-Contract 3D GPU FDTD & Meep Cross-Check (`fdtdx-gpu` v2)
 
-Always stage raw solver outputs in `/tmp/wc_raw` before calling `fdtdx-package-run` into `/output`
-so packaged files are never recursively re-ingested into `--input-dir`:
+- **CRITICAL Apptainer `/tmp` rule (`64 MiB` `tmpfs`):** On `slurm-aicr` Apptainer, `/tmp` is
+  only `64 MiB`, whereas 3D FDTD dumps (`*_phasor.npz` + `*_raw.npz`) are `80+ MB`! **NEVER**
+  stage raw FDTD outputs under `/tmp/wc_raw`. Stage under `/output/_raw_tmp` (Slurm scratch),
+  package into `/output/packaged` + `/output/heavy-stage`, copy `wc_report.json` to
+  `/output/wc_report.json`, and `rm -rf /output/_raw_tmp`.
+- **Measured Blackwell walltime & silent compute:** `wc-fdtd-khan-sin-nanobeam` (`dx=16 nm`,
+  `40 ps`, `13.9M cells x 1.31M steps`) takes **~38 min** GPU compute (**~44 min** job total) on
+  RTX PRO 6000 Blackwell — set `--walltime 3600` minimum. `show_progress=False` produces silent
+  stdout during GPU time-stepping (normal, not hung).
 
 ```sh
 # 1. Smoke + CPU Meep benchmark parity
 nlprop run --image fdtdx-gpu --classification public --out-dir ./out-smoke -- fdtdx-gpu-smoke
 
 # 2. Pinned Work-Contract replication + canonical 2-tier packaging (published tier)
-nlprop run --image fdtdx-gpu --classification public --out-dir ./out-khan -- \
-  sh -c 'fdtdx-wc-run --wc wc-fdtd-khan-sin-nanobeam --classification public --out-dir /tmp/wc_raw && \
-         fdtdx-package-run --input-dir /tmp/wc_raw --dest-dir /output/packaged \
+nlprop run --image fdtdx-gpu --classification public --walltime 3600 --out-dir ./out-khan -- \
+  sh -c 'set -e; \
+         fdtdx-wc-run --wc wc-fdtd-khan-sin-nanobeam --classification public --out-dir /output/_raw_tmp && \
+         fdtdx-package-run --input-dir /output/_raw_tmp --dest-dir /output/packaged \
            --separate-heavy-dir /output/heavy-stage --project phc-replications \
            --case khan-sin-nanobeam --run-tag khan_m16_dx16_sp_T40_dft640 \
-           --classification public --gcs-bucket gs://nonlocally-fdtd-outputs'
+           --classification public --gcs-bucket gs://nonlocally-fdtd-outputs && \
+         cp /output/_raw_tmp/wc_report.json /output/wc_report.json && \
+         rm -rf /output/_raw_tmp'
 
 # 3. Validate pulled receipt + run_manifest before posting on bus
-fdtd-sim-check ./out-khan/packaged/fdtd-sims/phc-replications/khan-sin-nanobeam/khan_m16_dx16_sp_T40_dft640/wc_report.json \
+fdtd-sim-check ./out-khan/wc_report.json \
   --run-manifest ./out-khan/packaged/fdtd-sims/phc-replications/khan-sin-nanobeam/khan_m16_dx16_sp_T40_dft640/run_manifest.json \
-  --classification public --backend podman-local --trust-zone lab-vetted --markdown
+  --classification public --backend slurm-aicr --trust-zone engaging-federated --markdown
 ```
 
 ---

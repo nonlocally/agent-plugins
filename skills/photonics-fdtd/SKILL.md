@@ -28,7 +28,7 @@ volume, scattering/diffraction, or sub-wavelength tapers).
 | **Tier 0** | Planar GDS layout, routing DRC contracts, offline schematic-vs-layout LVS | `photonics` (v2, multi-arch CPU) | `gdsfactory 9.32.1`, `kfactory 2.2.2`, `klayout 0.30.6`, `elvis-lvs 0.2.1` (`photonics-verify`, `photonics-lvs`, `photonics-contracts`, `photonics-smoke`) | `apple-container` (`lab-vetted`, 4 CPU · 16 GiB · 0 GPU) | 1–15 s |
 | **Tier 1** | 2D waveguide cross-section eigenmodes (`n_eff`, Sellmeier-dispersive `n_g`, TE/TM fraction, core confinement, Cornerstone rib waveguides, coupler supermodes, FabLean corners) & 2D thermal phase shifters | `photonics` (v2, multi-arch CPU) | `femwell 0.1.12`, `meshwell 1.3.8`, `scikit-fem 11.0.0`, `gmsh 4.13.1` | `apple-container` (`lab-vetted`, 4 CPU · 16 GiB · 0 GPU) | 2–30 s |
 | **Tier 2** | Photonic integrated circuit S-parameters, MZI/ring FSR, passivity/unitarity, yield/tolerance sweeps | `photonics` (v2, multi-arch CPU) | `sax 0.18.2`, CPU `jax 0.9.2`, `klujax 0.5.3`, `tidy3d 2.12.0` (spec compat only) | `apple-container` (`lab-vetted`, 4 CPU · 16 GiB · 0 GPU) | 0.5–10 s |
-| **Tier 3** | Full-wave 3D optical cavities (`lambda`, `Q_mp`, `Q_env`, `V_norm`, mirror decay) & Tier 3c waveguide-port S-parameters (MMIs, Y-branches, bends, crossings, grating couplers) | `fdtdx-gpu` (v2, `amd64` GPU) | `fdtdx 0.6.3`, `jax[cuda12] 0.12.1`, CPU `Meep 1.36.0`, `/opt/fdtd/` (`fdtdx-gpu-smoke`, `fdtdx-wc-run`, `fdtdx-wc-check`, `fdtdx-package-run`) | `podman-local` (RTX PRO 6000, fast / NDA) or `slurm-aicr` (multi-GPU public sweeps) | 30 s – 60 min |
+| **Tier 3** | Full-wave 3D optical cavities (`lambda`, `Q_mp`, `Q_env`, `V_norm`, mirror decay) & Tier 3c waveguide-port S-parameters (MMIs, Y-branches, bends, crossings, grating couplers) | `fdtdx-gpu` (v2, `amd64` GPU) | `fdtdx 0.6.3`, `jax[cuda12] 0.12.1`, CPU `Meep 1.36.0`, `/opt/fdtd/` (`fdtdx-gpu-smoke`, `fdtdx-wc-run`, `fdtdx-wc-check`, `fdtdx-package-run`) | `podman-local` (RTX PRO 6000, fast / NDA) or `slurm-aicr` (multi-GPU public sweeps) | 2 min – 60 min (Khan 40 ps: ~38 min compute / ~44 min total) |
 
 **Escalation rule:** Do not launch a 3D GPU FDTD job to compute a straight waveguide `n_eff` or an
 MZI FSR—use Tier 1 (`Femwell`) and Tier 2 (`SAX`) on CPU first, and pass those validated indices
@@ -131,10 +131,20 @@ Never lower `lab_private_nda` to `mit_low_risk_research` or `public` to reach `s
   Route to MIT AICR (`--backend slurm-aicr --gpus 1`..`8 --gpu-model rtx_pro_6000`, `h200`, or
   `b200`) or MIT Engaging (`--backend slurm-engaging`) using your bound Pattern 1 per-UID Slurm
   worker.
+- **Measured Blackwell walltime & silent GPU compute:** On RTX PRO 6000 Blackwell,
+  `wc-fdtd-khan-sin-nanobeam` (`dx=16 nm`, `40 ps`, `13.9M cells x 1.31M steps`) takes **~38 min**
+  of GPU compute (**~44 min** job total including startup/packaging — always pass
+  `--walltime 3600` minimum). Because `show_progress=False` is set in headless runs, stdout stays
+  silent during the GPU time-stepping loop — **this is normal, not a hung job**.
 
 ### 2-Tier FDTD Storage Packaging (`fdtdx-package-run`)
-Package `/output` into the canonical `fdtd-sims/<project>/<case>/<run-tag>/` layout using
+Package raw FDTD outputs into the canonical `fdtd-sims/<project>/<case>/<run-tag>/` layout using
 `fdtdx-package-run` (inside `fdtdx-gpu`) or `package_fdtd_run.py`:
+- **CRITICAL Apptainer `/tmp` 64 MiB limit:** On `slurm-aicr` Apptainer, `/tmp` is only a
+  `64 MiB` `tmpfs`, whereas 3D FDTD dumps (`*_phasor.npz` + `*_raw.npz`) are `80+ MB`! **NEVER**
+  stage multi-MB FDTD raw dumps under `/tmp/wc_raw`. Stage under `/output/_raw_tmp` (Slurm
+  scratch), run `fdtdx-package-run --input-dir /output/_raw_tmp --dest-dir /output/packaged --separate-heavy-dir /output/heavy-stage ...`,
+  copy `wc_report.json` to `/output/wc_report.json`, and `rm -rf /output/_raw_tmp`.
 - Separates lightweight artifacts (`manifest.json`, `info.json`, `analysis.json`, `wc_report.json`,
   `run_manifest.json`, `plots/*.png`, `README.md`) from heavy dumps (`raw/*_raw.npz`,
   `raw/*_phasor.npz`), hashes every file (SHA-256), and links heavy files by URI in
