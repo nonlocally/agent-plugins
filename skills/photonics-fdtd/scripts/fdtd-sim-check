@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""Zero-dependency validator & bus-ready receipt formatter for Propagator photonics/FDTD runs.
+
+Validates:
+  - ``wc_report.json`` (``schema_version: "fdtdx.wc_report.v1"`` from ``fdtdx-gpu`` v2)
+  - ``photonics_receipt.json`` (``profile: "propagator-photonics-v2"`` from ``photonics`` v2)
+  - Optional ``run_manifest.json`` (``schema_version: "fdtdx.run_manifest.v1"``)
+
+Enforces fail-closed physics, TCB Loopholes #1-#3, DataClassification, NDA/URI isolation,
+and credential/hostname hygiene before a simulation result is posted to a bus or tracker.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+VERSION = "0.12.1"
+
+ALLOWED_CLASSIFICATIONS = frozenset({"public", "mit_low_risk_research", "lab_private_nda"})
+ALL_KNOWN_CLASSIFICATIONS = ALLOWED_CLASSIFICATIONS | frozenset({"restricted"})
+_CLASSIFICATION_RANK = {
+    "public": 0,
+    "mit_low_risk_research": 1,
+    "lab_private_nda": 2,
+    "restricted": 3,
+}
+_DIGEST_RE = re.compile(r"^(?:[^@\s]+@)?sha256:[0-9a-f]{64}$")
+_FORBIDDEN_NDA_TOKENS = (
+    "gs://",
+    "storage.googleapis.com",
+    "artifact.nonlocally.org",
+    "drive.google.com",
+)
+_LAB_HOST_PREFIX = "qp" + "ai"
+_SECRET_AND_HOST_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private key material", re.compile(r"-----BEGIN (?:RSA|EC|OPENSSH|PGP) PRIVATE KEY-----")),
+    ("Propagator API key", re.compile(r"\bnlprop_[A-Za-z0-9_-]{8,}\b")),
+    ("Nonlocally API key", re.compile(r"\bnlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{20,}\b")),
+    ("Market API key", re.compile(r"\bbnty_[a-z2-7]{12}_[a-z2-7]{20,}\b")),
+    ("OpenAI-style key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+    ("GitHub PAT", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+    ("Google API key", re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b")),
+    ("internal lab hostname", re.compile(rf"\b{_LAB_HOST_PREFIX}[0-9a-z-]+\b", re.IGNORECASE)),
+    ("tailnet FQDN", re.compile(r"\.tail[0-9a-f]+\.ts\.net\b", re.IGNORECASE)),
+)
+
+
+def _finite(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _load_json(path: Path, label: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise ValueError(f"{label} not found: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"failed to parse {label} ({path}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} root must be a JSON object: {path}")
+    return data
+
+
+def _scan_secrets_and_hosts(text: str, label: str) -> list[str]:
+    hits: list[str] = []
+    for rule_name, pattern in _SECRET_AND_HOST_RULES:
+        if pattern.search(text):
+            hits.append(f"{label}: leaked {rule_name} detected")
+    return hits
+
+
+def _scan_nda_uris(text: str, label: str) -> list[str]:
+    lower = text.lower()
+    hits: list[str] = []
+    for tok in _FORBIDDEN_NDA_TOKENS:
+        if tok in lower:
+            hits.append(f"{label}: forbidden cloud/public URI token {tok!r} under lab_private_nda")
+    return hits
+
+
+def _resolve_classification(
+    cli_cls: str | None,
+    receipt_cls: str | None,
+    manifest_cls: str | None,
+) -> tuple[str | None, list[str]]:
+    violations: list[str] = []
+    sources: list[tuple[str, str]] = []
+    for src, raw in (
+        ("cli", cli_cls),
+        ("receipt", receipt_cls),
+        ("run_manifest", manifest_cls),
+    ):
+        if raw is None:
+            continue
+        clean = str(raw).strip()
+        if clean not in ALL_KNOWN_CLASSIFICATIONS:
+            violations.append(f"{src}: unknown data_classification {clean!r}")
+            continue
+        if clean == "restricted":
+            violations.append(f"{src}: data_classification 'restricted' is fail-closed")
+            continue
+        sources.append((src, clean))
+
+    if not sources:
+        return None, violations
+
+    highest_src, highest_cls = max(sources, key=lambda item: _CLASSIFICATION_RANK[item[1]])
+    if cli_cls is not None:
+        cli_clean = cli_cls.strip()
+        if cli_clean in _CLASSIFICATION_RANK and _CLASSIFICATION_RANK[cli_clean] < _CLASSIFICATION_RANK[highest_cls]:
+            violations.append(
+                f"classification downgrade refused: {highest_src} declares {highest_cls!r}, "
+                f"cannot downgrade to --classification {cli_clean!r}"
+            )
+    if receipt_cls and manifest_cls:
+        r_clean, m_clean = receipt_cls.strip(), manifest_cls.strip()
+        if (
+            r_clean in _CLASSIFICATION_RANK
+            and m_clean in _CLASSIFICATION_RANK
+            and r_clean != m_clean
+        ):
+            violations.append(
+                f"classification mismatch between receipt ({r_clean!r}) and run_manifest ({m_clean!r})"
+            )
+    return highest_cls, violations
+
+
+def _validate_wc_report(
+    receipt: dict[str, Any],
+    *,
+    effective_cls: str | None,
+) -> tuple[str, dict[str, Any], list[str], list[str]]:
+    violations: list[str] = []
+    warnings: list[str] = []
+
+    required = (
+        "schema_version",
+        "wc_id",
+        "wc_version",
+        "wc_source",
+        "solver_versions",
+        "input_classification",
+        "metrics",
+        "validity_regime",
+        "domain_completeness",
+        "criteria",
+        "verdict",
+    )
+    missing = [k for k in required if k not in receipt]
+    if missing:
+        violations.append(f"wc_report.json missing required keys: {', '.join(missing)}")
+
+    if receipt.get("schema_version") != "fdtdx.wc_report.v1":
+        violations.append(f"unsupported wc_report schema_version: {receipt.get('schema_version')!r}")
+    if receipt.get("wc_source") not in ("image_pinned", "job_override"):
+        violations.append(f"invalid wc_source: {receipt.get('wc_source')!r}")
+
+    verdict = str(receipt.get("verdict") or "UNKNOWN")
+    if verdict != "PASS":
+        violations.append(f"wc_report verdict is {verdict!r} (expected 'PASS')")
+
+    criteria = receipt.get("criteria")
+    if not isinstance(criteria, dict) or not criteria:
+        violations.append("wc_report missing non-empty criteria dict")
+    else:
+        failed_crit = [
+            name
+            for name, item in criteria.items()
+            if isinstance(item, dict) and item.get("status") == "FAIL"
+        ]
+        if failed_crit:
+            violations.append(f"failed acceptance criteria: {', '.join(sorted(failed_crit))}")
+
+    metrics = receipt.get("metrics") if isinstance(receipt.get("metrics"), dict) else {}
+    q_mp = _finite(metrics.get("Q_mp"))
+    q_env = _finite(metrics.get("Q_env"))
+    if q_mp is not None and q_env is not None:
+        if q_mp <= 0.0 or q_env <= 0.0:
+            violations.append(f"non-positive Q estimators (Q_mp={q_mp}, Q_env={q_env})")
+        elif abs(q_env / q_mp - 1.0) > 0.10:
+            violations.append(
+                f"Q estimator disagreement >10% (Q_env={q_env}, Q_mp={q_mp})"
+            )
+
+    sl_l = _finite(metrics.get("mirror_decay_left_slope"))
+    sl_r = _finite(metrics.get("mirror_decay_right_slope"))
+    ed_db = _finite(metrics.get("center_to_edge_drop_db"))
+    if sl_l is not None or sl_r is not None:
+        if sl_l is None or sl_r is None or not (sl_l > 0.0 and sl_r < 0.0):
+            violations.append(
+                f"mode fails both-mirror exponential decay (L={sl_l}, R={sl_r} per um)"
+            )
+    if ed_db is not None and ed_db < 30.0:
+        violations.append(f"centre-to-edge drop {ed_db:.2f} dB < 30.0 dB threshold")
+
+    if metrics.get("q_is_lower_bound") is True:
+        cov = metrics.get("decay_times_covered")
+        warnings.append(f"Q is a lower bound (decay_times_covered={cov} < 3.0)")
+
+    neo4j = receipt.get("neo4j_shared_refs")
+    if isinstance(neo4j, dict):
+        if neo4j.get("direct_write_forbidden") is not True:
+            violations.append("neo4j_shared_refs.direct_write_forbidden must be true")
+        if effective_cls == "lab_private_nda" and neo4j.get("eligible") is True:
+            violations.append("lab_private_nda run cannot be neo4j_shared eligible")
+
+    validity = receipt.get("validity_regime") if isinstance(receipt.get("validity_regime"), dict) else {}
+    completeness = (
+        receipt.get("domain_completeness") if isinstance(receipt.get("domain_completeness"), dict) else {}
+    )
+    if isinstance(validity.get("caveats"), list):
+        for cav in validity["caveats"]:
+            if isinstance(cav, str) and cav not in warnings:
+                warnings.append(cav)
+
+    summary = {
+        "wc_id": receipt.get("wc_id"),
+        "wc_version": receipt.get("wc_version"),
+        "wc_source": receipt.get("wc_source"),
+        "tag": receipt.get("tag"),
+        "manifest_sha256": receipt.get("manifest_sha256"),
+        "solver_versions": receipt.get("solver_versions") or {},
+        "metrics": metrics,
+        "validity_regime": validity,
+        "domain_completeness": completeness,
+        "foundry_signoff": False,
+        "neo4j_shared_eligible": (
+            bool(neo4j.get("eligible")) if isinstance(neo4j, dict) else (effective_cls != "lab_private_nda")
+        ),
+    }
+    return verdict, summary, violations, warnings
+
+
+def _validate_photonics_receipt(
+    receipt: dict[str, Any],
+    *,
+    effective_cls: str | None,
+) -> tuple[str, dict[str, Any], list[str], list[str]]:
+    violations: list[str] = []
+    warnings: list[str] = []
+
+    if receipt.get("profile") != "propagator-photonics-v2":
+        violations.append(f"unexpected photonics profile: {receipt.get('profile')!r}")
+    ok_flag = receipt.get("ok") is True
+    verdict = "PASS" if ok_flag else "FAIL"
+    if not ok_flag:
+        violations.append("photonics_receipt ok is not true")
+
+    checks = receipt.get("checks")
+    failed_sections: list[str] = []
+    extracted_metrics: dict[str, Any] = {}
+    if not isinstance(checks, dict) or not checks:
+        violations.append("photonics_receipt missing non-empty checks dict")
+    else:
+        for name, sec in checks.items():
+            if not isinstance(sec, dict) or sec.get("ok") is not True:
+                failed_sections.append(name)
+            pos = sec.get("positive_control") if isinstance(sec, dict) else None
+            if isinstance(pos, dict) and isinstance(pos.get("metrics"), dict):
+                extracted_metrics[name] = pos["metrics"]
+            negs = sec.get("negative_controls") if isinstance(sec, dict) else None
+            if isinstance(negs, list):
+                for neg in negs:
+                    if isinstance(neg, dict) and neg.get("observed_failed") is not True:
+                        violations.append(f"negative control did not fail as expected: {name}/{neg.get('name')}")
+        if failed_sections:
+            violations.append(f"failed photonics subsystems: {', '.join(sorted(failed_sections))}")
+
+    dc = receipt.get("domain_completeness")
+    if not isinstance(dc, dict):
+        violations.append("photonics_receipt missing domain_completeness")
+        dc = {}
+    else:
+        if dc.get("all_negative_controls_verified") is not True:
+            violations.append("domain_completeness.all_negative_controls_verified must be true")
+        if dc.get("foundry_signoff") is not False:
+            violations.append("domain_completeness.foundry_signoff must be false")
+        if dc.get("neo4j_direct_write") is not False:
+            violations.append("domain_completeness.neo4j_direct_write must be false")
+
+    vr = receipt.get("validity_regime")
+    if not isinstance(vr, dict) or not vr:
+        violations.append("photonics_receipt missing validity_regime")
+        vr = {}
+
+    if dc.get("geometry_integrity_lvs") == "not_evaluated":
+        warnings.append("Elvis LVS geometry_integrity is not_evaluated; foundry_signoff is false")
+
+    summary = {
+        "profile": receipt.get("profile"),
+        "elapsed_s": receipt.get("elapsed_s"),
+        "platform": receipt.get("platform") or {},
+        "solver_versions": receipt.get("packages") or {},
+        "checks_passed": sorted(k for k, v in (checks or {}).items() if isinstance(v, dict) and v.get("ok")),
+        "metrics": extracted_metrics,
+        "validity_regime": vr,
+        "domain_completeness": dc,
+        "foundry_signoff": bool(dc.get("foundry_signoff", False)),
+        "neo4j_shared_eligible": effective_cls in ("public", "mit_low_risk_research"),
+    }
+    return verdict, summary, violations, warnings
+
+
+def _validate_run_manifest(
+    run_manifest: dict[str, Any],
+    *,
+    effective_cls: str | None,
+) -> list[str]:
+    violations: list[str] = []
+    if run_manifest.get("schema_version") != "fdtdx.run_manifest.v1":
+        violations.append(f"unexpected run_manifest schema_version: {run_manifest.get('schema_version')!r}")
+    if effective_cls == "lab_private_nda":
+        if run_manifest.get("storage_tier") != "lab_local_nda":
+            violations.append(f"lab_private_nda run_manifest must use storage_tier='lab_local_nda' (got {run_manifest.get('storage_tier')!r})")
+        if run_manifest.get("gcs_bucket") is not None:
+            violations.append("lab_private_nda run_manifest must have gcs_bucket=null")
+        if run_manifest.get("public_artifact_url") is not None:
+            violations.append("lab_private_nda run_manifest must have public_artifact_url=null")
+        if run_manifest.get("neo4j_shared_eligible") is not False:
+            violations.append("lab_private_nda run_manifest must have neo4j_shared_eligible=false")
+    return violations
+
+
+def _format_markdown(result: dict[str, Any]) -> str:
+    status_badge = "PASS" if result["ok"] else "FAIL"
+    kind = result["receipt_kind"]
+    summary = result["summary"]
+    cls = result["classification"] or "unspecified"
+    storage_tier = (
+        "lab_local_nda (nlprop-lab-blobs + lab disk ONLY)"
+        if cls == "lab_private_nda"
+        else "published_gcs (git/artifact + gs://nonlocally-fdtd-outputs)"
+    )
+
+    lines = [
+        f"### Simulation Deliverable Receipt (`{status_badge}`)",
+        f"- **Propagator Job ID:** `{result['job_id'] or '<unspecified>'}`",
+        f"- **Pinned Image Digest:** `{result['image_digest'] or '<unspecified>'}`",
+        f"- **Receipt Type & Verdict:** `{kind}` — **{result['verdict']}** (validation: **{status_badge}**)",
+        f"- **Classification & Storage:** `{cls}` · {storage_tier} (`neo4j_shared_eligible: {str(summary.get('neo4j_shared_eligible', False)).lower()}`)",
+    ]
+
+    if kind == "wc_report":
+        m = summary.get("metrics") or {}
+        lines.append(
+            f"- **Work-Contract:** `{summary.get('wc_id')}` (`v{summary.get('wc_version')}`, source: `{summary.get('wc_source')}`, tag: `{summary.get('tag')}`)"
+        )
+        lines.extend(
+            [
+                "- **Physical Results:**",
+                f"  - `lambda_nm`: `{m.get('lambda_nm')}` | `Q_mp`: `{m.get('Q_mp')}` | `Q_env`: `{m.get('Q_env')}` | `V_norm`: `{m.get('V_norm')}`",
+                f"  - Mirror decay L/R (per um): `{m.get('mirror_decay_left_slope')}` / `{m.get('mirror_decay_right_slope')}` | Centre-to-edge drop: `{m.get('center_to_edge_drop_db')}` dB",
+                f"  - Decay times covered: `{m.get('decay_times_covered')}` | `q_is_lower_bound`: `{m.get('q_is_lower_bound')}`",
+            ]
+        )
+        vr = summary.get("validity_regime") or {}
+        lines.append(
+            f"- **Validity Regime:** {vr.get('solver_model', '3D FDTD')} "
+            f"(`dx_nm={vr.get('dx_nm')}`, `run_ps={vr.get('run_ps')}`, `subpixel={vr.get('subpixel_smoothing')}`, `symmetry={vr.get('symmetry')}`; `foundry_signoff: false`)"
+        )
+    else:
+        m = summary.get("metrics") or {}
+        lines.append(f"- **Subsystems Passed:** `{', '.join(summary.get('checks_passed') or [])}`")
+        fem = m.get("femwell_mode_solver") or {}
+        sax = m.get("sax_circuit_simulator") or {}
+        if fem or sax:
+            lines.append("- **Physical Results:**")
+            if fem:
+                lines.append(
+                    f"  - Femwell TE0: `n_eff={fem.get('n_eff_te0')}`, `te_fraction={fem.get('te_fraction')}`, `core_confinement={fem.get('core_confinement')}`"
+                )
+            if sax:
+                lines.append(
+                    f"  - SAX MZI: `FSR={sax.get('mzi_fsr_measured_nm')} nm` (analytic `{sax.get('mzi_fsr_expected_nm')} nm`), power sum `[{sax.get('mzi_power_sum_min')}, {sax.get('mzi_power_sum_max')}]`"
+                )
+        lines.append(
+            "- **Claim Boundaries:** `foundry_signoff: false`, `geometry_integrity_lvs: not_evaluated`, `cloud_3d_fdtd_executed: false`, `neo4j_direct_write: false`"
+        )
+
+    if result["warnings"]:
+        lines.append("- **Caveats / Warnings:**")
+        for w in result["warnings"]:
+            lines.append(f"  - {w}")
+
+    if result["artifact_uris"]:
+        lines.append("- **Artifacts:**")
+        for uri in result["artifact_uris"]:
+            lines.append(f"  - `{uri}`")
+
+    if result["recommendations"]:
+        lines.append("- **Next Recommendations:**")
+        for rec in result["recommendations"]:
+            lines.append(f"  - {rec}")
+
+    if result["violations"]:
+        lines.append("- **Validation Violations (FAIL-CLOSED):**")
+        for v in result["violations"]:
+            lines.append(f"  - {v}")
+
+    return "\n".join(lines)
+
+
+def check_receipt(
+    receipt_path: Path,
+    *,
+    run_manifest_path: Path | None = None,
+    classification: str | None = None,
+    job_id: str | None = None,
+    image_digest: str | None = None,
+    require_digest: bool = False,
+    artifact_uris: list[str] | None = None,
+    recommendations: list[str] | None = None,
+) -> dict[str, Any]:
+    receipt = _load_json(receipt_path, "receipt")
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+
+    run_manifest: dict[str, Any] | None = None
+    run_manifest_text = ""
+    if run_manifest_path is not None:
+        run_manifest = _load_json(run_manifest_path, "run_manifest")
+        run_manifest_text = run_manifest_path.read_text(encoding="utf-8")
+
+    if receipt.get("schema_version") == "fdtdx.wc_report.v1" or "wc_id" in receipt:
+        kind = "wc_report"
+    elif receipt.get("profile") == "propagator-photonics-v2" or (
+        "checks" in receipt and "domain_completeness" in receipt
+    ):
+        kind = "photonics_receipt"
+    else:
+        raise ValueError(
+            "unrecognized receipt format: expected wc_report.json (fdtdx.wc_report.v1) "
+            "or photonics_receipt.json (propagator-photonics-v2)"
+        )
+
+    receipt_cls = receipt.get("input_classification") if kind == "wc_report" else None
+    manifest_cls = run_manifest.get("data_classification") if run_manifest else None
+    effective_cls, violations = _resolve_classification(classification, receipt_cls, manifest_cls)
+    warnings: list[str] = []
+
+    if kind == "wc_report":
+        verdict, summary, v_body, w_body = _validate_wc_report(receipt, effective_cls=effective_cls)
+    else:
+        verdict, summary, v_body, w_body = _validate_photonics_receipt(
+            receipt, effective_cls=effective_cls
+        )
+    violations.extend(v_body)
+    warnings.extend(w_body)
+
+    if run_manifest is not None:
+        violations.extend(_validate_run_manifest(run_manifest, effective_cls=effective_cls))
+
+    # Provenance digest check
+    resolved_digest = (
+        image_digest
+        or receipt.get("image_digest")
+        or ((run_manifest.get("provenance") or {}).get("image_digest") if run_manifest else None)
+    )
+    if resolved_digest is not None and not _DIGEST_RE.match(str(resolved_digest)):
+        violations.append(f"invalid image_digest format: {resolved_digest!r}")
+    if require_digest and not resolved_digest:
+        violations.append("missing required pinned image_digest (sha256:...)")
+
+    # Hygiene: never leak secrets or internal hostnames in any receipt or artifact URI
+    uris = list(artifact_uris or [])
+    if run_manifest and isinstance(run_manifest.get("files"), list):
+        for item in run_manifest["files"]:
+            if isinstance(item, dict) and item.get("uri"):
+                uris.append(str(item["uri"]))
+
+    violations.extend(_scan_secrets_and_hosts(receipt_text, "receipt"))
+    if run_manifest_text:
+        violations.extend(_scan_secrets_and_hosts(run_manifest_text, "run_manifest"))
+    for uri in uris:
+        violations.extend(_scan_secrets_and_hosts(uri, "artifact_uri"))
+
+    if effective_cls == "lab_private_nda":
+        violations.extend(_scan_nda_uris(receipt_text, "receipt"))
+        if run_manifest_text:
+            violations.extend(_scan_nda_uris(run_manifest_text, "run_manifest"))
+        for uri in uris:
+            violations.extend(_scan_nda_uris(uri, "artifact_uri"))
+
+    result: dict[str, Any] = {
+        "ok": len(violations) == 0,
+        "version": VERSION,
+        "receipt_kind": kind,
+        "verdict": verdict,
+        "classification": effective_cls,
+        "job_id": job_id,
+        "image_digest": resolved_digest,
+        "summary": summary,
+        "artifact_uris": uris,
+        "recommendations": list(recommendations or []),
+        "warnings": warnings,
+        "violations": violations,
+    }
+    result["markdown"] = _format_markdown(result)
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fdtd-sim-check",
+        description="Validate wc_report.json or photonics_receipt.json and emit a bus-ready summary.",
+    )
+    parser.add_argument("receipt", nargs="?", help="Path to wc_report.json or photonics_receipt.json.")
+    parser.add_argument("--run-manifest", default=None, help="Optional path to run_manifest.json.")
+    parser.add_argument(
+        "--classification",
+        default=None,
+        help="Expected DataClassification (public | mit_low_risk_research | lab_private_nda).",
+    )
+    parser.add_argument("--job-id", default=None, help="Propagator job ID for provenance header.")
+    parser.add_argument("--image-digest", default=None, help="Pinned @sha256:... image digest.")
+    parser.add_argument(
+        "--require-digest",
+        action="store_true",
+        help="Fail closed if no valid sha256 image digest is present.",
+    )
+    parser.add_argument(
+        "--artifact-uri",
+        action="append",
+        default=[],
+        help="Artifact path or URI to include & NDA-validate (repeatable).",
+    )
+    parser.add_argument(
+        "--next",
+        dest="recommendations",
+        action="append",
+        default=[],
+        help="Next engineering recommendation bullet (repeatable).",
+    )
+    fmt = parser.add_mutually_exclusive_group()
+    fmt.add_argument("--markdown", action="store_true", help="Print bus-ready markdown summary (default).")
+    fmt.add_argument("--json", action="store_true", help="Print machine-readable JSON validation output.")
+    parser.add_argument("--version", action="store_true", help="Print version and exit.")
+    args = parser.parse_args(argv)
+
+    if args.version:
+        print(f"fdtd-sim-check {VERSION}")
+        return 0
+    if not args.receipt:
+        parser.print_usage(sys.stderr)
+        print("fdtd-sim-check: error: receipt path is required", file=sys.stderr)
+        return 2
+
+    try:
+        result = check_receipt(
+            Path(args.receipt),
+            run_manifest_path=Path(args.run_manifest) if args.run_manifest else None,
+            classification=args.classification,
+            job_id=args.job_id,
+            image_digest=args.image_digest,
+            require_digest=args.require_digest,
+            artifact_uris=args.artifact_uri,
+            recommendations=args.recommendations,
+        )
+    except ValueError as exc:
+        print(f"fdtd-sim-check: ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(result["markdown"])
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

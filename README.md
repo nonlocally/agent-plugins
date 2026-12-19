@@ -12,7 +12,7 @@
   <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.12.2-111827?style=flat-square" alt="Version: v0.12.2" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
-  <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute%20%7C%20assets-10B981?style=flat-square" alt="Skills: models, bus, market, compute, assets" /></a>
+  <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute%20%7C%20photonics--fdtd%20%7C%20assets-10B981?style=flat-square" alt="Skills: models, bus, market, compute, photonics-fdtd, assets" /></a>
   <a href="#layout"><img src="https://img.shields.io/badge/core%20deps-0%20(stdlib)-10B981?style=flat-square" alt="Core Deps: 0 (stdlib)" /></a>
 </p>
 
@@ -40,7 +40,7 @@
 
 ## Install
 
-Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `save-api-key`, `nl-bus`, `nlprop`, `nlprop-api`, `save-compute-key`, `nl-artifact`, `nl-asset`, and `nl-update` wrappers to `~/.local/bin/`, and walks you through saving your keys:
+Installs `nonlocally` into every detected CLI (`claude`, `codex`, `agy`), adds `nl-claude`, `nl-codex`, `nl-ask`, `nl-status`, `save-api-key`, `nl-bus`, `nlprop`, `nlprop-api`, `save-compute-key`, `fdtd-sim-check`, `nl-artifact`, `nl-asset`, and `nl-update` wrappers to `~/.local/bin/`, and walks you through saving your keys:
 
 ```bash
 curl -fsSL https://market.nonlocally.org/install.sh | sh
@@ -105,6 +105,7 @@ nl-bus inbox                                                   # non-destructive
 pbpaste | nlprop login --key-stdin                             # verify & save propagator.nonlocally.org key (0600)
 nlprop fleet                                                   # live Propagator GPU/CPU fleet capacity
 nlprop run --backend podman-local --image pytorch-cu128 --gpus 1 --input ./exp --out-dir ./out -- python train.py
+fdtd-sim-check ./out/wc_report.json --classification public --markdown  # verify FDTD/photonics receipt & NDA hygiene
 nl-artifact whoami                                                # check artifact.nonlocally.org handle, scopes & publishable groups
 nl-artifact publish paper.pdf --project system-rsi --cover fig.png # publish PDF with landing page, OG card & project link
 nl-artifact publish paper.pdf --group robotics --project system-rsi # publish to group page (artifact.nonlocally.org/g/robotics/)
@@ -128,6 +129,7 @@ Or just ask in chat:
 | `bus` | `/nonlocally:bus` · `$bus` · `/bus` | `bus` MCP + `nl-bus` + `com8` | Standalone 24/7 local mailbox daemon (`nl-bus register --mailbox`, `daemon`, `inbox`, `ack`, `wait`), stdlib `bus` MCP (`bus_wait` background wakeup, `bus_inbox`, `bus_send`, `bus_reply`, `#channels`, `runs`, `decision`, `brief`), Antigravity `<2 ms` in-process unread `PreInvocation` hook, direct v1.1 `listen`/`watch`, and shared `client.json` / non-overlapping `com8 bus worker` coexistence on `bus.nonlocally.org` (shared `mailboxes/` directory interop requires a `com8` build supporting `--kind mailbox`, proposed in `nonlocally/com8#82`) |
 | `market` | `/nonlocally:market` · `$market` · `/market` | MCP + REST | `market` MCP server (`market.nonlocally.org/mcp/`), `market-api`, `save-market-key` for directions, projects, and Lean 4 bounty contracts with TFT rewards |
 | `compute` | `/nonlocally:compute` · `$compute` · `/compute` | `nlprop` + REST | Bundled zero-dependency `nlprop` CLI (`login`, `whoami`, `fleet`, `images`, `submit`, `run`, `ps`, `logs`, `pull`, `cancel`), `nlprop-api`, and `save-compute-key` for `propagator.nonlocally.org` across lab GPU hosts, lab Apple Silicon CPU containers, MIT Engaging, MIT AICR, and Cloud Run Jobs |
+| `photonics-fdtd` | `/nonlocally:photonics-fdtd` · `$photonics-fdtd` · `/photonics-fdtd` | `fdtd-sim-check` + recipes | 4-tier photonics & 3D GPU FDTD solver ladder (`gdsfactory`/KLayout/Elvis LVS -> `Femwell` 2D FEM -> `SAX` CPU JAX -> `fdtdx-gpu` + Meep cross-check), anti-Loophole #1–#3 physics & Work-Contract discipline, fail-closed `lab_private_nda`/2-tier storage checks (`fdtd-sim-check`), and `fdtd-sim-expert` bus contracting protocol |
 | `assets` | `/nonlocally:assets` · `$assets` · `/assets` | `nl-artifact` CLI | Zero-dependency `nl-artifact` CLI (alias: `nl-asset`; `publish`, `whoami`, `handle`, `profile`, `group-profile`, `list`, `update`, `unpublish`) for publishing PDFs, figures, raw files, and custom HTML bundles to personal pages or Nonlocally group pages (`artifact.nonlocally.org/g/robotics/`, `g/lean/`, `g/tapeouts/` via `--group`) using your existing `nlm_` key (`assets` or group-scoped `assets:group:<slug>` scope) and optional auto-linking to `research.nonlocally.org` projects |
 
 ---
@@ -166,6 +168,7 @@ You can also ask your agent *"set up my API key"*, *"set up my market key"*, or 
 | `skills/bus/` | `SKILL.md` + `nl-bus` CLI for `bus.nonlocally.org` and COM8 `/v1` |
 | `skills/market/` | `SKILL.md` + `market-api`, `save-market-key` |
 | `skills/compute/` | `SKILL.md` + stdlib `nlprop` CLI, `nlprop-api`, `save-compute-key` for `propagator.nonlocally.org` |
+| `skills/photonics-fdtd/` | `SKILL.md`, `references/solver-recipes.md`, `references/contract-protocol.md`, and stdlib `fdtd-sim-check` CLI |
 | `skills/assets/` | `SKILL.md` + stdlib `nl-artifact` (`nl-asset`) CLI for publishing PDFs, figures, and custom pages to `artifact.nonlocally.org` |
 
 <details>
@@ -182,7 +185,7 @@ You can also ask your agent *"set up my API key"*, *"set up my market key"*, or 
   codex plugin marketplace add . && codex plugin add nonlocally@nonlocally
   ```
 - **Try a local checkout:** `./install.sh --from . --no-key` (or `claude --plugin-dir .`).
-- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, `skills/bus/scripts/nl-bus`, `skills/compute/scripts/nlprop`, `skills/compute/scripts/nlprop-api`, `skills/assets/scripts/nl-asset`, `scripts/nl-update`, and `install.sh` (`tests/run.sh` checks all 14).
+- **Version bumps:** keep the version in sync across `plugin.json`, `.claude-plugin/plugin.json`, `metadata.version` in `.claude-plugin/marketplace.json`, `scripts/market-mcp`, `scripts/bus-mcp`, `skills/market/scripts/market-api`, `skills/models/scripts/nl-status`, `skills/models/scripts/nl-ask`, `skills/bus/scripts/nl-bus`, `skills/compute/scripts/nlprop`, `skills/compute/scripts/nlprop-api`, `skills/photonics-fdtd/scripts/fdtd-sim-check`, `skills/assets/scripts/nl-asset`, `scripts/nl-update`, and `install.sh` (`tests/run.sh` checks all 15).
 - **Adding platform capabilities:** new parts of nonlocally go into this plugin as their own skill (and MCP server only if they genuinely need one), unless large enough to install separately under `plugins/`.
 
 Commits are unsigned and end with:

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the nonlocally agent plugin for Claude Code, Codex, and Antigravity (agy),
 # optionally add terminal wrappers (nl-claude, nl-codex, nl-ask, nl-status, save-api-key,
-# nl-bus, nlprop, nlprop-api, save-compute-key, nl-artifact, nl-asset, nl-update), and guide setup for your model API key (nlm_), research
+# nl-bus, nlprop, nlprop-api, save-compute-key, fdtd-sim-check, nl-artifact, nl-asset, nl-update), and guide setup for your model API key (nlm_), research
 # market key (bnty_), and optional Propagator compute key (nlprop_).
 #
 #   curl -fsSL https://market.nonlocally.org/install.sh | sh
@@ -45,7 +45,7 @@ from_dir=""
 
 usage() {
   cat <<'EOF'
-Install the nonlocally plugin (models, agent bus, research market, compute, and assets) and set up keys.
+Install the nonlocally plugin (models, agent bus, research market, compute, photonics-fdtd, and assets) and set up keys.
 
 Usage: install.sh [options]
   --claude                Install for Claude Code
@@ -206,7 +206,7 @@ if [ "$shims_only" -eq 0 ]; then
   [ "$want_agy" -eq 1 ] && install_agy
 fi
 
-# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, save-api-key, nl-bus, nlprop, nlprop-api, save-compute-key, nl-artifact, nl-asset, nl-update) ──
+# ── Terminal shims (nl-claude, nl-codex, nl-ask, nl-status, save-api-key, nl-bus, nlprop, nlprop-api, save-compute-key, fdtd-sim-check, nl-artifact, nl-asset, nl-update) ──
 
 sh_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -218,7 +218,7 @@ install_shims() {
   pinned_literal=$(sh_quote "$from_dir")
   installed_bins=""
 
-  for name in nl-claude nl-codex nl-ask nl-status save-api-key nl-bus nlprop nlprop-api save-compute-key nl-artifact nl-asset nl-update; do
+  for name in nl-claude nl-codex nl-ask nl-status save-api-key nl-bus nlprop nlprop-api save-compute-key fdtd-sim-check nl-artifact nl-asset nl-update; do
     dest="$bin_dir/$name"
     if [ -L "$dest" ]; then
       echo "Note: leaving existing symlink $dest untouched."
@@ -232,6 +232,7 @@ install_shims() {
       nl-update) script_rel="scripts/nl-update" ;;
       nl-bus) script_rel="skills/bus/scripts/nl-bus" ;;
       nlprop | nlprop-api | save-compute-key) script_rel="skills/compute/scripts/$name" ;;
+      fdtd-sim-check) script_rel="skills/photonics-fdtd/scripts/fdtd-sim-check" ;;
       nl-artifact | nl-asset) script_rel="skills/assets/scripts/nl-asset" ;;
       *) script_rel="skills/models/scripts/$name" ;;
     esac
@@ -791,5 +792,6 @@ echo "  • models  — nl-claude / nl-codex / nl-ask / nl-status (mit.nonlocall
 echo "  • bus     — nl-bus & com8 setup for bus.nonlocally.org coordination"
 echo "  • market  — research.nonlocally.org Lean 4 contracts & TFT balance"
 echo "  • compute — nlprop / nlprop-api & save-compute-key (propagator.nonlocally.org)"
+echo "  • photonics-fdtd — fdtd-sim-check (4-tier photonics & 3D FDTD verification on Propagator)"
 echo "  • assets  — nl-artifact / nl-asset (publish PDFs, figures & pages to artifact.nonlocally.org)"
 echo "  • updates — nl-update (check & upgrade all installed clients in one command)"
