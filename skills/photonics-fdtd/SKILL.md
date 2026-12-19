@@ -26,9 +26,9 @@ volume, scattering/diffraction, or sub-wavelength tapers).
 | Tier | Domain & Questions Answered | Curated Image | Engines & Headless CLIs | Default Propagator Backend | Typical Runtime |
 |---|---|---|---|---|---|
 | **Tier 0** | Planar GDS layout, routing DRC contracts, offline schematic-vs-layout LVS | `photonics` (v2, multi-arch CPU) | `gdsfactory 9.32.1`, `kfactory 2.2.2`, `klayout 0.30.6`, `elvis-lvs 0.2.1` (`photonics-verify`, `photonics-lvs`, `photonics-contracts`, `photonics-smoke`) | `apple-container` (`lab-vetted`, 4 CPU · 16 GiB · 0 GPU) | 1–15 s |
-| **Tier 1** | 2D waveguide cross-section eigenmodes (`n_eff`, `n_g`, TE/TM fraction, core confinement, dispersion) & 2D thermal phase shifters | `photonics` (v2, multi-arch CPU) | `femwell 0.1.12`, `meshwell 1.3.8`, `scikit-fem 11.0.0`, `gmsh 4.13.1` | `apple-container` (`lab-vetted`, 4 CPU · 16 GiB · 0 GPU) | 2–30 s |
+| **Tier 1** | 2D waveguide cross-section eigenmodes (`n_eff`, Sellmeier-dispersive `n_g`, TE/TM fraction, core confinement, Cornerstone rib waveguides, coupler supermodes, FabLean corners) & 2D thermal phase shifters | `photonics` (v2, multi-arch CPU) | `femwell 0.1.12`, `meshwell 1.3.8`, `scikit-fem 11.0.0`, `gmsh 4.13.1` | `apple-container` (`lab-vetted`, 4 CPU · 16 GiB · 0 GPU) | 2–30 s |
 | **Tier 2** | Photonic integrated circuit S-parameters, MZI/ring FSR, passivity/unitarity, yield/tolerance sweeps | `photonics` (v2, multi-arch CPU) | `sax 0.18.2`, CPU `jax 0.9.2`, `klujax 0.5.3`, `tidy3d 2.12.0` (spec compat only) | `apple-container` (`lab-vetted`, 4 CPU · 16 GiB · 0 GPU) | 0.5–10 s |
-| **Tier 3** | Full-wave 3D optical cavities (`lambda`, `Q_mp`, `Q_env`, `V_norm`, mirror decay), 3D couplers/gratings, broadband transmission/reflection | `fdtdx-gpu` (v2, `amd64` GPU) | `fdtdx 0.6.3`, `jax[cuda12] 0.12.1`, CPU `Meep 1.36.0`, `/opt/fdtd/` (`fdtdx-gpu-smoke`, `fdtdx-wc-run`, `fdtdx-wc-check`, `fdtdx-package-run`) | `podman-local` (RTX PRO 6000, fast / NDA) or `slurm-aicr` (multi-GPU public sweeps) | 30 s – 60 min |
+| **Tier 3** | Full-wave 3D optical cavities (`lambda`, `Q_mp`, `Q_env`, `V_norm`, mirror decay) & Tier 3c waveguide-port S-parameters (MMIs, Y-branches, bends, crossings, grating couplers) | `fdtdx-gpu` (v2, `amd64` GPU) | `fdtdx 0.6.3`, `jax[cuda12] 0.12.1`, CPU `Meep 1.36.0`, `/opt/fdtd/` (`fdtdx-gpu-smoke`, `fdtdx-wc-run`, `fdtdx-wc-check`, `fdtdx-package-run`) | `podman-local` (RTX PRO 6000, fast / NDA) or `slurm-aicr` (multi-GPU public sweeps) | 30 s – 60 min |
 
 **Escalation rule:** Do not launch a 3D GPU FDTD job to compute a straight waveguide `n_eff` or an
 MZI FSR—use Tier 1 (`Femwell`) and Tier 2 (`SAX`) on CPU first, and pass those validated indices
@@ -78,6 +78,13 @@ Every simulation result must close all three TCB verification loopholes before b
   `ringdown_start_ps`, `courant_factor`, `npml`, and `manifest_sha256`.
 - **Lower-bound Q honesty:** Compute `decay_times_covered = trace_len_s / (Q * lambda / (2 * pi * c))`.
   If `< 3.0`, report `Q` explicitly as a **lower bound** (`q_is_lower_bound: true`).
+- **Material dispersion & polarization tracking (Tier 1):** Always include **Li (1980) Si** and
+  **Malitson (1965) SiO2** Sellmeier material dispersion when computing `n_g` (omitting Si
+  `dn/dlambda` introduces ~5.5% error at 1310 nm) and filter `wl +/- dwl` modes by
+  `te_fraction >= 0.50` to prevent TE/TM mode-order swaps on narrow or partial-etch rib guides.
+- **Waveguide-port S-parameters (Tier 3c):** Normalize against a straight reference waveguide,
+  verify passivity (`sum_j |S_j1|^2 <= 1`) and reciprocity (`|S_21 - S_12| <= 1e-2`), cross-check
+  against CPU `Meep 1.36.0` `EigenModeSource`, and emit `fdtdx.sparam_report.v1`.
 - **Grid convergence & Meep cross-check:** Confirm `lambda` and `Q` convergence across at least
   two grid resolutions (e.g., `dx = 20 / 16 / 12.8 nm`) before claiming final numbers, and keep
   the 2D Meep holey-cavity benchmark (`wc-fdtd-meep-holey-benchmark`: `f` within 3% of `0.2351`,
@@ -151,22 +158,28 @@ fdtd-sim-check ./results/wc_report.json \
   --classification public \
   --markdown
 
-# Validate a photonics v2 receipt (with strict NDA check):
+# Validate a photonics v2 or sim_receipt.v1 receipt (with strict NDA + backend/trust-zone parity):
 fdtd-sim-check ./results/photonics_receipt.json \
   --job-id job_01def... \
   --classification lab_private_nda \
+  --backend podman-local \
+  --trust-zone lab-vetted \
   --json
 ```
 
-`fdtd-sim-check` fails closed (nonzero exit) on:
+`fdtd-sim-check` validates `wc_report.json` (`fdtdx.wc_report.v1`), `photonics_receipt.json`
+(`propagator-photonics-v2`), and lightweight Tier 1/2/3c receipts (`photonics.sim_receipt.v1`,
+`fdtdx.sparam_report.v1`), failing closed (nonzero exit) on:
 - Missing/invalid schema or non-`PASS` verdict (`FAIL` / `INCONCLUSIVE` / `ok: false`);
-- Failed negative controls, missing `foundry_signoff: false`, or broken physics predicates
-  (`Q_env`/`Q_mp` >10% mismatch, mirror decay wrong sign, `< 30 dB` drop);
-- Classification downgrade between CLI, `wc_report.json`, and `run_manifest.json`;
+- Missing/empty `negative_controls`, failed negative controls, `foundry_signoff != false`,
+  non-zero `symmetry`, `subpixel_smoothing != true`, omitted cavity Q/mirror metrics, `Q_env`/`Q_mp`
+  >10% mismatch, mirror decay wrong sign, `< 30 dB` drop, or S-parameter passivity/reciprocity failure;
+- Classification downgrade across CLI, receipt (ALL receipt kinds!), and `run_manifest.json`, or
+  forbidden backend/trust-zone pairing (`slurm-*` / `cloud-run-job` under `lab_private_nda`);
 - Any `gs://`, `storage.googleapis.com`, `artifact.nonlocally.org`, or `drive.google.com` URI
   inside a `lab_private_nda` receipt or manifest;
-- Any leaked credential prefix (`nlprop_`, `nlm_`, `bnty_`, `sk-`, `ghp_`) or internal lab
-  hostname inside the receipt.
+- Any leaked credential prefix (`nlprop_`, `nlm_`, `bnty_`, `sk-`, `ghp_`), internal lab hostname,
+  Tailscale CGNAT IP (`100.64.0.0/10`), RFC1918 lab IP, or personal `/Users/`/`/home/` path.
 
 ---
 

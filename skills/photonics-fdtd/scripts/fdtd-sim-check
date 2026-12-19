@@ -4,10 +4,11 @@
 Validates:
   - ``wc_report.json`` (``schema_version: "fdtdx.wc_report.v1"`` from ``fdtdx-gpu`` v2)
   - ``photonics_receipt.json`` (``profile: "propagator-photonics-v2"`` from ``photonics`` v2)
+  - General simulation receipts (``photonics.sim_receipt.v1``, ``fdtdx.sparam_report.v1``)
   - Optional ``run_manifest.json`` (``schema_version: "fdtdx.run_manifest.v1"``)
 
-Enforces fail-closed physics, TCB Loopholes #1-#3, DataClassification, NDA/URI isolation,
-and credential/hostname hygiene before a simulation result is posted to a bus or tracker.
+Enforces fail-closed physics, TCB Loopholes #1-#3, DataClassification, backend/trust-zone
+parity, NDA/URI isolation across ALL receipt kinds, and secret/IP/hostname/path hygiene.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ _CLASSIFICATION_RANK = {
     "lab_private_nda": 2,
     "restricted": 3,
 }
+_NDA_ALLOWED_BACKENDS = frozenset({"podman-local", "apple-container"})
+_NDA_ALLOWED_TRUST_ZONES = frozenset({"lab-vetted"})
 _DIGEST_RE = re.compile(r"^(?:[^@\s]+@)?sha256:[0-9a-f]{64}$")
 _FORBIDDEN_NDA_TOKENS = (
     "gs://",
@@ -48,6 +51,18 @@ _SECRET_AND_HOST_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google API key", re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b")),
     ("internal lab hostname", re.compile(rf"\b{_LAB_HOST_PREFIX}[0-9a-z-]+\b", re.IGNORECASE)),
     ("tailnet FQDN", re.compile(r"\.tail[0-9a-f]+\.ts\.net\b", re.IGNORECASE)),
+    (
+        "Tailscale CGNAT IP",
+        re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
+    ),
+    (
+        "private lab IPv4",
+        re.compile(
+            r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
+            r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+        ),
+    ),
+    ("personal home path", re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+/")),
 )
 
 
@@ -74,20 +89,35 @@ def _load_json(path: Path, label: str) -> dict[str, Any]:
 
 
 def _scan_secrets_and_hosts(text: str, label: str) -> list[str]:
-    hits: list[str] = []
-    for rule_name, pattern in _SECRET_AND_HOST_RULES:
-        if pattern.search(text):
-            hits.append(f"{label}: leaked {rule_name} detected")
-    return hits
+    return [
+        f"{label}: leaked {name} detected"
+        for name, pat in _SECRET_AND_HOST_RULES
+        if pat.search(text)
+    ]
 
 
 def _scan_nda_uris(text: str, label: str) -> list[str]:
     lower = text.lower()
-    hits: list[str] = []
-    for tok in _FORBIDDEN_NDA_TOKENS:
-        if tok in lower:
-            hits.append(f"{label}: forbidden cloud/public URI token {tok!r} under lab_private_nda")
-    return hits
+    return [
+        f"{label}: forbidden cloud/public URI token {tok!r} under lab_private_nda"
+        for tok in _FORBIDDEN_NDA_TOKENS
+        if tok in lower
+    ]
+
+
+def _extract_receipt_classification(receipt: dict[str, Any]) -> str | None:
+    """Extract declared classification from ANY receipt kind (never silently drop)."""
+    for key in ("input_classification", "data_classification", "classification"):
+        val = receipt.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    meta = receipt.get("metadata")
+    if isinstance(meta, dict):
+        for key in ("input_classification", "data_classification", "classification"):
+            val = meta.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    return None
 
 
 def _resolve_classification(
@@ -97,11 +127,7 @@ def _resolve_classification(
 ) -> tuple[str | None, list[str]]:
     violations: list[str] = []
     sources: list[tuple[str, str]] = []
-    for src, raw in (
-        ("cli", cli_cls),
-        ("receipt", receipt_cls),
-        ("run_manifest", manifest_cls),
-    ):
+    for src, raw in (("cli", cli_cls), ("receipt", receipt_cls), ("run_manifest", manifest_cls)):
         if raw is None:
             continue
         clean = str(raw).strip()
@@ -119,7 +145,10 @@ def _resolve_classification(
     highest_src, highest_cls = max(sources, key=lambda item: _CLASSIFICATION_RANK[item[1]])
     if cli_cls is not None:
         cli_clean = cli_cls.strip()
-        if cli_clean in _CLASSIFICATION_RANK and _CLASSIFICATION_RANK[cli_clean] < _CLASSIFICATION_RANK[highest_cls]:
+        if (
+            cli_clean in _CLASSIFICATION_RANK
+            and _CLASSIFICATION_RANK[cli_clean] < _CLASSIFICATION_RANK[highest_cls]
+        ):
             violations.append(
                 f"classification downgrade refused: {highest_src} declares {highest_cls!r}, "
                 f"cannot downgrade to --classification {cli_clean!r}"
@@ -184,30 +213,59 @@ def _validate_wc_report(
             violations.append(f"failed acceptance criteria: {', '.join(sorted(failed_crit))}")
 
     metrics = receipt.get("metrics") if isinstance(receipt.get("metrics"), dict) else {}
+    validity = receipt.get("validity_regime") if isinstance(receipt.get("validity_regime"), dict) else {}
+    completeness = (
+        receipt.get("domain_completeness") if isinstance(receipt.get("domain_completeness"), dict) else {}
+    )
+    is_benchmark = receipt.get("wc_id") == "wc-fdtd-meep-holey-benchmark" or isinstance(
+        metrics.get("benchmark_resolutions"), dict
+    )
+
+    if completeness.get("foundry_signoff") is True or receipt.get("foundry_signoff") is True:
+        violations.append("foundry_signoff must be false (no foundry signoff deck is bundled)")
+
     q_mp = _finite(metrics.get("Q_mp"))
     q_env = _finite(metrics.get("Q_env"))
-    if q_mp is not None and q_env is not None:
-        if q_mp <= 0.0 or q_env <= 0.0:
-            violations.append(f"non-positive Q estimators (Q_mp={q_mp}, Q_env={q_env})")
-        elif abs(q_env / q_mp - 1.0) > 0.10:
-            violations.append(
-                f"Q estimator disagreement >10% (Q_env={q_env}, Q_mp={q_mp})"
-            )
-
     sl_l = _finite(metrics.get("mirror_decay_left_slope"))
     sl_r = _finite(metrics.get("mirror_decay_right_slope"))
     ed_db = _finite(metrics.get("center_to_edge_drop_db"))
-    if sl_l is not None or sl_r is not None:
-        if sl_l is None or sl_r is None or not (sl_l > 0.0 and sl_r < 0.0):
+
+    if not is_benchmark:
+        if q_mp is None or q_env is None:
             violations.append(
-                f"mode fails both-mirror exponential decay (L={sl_l}, R={sl_r} per um)"
+                f"cavity wc_report missing required dual Q estimators (Q_mp={q_mp}, Q_env={q_env})"
             )
-    if ed_db is not None and ed_db < 30.0:
-        violations.append(f"centre-to-edge drop {ed_db:.2f} dB < 30.0 dB threshold")
+        elif q_mp <= 0.0 or q_env <= 0.0:
+            violations.append(f"non-positive Q estimators (Q_mp={q_mp}, Q_env={q_env})")
+        elif abs(q_env / q_mp - 1.0) > 0.10:
+            violations.append(f"Q estimator disagreement >10% (Q_env={q_env}, Q_mp={q_mp})")
+
+        if sl_l is None or sl_r is None:
+            violations.append(
+                f"cavity wc_report missing required mirror decay slopes (L={sl_l}, R={sl_r})"
+            )
+        elif not (sl_l > 0.0 and sl_r < 0.0):
+            violations.append(f"mode fails both-mirror exponential decay (L={sl_l}, R={sl_r} per um)")
+
+        if ed_db is None:
+            violations.append("cavity wc_report missing required center_to_edge_drop_db")
+        elif ed_db < 30.0:
+            violations.append(f"centre-to-edge drop {ed_db:.2f} dB < 30.0 dB threshold")
+
+        sym = validity.get("symmetry")
+        if sym != [0, 0, 0]:
+            violations.append(
+                f"cavity wc_report requires full-domain symmetry=[0, 0, 0] (got {sym!r})"
+            )
+        if validity.get("subpixel_smoothing") is not True:
+            violations.append(
+                f"cavity wc_report requires subpixel_smoothing=true (got {validity.get('subpixel_smoothing')!r})"
+            )
+    elif q_mp is not None and q_env is not None and (q_mp <= 0.0 or q_env <= 0.0):
+        violations.append(f"non-positive benchmark Q (Q_mp={q_mp}, Q_env={q_env})")
 
     if metrics.get("q_is_lower_bound") is True:
-        cov = metrics.get("decay_times_covered")
-        warnings.append(f"Q is a lower bound (decay_times_covered={cov} < 3.0)")
+        warnings.append(f"Q is a lower bound (decay_times_covered={metrics.get('decay_times_covered')} < 3.0)")
 
     neo4j = receipt.get("neo4j_shared_refs")
     if isinstance(neo4j, dict):
@@ -216,10 +274,6 @@ def _validate_wc_report(
         if effective_cls == "lab_private_nda" and neo4j.get("eligible") is True:
             violations.append("lab_private_nda run cannot be neo4j_shared eligible")
 
-    validity = receipt.get("validity_regime") if isinstance(receipt.get("validity_regime"), dict) else {}
-    completeness = (
-        receipt.get("domain_completeness") if isinstance(receipt.get("domain_completeness"), dict) else {}
-    )
     if isinstance(validity.get("caveats"), list):
         for cav in validity["caveats"]:
             if isinstance(cav, str) and cav not in warnings:
@@ -251,8 +305,9 @@ def _validate_photonics_receipt(
     violations: list[str] = []
     warnings: list[str] = []
 
-    if receipt.get("profile") != "propagator-photonics-v2":
-        violations.append(f"unexpected photonics profile: {receipt.get('profile')!r}")
+    profile = receipt.get("profile")
+    if profile is not None and not str(profile).startswith("propagator-photonics"):
+        violations.append(f"unexpected photonics profile: {profile!r}")
     ok_flag = receipt.get("ok") is True
     verdict = "PASS" if ok_flag else "FAIL"
     if not ok_flag:
@@ -267,14 +322,20 @@ def _validate_photonics_receipt(
         for name, sec in checks.items():
             if not isinstance(sec, dict) or sec.get("ok") is not True:
                 failed_sections.append(name)
-            pos = sec.get("positive_control") if isinstance(sec, dict) else None
+                continue
+            pos = sec.get("positive_control")
             if isinstance(pos, dict) and isinstance(pos.get("metrics"), dict):
                 extracted_metrics[name] = pos["metrics"]
-            negs = sec.get("negative_controls") if isinstance(sec, dict) else None
-            if isinstance(negs, list):
+            elif isinstance(sec.get("metrics"), dict):
+                extracted_metrics[name] = sec["metrics"]
+            negs = sec.get("negative_controls")
+            if not isinstance(negs, list) or len(negs) == 0:
+                violations.append(f"subsystem {name!r} missing non-empty negative_controls (Loophole #1)")
+            else:
                 for neg in negs:
-                    if isinstance(neg, dict) and neg.get("observed_failed") is not True:
-                        violations.append(f"negative control did not fail as expected: {name}/{neg.get('name')}")
+                    if not isinstance(neg, dict) or neg.get("observed_failed") is not True:
+                        n_name = neg.get("name") if isinstance(neg, dict) else "<invalid>"
+                        violations.append(f"negative control did not fail as expected: {name}/{n_name}")
         if failed_sections:
             violations.append(f"failed photonics subsystems: {', '.join(sorted(failed_sections))}")
 
@@ -295,19 +356,93 @@ def _validate_photonics_receipt(
         violations.append("photonics_receipt missing validity_regime")
         vr = {}
 
+    if effective_cls == "lab_private_nda" and receipt.get("neo4j_shared_eligible") is True:
+        violations.append("lab_private_nda receipt cannot be neo4j_shared_eligible")
     if dc.get("geometry_integrity_lvs") == "not_evaluated":
         warnings.append("Elvis LVS geometry_integrity is not_evaluated; foundry_signoff is false")
 
     summary = {
-        "profile": receipt.get("profile"),
+        "profile": profile or "propagator-photonics-v2",
         "elapsed_s": receipt.get("elapsed_s"),
         "platform": receipt.get("platform") or {},
-        "solver_versions": receipt.get("packages") or {},
+        "solver_versions": receipt.get("packages") or receipt.get("solver_versions") or {},
         "checks_passed": sorted(k for k, v in (checks or {}).items() if isinstance(v, dict) and v.get("ok")),
         "metrics": extracted_metrics,
         "validity_regime": vr,
         "domain_completeness": dc,
         "foundry_signoff": bool(dc.get("foundry_signoff", False)),
+        "neo4j_shared_eligible": effective_cls in ("public", "mit_low_risk_research"),
+    }
+    return verdict, summary, violations, warnings
+
+
+def _validate_sim_receipt(
+    receipt: dict[str, Any],
+    *,
+    effective_cls: str | None,
+) -> tuple[str, dict[str, Any], list[str], list[str]]:
+    """Validate lightweight Tier 1/2/3c simulation receipts (photonics.sim_receipt.v1 / fdtdx.sparam_report.v1)."""
+    violations: list[str] = []
+    warnings: list[str] = []
+
+    raw_ok = receipt.get("ok")
+    raw_verdict = receipt.get("verdict")
+    if raw_verdict is not None:
+        verdict = str(raw_verdict)
+        if verdict != "PASS":
+            violations.append(f"sim_receipt verdict is {verdict!r} (expected 'PASS')")
+    elif raw_ok is True:
+        verdict = "PASS"
+    else:
+        verdict = "FAIL"
+        violations.append("sim_receipt ok is not true")
+
+    if receipt.get("foundry_signoff") is not False:
+        violations.append("sim_receipt must explicitly declare foundry_signoff=false")
+    if receipt.get("neo4j_direct_write") is True:
+        violations.append("sim_receipt neo4j_direct_write must be false")
+    if effective_cls == "lab_private_nda" and receipt.get("neo4j_shared_eligible") is True:
+        violations.append("lab_private_nda sim_receipt cannot be neo4j_shared_eligible")
+
+    vr = receipt.get("validity_regime")
+    if not vr:
+        violations.append("sim_receipt missing validity_regime")
+
+    negs = receipt.get("negative_controls")
+    if isinstance(negs, list):
+        if len(negs) == 0:
+            violations.append("sim_receipt negative_controls must be non-empty (Loophole #1)")
+        for neg in negs:
+            if not isinstance(neg, dict) or neg.get("observed_failed") is not True:
+                n_name = neg.get("name") if isinstance(neg, dict) else "<invalid>"
+                violations.append(f"negative control did not fail as expected: {n_name}")
+    else:
+        neg_bools = [v for k, v in receipt.items() if k.startswith("negative_control")]
+        if not neg_bools or not all(v is True for v in neg_bools):
+            violations.append("sim_receipt missing verified negative_controls (Loophole #1)")
+
+    # S-parameter passivity / reciprocity guard for Tier 3c / Tier 2 circuit receipts
+    sp = receipt.get("sparam_metrics") if isinstance(receipt.get("sparam_metrics"), dict) else {}
+    max_psum = _finite(sp.get("max_power_sum"))
+    if max_psum is not None and max_psum > 1.0 + 1e-3:
+        violations.append(f"S-parameter passivity violated: max_power_sum={max_psum:.6f} > 1.0")
+    recip_err = _finite(sp.get("max_reciprocity_error"))
+    if recip_err is not None and recip_err > 1e-2:
+        violations.append(f"S-parameter reciprocity violated: max_reciprocity_error={recip_err:.6f}")
+
+    metrics = (
+        receipt.get("metrics")
+        or receipt.get("bands")
+        or sp
+        or {k: v for k, v in receipt.items() if k in ("mzi", "ring", "thermal", "coupler")}
+    )
+    summary = {
+        "schema_version": receipt.get("schema_version") or "photonics.sim_receipt.v1",
+        "solver": receipt.get("solver"),
+        "solver_versions": receipt.get("solver_versions") or {},
+        "metrics": metrics if isinstance(metrics, dict) else {},
+        "validity_regime": vr,
+        "foundry_signoff": bool(receipt.get("foundry_signoff", False)),
         "neo4j_shared_eligible": effective_cls in ("public", "mit_low_risk_research"),
     }
     return verdict, summary, violations, warnings
@@ -323,7 +458,10 @@ def _validate_run_manifest(
         violations.append(f"unexpected run_manifest schema_version: {run_manifest.get('schema_version')!r}")
     if effective_cls == "lab_private_nda":
         if run_manifest.get("storage_tier") != "lab_local_nda":
-            violations.append(f"lab_private_nda run_manifest must use storage_tier='lab_local_nda' (got {run_manifest.get('storage_tier')!r})")
+            violations.append(
+                f"lab_private_nda run_manifest must use storage_tier='lab_local_nda' "
+                f"(got {run_manifest.get('storage_tier')!r})"
+            )
         if run_manifest.get("gcs_bucket") is not None:
             violations.append("lab_private_nda run_manifest must have gcs_bucket=null")
         if run_manifest.get("public_artifact_url") is not None:
@@ -331,6 +469,17 @@ def _validate_run_manifest(
         if run_manifest.get("neo4j_shared_eligible") is not False:
             violations.append("lab_private_nda run_manifest must have neo4j_shared_eligible=false")
     return violations
+
+
+def _compact_kv(mapping: dict[str, Any], limit: int = 8) -> str:
+    parts: list[str] = []
+    for key, val in mapping.items():
+        if isinstance(val, (dict, list)):
+            continue
+        parts.append(f"`{key}={val}`")
+        if len(parts) >= limit:
+            break
+    return ", ".join(parts)
 
 
 def _format_markdown(result: dict[str, Any]) -> str:
@@ -351,6 +500,10 @@ def _format_markdown(result: dict[str, Any]) -> str:
         f"- **Receipt Type & Verdict:** `{kind}` — **{result['verdict']}** (validation: **{status_badge}**)",
         f"- **Classification & Storage:** `{cls}` · {storage_tier} (`neo4j_shared_eligible: {str(summary.get('neo4j_shared_eligible', False)).lower()}`)",
     ]
+    if result.get("backend") or result.get("trust_zone"):
+        lines.append(
+            f"- **Backend / Trust Zone:** `{result.get('backend') or '<unspecified>'}` / `{result.get('trust_zone') or '<unspecified>'}`"
+        )
 
     if kind == "wc_report":
         m = summary.get("metrics") or {}
@@ -370,40 +523,54 @@ def _format_markdown(result: dict[str, Any]) -> str:
             f"- **Validity Regime:** {vr.get('solver_model', '3D FDTD')} "
             f"(`dx_nm={vr.get('dx_nm')}`, `run_ps={vr.get('run_ps')}`, `subpixel={vr.get('subpixel_smoothing')}`, `symmetry={vr.get('symmetry')}`; `foundry_signoff: false`)"
         )
-    else:
+    elif kind == "photonics_receipt":
         m = summary.get("metrics") or {}
         lines.append(f"- **Subsystems Passed:** `{', '.join(summary.get('checks_passed') or [])}`")
-        fem = m.get("femwell_mode_solver") or {}
-        sax = m.get("sax_circuit_simulator") or {}
-        if fem or sax:
+        if m:
             lines.append("- **Physical Results:**")
-            if fem:
-                lines.append(
-                    f"  - Femwell TE0: `n_eff={fem.get('n_eff_te0')}`, `te_fraction={fem.get('te_fraction')}`, `core_confinement={fem.get('core_confinement')}`"
-                )
-            if sax:
-                lines.append(
-                    f"  - SAX MZI: `FSR={sax.get('mzi_fsr_measured_nm')} nm` (analytic `{sax.get('mzi_fsr_expected_nm')} nm`), power sum `[{sax.get('mzi_power_sum_min')}, {sax.get('mzi_power_sum_max')}]`"
-                )
+            for sub_name, sub_metrics in m.items():
+                if not isinstance(sub_metrics, dict):
+                    continue
+                kv = _compact_kv(sub_metrics)
+                if kv:
+                    lines.append(f"  - `{sub_name}`: {kv}")
+                else:
+                    # Handle nested dicts (e.g. width sweeps) cleanly
+                    nested = [f"`{k}`" for k in list(sub_metrics.keys())[:6]]
+                    if nested:
+                        lines.append(f"  - `{sub_name}`: {', '.join(nested)}")
         lines.append(
             "- **Claim Boundaries:** `foundry_signoff: false`, `geometry_integrity_lvs: not_evaluated`, `cloud_3d_fdtd_executed: false`, `neo4j_direct_write: false`"
+        )
+    else:
+        m = summary.get("metrics") or {}
+        lines.append(f"- **Solver / Schema:** `{summary.get('solver')}` (`{summary.get('schema_version')}`)")
+        if m:
+            lines.append("- **Physical Results:**")
+            kv = _compact_kv(m)
+            if kv:
+                lines.append(f"  - {kv}")
+            for sub_name, sub_val in m.items():
+                if isinstance(sub_val, dict):
+                    sub_kv = _compact_kv(sub_val)
+                    if sub_kv:
+                        lines.append(f"  - `{sub_name}`: {sub_kv}")
+        lines.append(
+            f"- **Validity Regime:** {summary.get('validity_regime')} (`foundry_signoff: false`)"
         )
 
     if result["warnings"]:
         lines.append("- **Caveats / Warnings:**")
         for w in result["warnings"]:
             lines.append(f"  - {w}")
-
     if result["artifact_uris"]:
         lines.append("- **Artifacts:**")
         for uri in result["artifact_uris"]:
             lines.append(f"  - `{uri}`")
-
     if result["recommendations"]:
         lines.append("- **Next Recommendations:**")
         for rec in result["recommendations"]:
             lines.append(f"  - {rec}")
-
     if result["violations"]:
         lines.append("- **Validation Violations (FAIL-CLOSED):**")
         for v in result["violations"]:
@@ -417,6 +584,8 @@ def check_receipt(
     *,
     run_manifest_path: Path | None = None,
     classification: str | None = None,
+    backend: str | None = None,
+    trust_zone: str | None = None,
     job_id: str | None = None,
     image_digest: str | None = None,
     require_digest: bool = False,
@@ -432,34 +601,58 @@ def check_receipt(
         run_manifest = _load_json(run_manifest_path, "run_manifest")
         run_manifest_text = run_manifest_path.read_text(encoding="utf-8")
 
-    if receipt.get("schema_version") == "fdtdx.wc_report.v1" or "wc_id" in receipt:
+    schema_v = str(receipt.get("schema_version") or "")
+    if schema_v == "fdtdx.wc_report.v1" or "wc_id" in receipt:
         kind = "wc_report"
-    elif receipt.get("profile") == "propagator-photonics-v2" or (
-        "checks" in receipt and "domain_completeness" in receipt
+    elif str(receipt.get("profile") or "").startswith("propagator-photonics") or (
+        isinstance(receipt.get("checks"), dict) and isinstance(receipt.get("domain_completeness"), dict)
     ):
         kind = "photonics_receipt"
+    elif schema_v in ("photonics.sim_receipt.v1", "fdtdx.sparam_report.v1") or (
+        ("ok" in receipt or "verdict" in receipt)
+        and "solver" in receipt
+        and "validity_regime" in receipt
+    ):
+        kind = "sim_receipt"
     else:
         raise ValueError(
-            "unrecognized receipt format: expected wc_report.json (fdtdx.wc_report.v1) "
-            "or photonics_receipt.json (propagator-photonics-v2)"
+            "unrecognized receipt format: expected wc_report.json (fdtdx.wc_report.v1), "
+            "photonics_receipt.json (propagator-photonics-v2), or sim_receipt (photonics.sim_receipt.v1)"
         )
 
-    receipt_cls = receipt.get("input_classification") if kind == "wc_report" else None
+    # P0 fix: extract classification from ALL receipt kinds (never skip non-wc_report!)
+    receipt_cls = _extract_receipt_classification(receipt)
     manifest_cls = run_manifest.get("data_classification") if run_manifest else None
     effective_cls, violations = _resolve_classification(classification, receipt_cls, manifest_cls)
     warnings: list[str] = []
 
     if kind == "wc_report":
         verdict, summary, v_body, w_body = _validate_wc_report(receipt, effective_cls=effective_cls)
-    else:
+    elif kind == "photonics_receipt":
         verdict, summary, v_body, w_body = _validate_photonics_receipt(
             receipt, effective_cls=effective_cls
         )
+    else:
+        verdict, summary, v_body, w_body = _validate_sim_receipt(receipt, effective_cls=effective_cls)
     violations.extend(v_body)
     warnings.extend(w_body)
 
     if run_manifest is not None:
         violations.extend(_validate_run_manifest(run_manifest, effective_cls=effective_cls))
+
+    # Optional backend / trust_zone parity check (fail-closed for lab_private_nda)
+    resolved_backend = backend or receipt.get("backend_kind") or receipt.get("backend")
+    resolved_zone = trust_zone or receipt.get("trust_zone")
+    if effective_cls == "lab_private_nda":
+        if resolved_backend and str(resolved_backend) not in _NDA_ALLOWED_BACKENDS:
+            violations.append(
+                f"lab_private_nda backend {resolved_backend!r} is forbidden "
+                f"(allowed: {sorted(_NDA_ALLOWED_BACKENDS)})"
+            )
+        if resolved_zone and str(resolved_zone) not in _NDA_ALLOWED_TRUST_ZONES:
+            violations.append(
+                f"lab_private_nda trust_zone {resolved_zone!r} is forbidden (must be 'lab-vetted')"
+            )
 
     # Provenance digest check
     resolved_digest = (
@@ -472,7 +665,7 @@ def check_receipt(
     if require_digest and not resolved_digest:
         violations.append("missing required pinned image_digest (sha256:...)")
 
-    # Hygiene: never leak secrets or internal hostnames in any receipt or artifact URI
+    # Hygiene: never leak secrets, internal hostnames, Tailscale/lab IPs, or personal home paths
     uris = list(artifact_uris or [])
     if run_manifest and isinstance(run_manifest.get("files"), list):
         for item in run_manifest["files"]:
@@ -498,6 +691,8 @@ def check_receipt(
         "receipt_kind": kind,
         "verdict": verdict,
         "classification": effective_cls,
+        "backend": resolved_backend,
+        "trust_zone": resolved_zone,
         "job_id": job_id,
         "image_digest": resolved_digest,
         "summary": summary,
@@ -513,15 +708,17 @@ def check_receipt(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="fdtd-sim-check",
-        description="Validate wc_report.json or photonics_receipt.json and emit a bus-ready summary.",
+        description="Validate wc_report.json, photonics_receipt.json, or sim_receipt and emit a bus-ready summary.",
     )
-    parser.add_argument("receipt", nargs="?", help="Path to wc_report.json or photonics_receipt.json.")
+    parser.add_argument("receipt", nargs="?", help="Path to receipt JSON file.")
     parser.add_argument("--run-manifest", default=None, help="Optional path to run_manifest.json.")
     parser.add_argument(
         "--classification",
         default=None,
         help="Expected DataClassification (public | mit_low_risk_research | lab_private_nda).",
     )
+    parser.add_argument("--backend", default=None, help="Propagator backend_kind for NDA parity check.")
+    parser.add_argument("--trust-zone", default=None, help="Propagator trust_zone for NDA parity check.")
     parser.add_argument("--job-id", default=None, help="Propagator job ID for provenance header.")
     parser.add_argument("--image-digest", default=None, help="Pinned @sha256:... image digest.")
     parser.add_argument(
@@ -561,6 +758,8 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.receipt),
             run_manifest_path=Path(args.run_manifest) if args.run_manifest else None,
             classification=args.classification,
+            backend=args.backend,
+            trust_zone=args.trust_zone,
             job_id=args.job_id,
             image_digest=args.image_digest,
             require_digest=args.require_digest,
