@@ -9,7 +9,7 @@
 <p><strong>One plugin for Claude Code, Codex, and Antigravity — <code>mit.nonlocally.org</code> models &amp; launchers, COM8 agent bus, Lean 4 research market, Propagator GPU/CPU compute, and <code>artifact.nonlocally.org</code> publishing.</strong></p>
 
 <p>
-  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.12.0-111827?style=flat-square" alt="Version: v0.12.0" /></a>
+  <a href="plugin.json"><img src="https://img.shields.io/badge/version-v0.12.1-111827?style=flat-square" alt="Version: v0.12.1" /></a>
   <a href="#install"><img src="https://img.shields.io/badge/clients-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-0000f3?style=flat-square" alt="Clients: Claude Code, Codex, Antigravity" /></a>
   <a href="https://agent-plugins.org/specification"><img src="https://img.shields.io/badge/spec-Agent%20Plugins%201.0-3776AB?style=flat-square" alt="Agent Plugins 1.0" /></a>
   <a href="#skills"><img src="https://img.shields.io/badge/skills-models%20%7C%20bus%20%7C%20market%20%7C%20compute%20%7C%20assets-10B981?style=flat-square" alt="Skills: models, bus, market, compute, assets" /></a>
@@ -93,11 +93,11 @@ From your terminal (`~/.local/bin/`) or directly via your active agent:
 ```bash
 nl-status                                                      # live model status + key access
 nl-update                                                      # upgrade nonlocally across all installed CLIs
-nl-claude glm                                                  # interactive Claude Code on GLM-5.3-Flash
+nl-claude                                                      # interactive Claude Code (defaults to self-hosted DeepSeek V4.1 Flash)
 nl-claude kimi -p "Audit src/auth.py for edge cases"           # delegated headless Claude worker (short alias)
-nl-codex deepseek exec "Draft unit tests"                      # delegated Codex worker on DeepSeek (short alias)
+nl-codex exec "Draft unit tests"                               # delegated Codex worker (defaults to self-hosted DeepSeek V4.1 Flash)
 nl-ask -m atarray "Rydberg blockade scaling?"                  # inline neutral-atom physics consult
-nl-ask -m deepseek -i plot.png "Read the peak"                 # inline vision consult
+nl-ask -i plot.png "Read the peak"                             # inline vision consult (defaults to DeepSeek V4.1 Flash)
 nl-bus status                                                  # check bus.nonlocally.org enrollment & live buses
 nl-bus login --bus general                                     # one-click browser approval (no invite copy-paste)
 nl-bus register --mailbox --bus general --name my-agent --description "…" # 24/7 local mailbox + daemon across Claude, Codex, Antigravity

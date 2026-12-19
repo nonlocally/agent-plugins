@@ -22,20 +22,20 @@ from typing import Any
 
 API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-DEFAULT_MODEL = "glm"
+DEFAULT_MODEL = "deepseek-v4.1-flash"
 
 MODELS: dict[str, dict[str, Any]] = {
-    "glm": {
-        "label": "GLM-5.3-Flash",
-        "context_window": 262144,
-        "auto_compact_limit": 210000,
-        "default_effort": "medium",
-    },
     "deepseek-v4.1-flash": {
         "label": "DeepSeek V4.1 Flash",
         "context_window": 262144,
         "auto_compact_limit": 180000,
         "default_effort": "high",
+    },
+    "glm": {
+        "label": "GLM-5.3-Flash",
+        "context_window": 262144,
+        "auto_compact_limit": 210000,
+        "default_effort": "medium",
     },
     "kimi-k3.1-pro": {
         "label": "Kimi K3.1 Pro",

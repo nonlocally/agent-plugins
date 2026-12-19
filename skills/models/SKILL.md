@@ -13,8 +13,8 @@ https://docs.nonlocally.org/models/ and https://docs.nonlocally.org/connect-codi
 
 | Model ID | Short alias | Name | Routing | Vision | Context | Best for |
 |---|---|---|---|---|---|---|
+| `deepseek-v4.1-flash` *(default)* | `deepseek` | DeepSeek V4.1 Flash | Self-hosted (Engaging) | Yes | 262k | Fast self-hosted 8xB200 reasoning, coding, plot/screenshot inspection (OpenRouter ZDR fallback) |
 | `glm` | `glm` | GLM-5.3-Flash | OpenRouter ZDR | Yes | 262k | Fast general coding, Claude Code / Codex loops, vision |
-| `deepseek-v4.1-flash` | `deepseek` | DeepSeek V4.1 Flash | Self-hosted (Engaging) | Yes | 262k | Fast self-hosted 8xB200 reasoning, coding, plot/screenshot inspection (OpenRouter ZDR fallback) |
 | `kimi-k3.1-pro` | `kimi` | Kimi K3.1 Pro | OpenRouter ZDR | No | 262k | Heavy coding & long-context architecture (text-only) |
 | `inkling-2-mini` | `inkling` | Inkling 2 Mini | OpenRouter ZDR | Yes | 131k | Lightweight reasoning, tool calling, vision |
 | `atarray-scientist-v2` | `atarray` | AtArray 4 | Self-hosted (AICR) | Yes | 65k | Neutral-atom array physics specialist + vision (Chat Completions only — use `nl-ask`) |
@@ -63,9 +63,9 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 ### Claude Code (`nl-claude`)
 
 ```sh
-# Interactive session for the user (short aliases or full IDs both work)
+# Interactive session for the user (defaults to deepseek-v4.1-flash; short aliases or full IDs both work)
+<skill base directory>/scripts/nl-claude
 <skill base directory>/scripts/nl-claude glm
-<skill base directory>/scripts/nl-claude deepseek
 
 # Headless delegated worker from inside an active session
 <skill base directory>/scripts/nl-claude kimi -p "Audit src/auth.py for edge cases"
@@ -97,12 +97,12 @@ and leave the user's personal Anthropic/OpenAI subscriptions untouched.
 ### Codex CLI (`nl-codex`)
 
 ```sh
-# Interactive session for the user (short aliases or full IDs both work)
+# Interactive session for the user (defaults to deepseek-v4.1-flash; short aliases or full IDs both work)
+<skill base directory>/scripts/nl-codex
 <skill base directory>/scripts/nl-codex glm
-<skill base directory>/scripts/nl-codex deepseek
 
 # Headless delegated worker
-<skill base directory>/scripts/nl-codex glm exec --skip-git-repo-check "Reply PONG"
+<skill base directory>/scripts/nl-codex exec --skip-git-repo-check "Reply PONG"
 <skill base directory>/scripts/nl-codex kimi exec "Draft unit tests for parser.py"
 
 # Inspect command and redacted environment without launching
@@ -139,8 +139,8 @@ spawning a full coding agent:
 # Second opinion on a diff piped over stdin
 git diff | <skill base directory>/scripts/nl-ask -m kimi --meta "Check for subtle bugs"
 
-# Vision inspection of a plot or screenshot (glm, deepseek, inkling, atarray)
-<skill base directory>/scripts/nl-ask -m deepseek -i plot.png "Read the peak wavelength and FWHM"
+# Vision inspection of a plot or screenshot (defaults to deepseek-v4.1-flash; also supports glm, inkling, atarray)
+<skill base directory>/scripts/nl-ask -i plot.png "Read the peak wavelength and FWHM"
 ```
 
 Use `--meta` to see the resolved upstream model, `X-Model-Access-Served-By` header, and token counts
