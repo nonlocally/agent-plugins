@@ -34,10 +34,13 @@ Only curated image aliases or allowlisted digest-pinned (`@sha256:...`) referenc
 | Alias | Default Profile | Typical Workload |
 |---|---|---|
 | `python-sci-cpu` | 2 CPU · 8 GiB · 0 GPU | General Python scientific computing (NumPy/SciPy/Pandas/Matplotlib) |
-| `photonics` (`photonics-gds`) | 4 CPU · 16 GiB · 0 GPU | Photonics layout & `tidy3d` simulation setup (`gdsfactory 9.32.1`, `tidy3d 2.12.0`, multi-arch) |
+| `photonics` (`photonics-gds`) | 4 CPU · 16 GiB · 0 GPU | Multi-arch (`amd64`+`arm64`) offline CPU PIC suite: `gdsfactory` + `KLayout` + `Elvis` LVS + `Femwell` 2D FEM + `SAX` circuit sim + `tidy3d` spec compat (`photonics-smoke`, `photonics-verify`, `photonics-lvs`, `photonics-contracts`) |
+| `fdtdx-gpu` | 8 CPU · 32 GiB · 1 GPU | 3D GPU FDTD via `fdtdx 0.6.3` + JAX CUDA 12 + CPU Meep `1.36.0`, bundled photonic-cavity skill (`/opt/fdtd/skills/fdtd-photonic-cavity-simulation/SKILL.md`), 4 pinned public Work-Contracts, `fdtdx-gpu-smoke`, `fdtdx-wc-run`, standardized `wc_report.json`, and 2-tier storage packager (`amd64`, GPU) |
 | `lean-physlib` | 4 CPU · 16 GiB · 0 GPU | Offline Lean 4.36.0 + Mathlib + Physlib + `QuantumInfo` (use `physlib-lean` or pass `Proof.lean` directly) |
 | `pytorch-cu128` | 8 CPU · 32 GiB · 1 GPU | PyTorch GPU training / inference (CUDA 12.8 Blackwell, `amd64`) |
 | `nlop-train` | 8 CPU · 48 GiB · 1 GPU | Nonlocally Operator LoRA training & sampling (`amd64`) |
+
+**FDTD 2-tier storage:** Published `fdtdx-gpu` runs (`public` / `mit_low_risk_research`) keep lightweight artifacts (`manifest.json`, `info.json`, `analysis.json`, `wc_report.json`, `plots/*.png`) in git / `artifact.nonlocally.org` and heavy raw/phasor dumps (`raw/*.npz`) in `gs://nonlocally-fdtd-outputs` via `fdtdx-package-run`. Unfiled-IP `lab_private_nda` runs stay strictly on `lab-vetted` `podman-local` workers and `nlprop-lab-blobs` + lab disk (never GCS, never `neo4j-shared`).
 
 ## Data Classification Guardrails
 
@@ -118,8 +121,14 @@ Pressing `Ctrl+C` while following logs detaches cleanly without cancelling the r
 # Zero-flag Lean 4 + Mathlib + Physlib proof check (auto-selects lean-physlib on lab-vetted)
 nlprop run Proof.lean
 
-# Photonics layout / simulation script + pull generated /output/*.gds into ./results
+# Photonics v2 multi-arch CPU PIC suite (gdsfactory/KLayout/Elvis LVS/Femwell/SAX)
 nlprop run --image photonics --out-dir ./results simulate.py
+nlprop run --image photonics --out-dir ./results -- photonics-smoke
+
+# 3D GPU FDTD smoke & Work-Contract run (runs fast CPU gate -> solver -> /output/wc_report.json)
+nlprop run --image fdtdx-gpu --out-dir ./results -- fdtdx-gpu-smoke
+nlprop run --image fdtdx-gpu --classification public --out-dir ./results -- \
+  fdtdx-wc-run --wc wc-fdtd-khan-sin-nanobeam --classification public --out-dir /output
 
 # PyTorch GPU script on lab-vetted (pass --backend slurm-aicr or --backend slurm-engaging for your bound MIT Slurm worker)
 nlprop run --image pytorch-cu128 --out-dir ./outputs train.py
