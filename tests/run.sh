@@ -413,9 +413,13 @@ out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"pr
 check "mcp: refuses central nlm_ fallback for https://untrusted.example.com without echoing key" \
   bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); m=d[\"error\"][\"message\"]; assert d[\"id\"]==1 and \"non-Nonlocally host\" in m, m" "$1" && ! grep -q "$2" <<<"$1" && ! grep -q "$2" "$3"' _ "$out" "$API_KEY" "$T/err"
 
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_MARKET_URL="http://[::1]evil.example" "$MCP" 2>"$T/err")
+check "mcp: refuses malformed IPv6 URL http://[::1]evil.example with JSON-RPC error reply (never silently drops)" \
+  bash -c 'python3 -c "import json,sys; d=json.loads(sys.argv[1]); m=d[\"error\"][\"message\"]; assert d[\"id\"]==1 and \"non-Nonlocally host\" in m, m" "$1" && ! grep -q "$2" <<<"$1" && ! grep -q "$2" "$3"' _ "$out" "$API_KEY" "$T/err"
+
 rm -f "$(api_key_file)"
 mkfifo "$(key_file)"
-out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_MARKET_URL="$MOCK_URL" "$MCP" 2>"$T/err")
+out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | NONLOCALLY_MARKET_URL="$MOCK_URL" perl -e 'alarm 10; exec @ARGV' "$MCP" 2>"$T/err")
 check "mcp: O_NONBLOCK rejects FIFO at market-key immediately without hanging" \
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["id"]==1 and "regular file" in d["error"]["message"].lower(), d' "$out"
 
@@ -4204,6 +4208,10 @@ with tempfile.TemporaryDirectory() as td:
         u, k = mod.resolve_connection(url=ok_url, require_auth=True, environ=base_env)
         assert u == ok_url and k == nlm1, (ok_url, u, k)
 
+    # Malformed IPv6 bracket URLs and out-of-range ports are rejected cleanly without ValueError
+    for bad_direct in ("http://[::1]evil.example", "http://[::1", "http://127.0.0.1:0", "http://127.0.0.1:99999", "https://propagator.nonlocally.org:70000"):
+        assert mod._is_trusted_central_nlm_url(bad_direct) is False, bad_direct
+
     # Untrusted hosts refuse central nlm_ fallback (both api-key and NONLOCALLY_API_KEY)
     for bad_url in ("https://untrusted.example.com", "https://evilnonlocally.org", "https://nonlocally.org.evil.com"):
         for env in (base_env, dict(base_env, NONLOCALLY_API_KEY=nlm1)):
@@ -5758,9 +5766,10 @@ with tempfile.TemporaryDirectory() as td:
         assert k is None and err and "symlink" in err.lower(), (k, err)
         # Host-allowlist guard: untrusted NONLOCALLY_MARKET_URL blocks central nlm_ fallback (--key-file / env / api-key)
         (nl / "market-key").unlink()
-        os.environ["NONLOCALLY_MARKET_URL"] = "https://untrusted.example.com"
-        k, err = mod.load_market_key_optional(key_file=str(kf))
-        assert k is None and err and "non-Nonlocally" in err and nlm1 not in err and nlm2 not in err, (k, err)
+        for bad_mkt_url in ("https://untrusted.example.com", "http://[::1]evil.example", "http://127.0.0.1:0", "https://market.nonlocally.org:99999"):
+            os.environ["NONLOCALLY_MARKET_URL"] = bad_mkt_url
+            k, err = mod.load_market_key_optional(key_file=str(kf))
+            assert k is None and err and "non-Nonlocally" in err and nlm1 not in err and nlm2 not in err, (bad_mkt_url, k, err)
         # Explicit market-key still works on custom NONLOCALLY_MARKET_URL
         (nl / "market-key").write_text(bnty + "\n")
         assert mod.load_market_key_optional(key_file=str(kf)) == (bnty, None)

@@ -136,7 +136,11 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _SAFE_GPU_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+(?: [A-Za-z0-9._:/-]+)*$")
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
-_NONLOCALLY_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org$")
+_TRUSTED_NLM_NETLOC_RE = re.compile(
+    r"^(\[::1\]|127\.0\.0\.1|localhost|"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*nonlocally\.org)"
+    r"(?::([0-9]{1,5}))?$"
+)
 
 _RESERVED_ENV_EXACT: frozenset[str] = frozenset(
     (
@@ -378,16 +382,27 @@ def _read_text_if_exists(path: Path) -> str | None:
 
 
 def _is_trusted_central_nlm_url(url: str) -> bool:
-    parsed = urllib.parse.urlsplit(url)
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return False
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return False
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if not host:
+    match = _TRUSTED_NLM_NETLOC_RE.fullmatch(parsed.netloc.lower())
+    if not match:
         return False
-    if host in _LOOPBACK_HOSTS:
+    host_part, port_part = match.group(1), match.group(2)
+    if port_part is not None:
+        port = int(port_part)
+        if port < 1 or port > 65535:
+            return False
+    if host_part in ("[::1]", "127.0.0.1", "localhost"):
         return scheme in ("http", "https")
-    return scheme == "https" and bool(_NONLOCALLY_HOST_RE.fullmatch(host))
+    return scheme == "https"
 
 
 def _read_key_file_no_symlink(
