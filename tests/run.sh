@@ -561,14 +561,15 @@ check "nl-status: marks key-permitted and non-permitted models" \
 check "nl-status: never prints the key" bash -c '! grep -q "$1" <<<"$2" && ! grep -q "$1" "$3"' _ "$API_KEY" "$out" "$T/err"
 
 jout=$(NONLOCALLY_API_URL="$MOCK_API_URL" "$NL_STATUS" --json)
-check "nl-status: --json emits structured status, self-hosted deepseek-v4.1-flash (262k), and omits retired ergo" \
+check "nl-status: --json emits structured status, self-hosted deepseek-v4.1-flash (262k) first, and omits retired ergo" \
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["status_ok"] is True and "inkling-2-mini" in d["key_models"]
 assert len(d["models"]) == 7
+assert d["models"][0]["id"] == "deepseek-v4.1-flash"
 assert not any(m["id"] == "ergo" for m in d["models"])
-ds = next(m for m in d["models"] if m["id"] == "deepseek-v4.1-flash")
+ds = d["models"][0]
 assert ds["context"] == 262144 and ds["routing"] == "Engaging"
 ' "$jout"
 
