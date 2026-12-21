@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Agent plugins for nonlocally.",
-    "version": "0.12.2"
+    "version": "0.12.3"
   },
   "plugins": [
     {

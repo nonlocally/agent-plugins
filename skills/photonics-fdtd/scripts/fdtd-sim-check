@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.12.1"
+VERSION = "0.12.3"
 
 ALLOWED_CLASSIFICATIONS = frozenset({"public", "mit_low_risk_research", "lab_private_nda"})
 ALL_KNOWN_CLASSIFICATIONS = ALLOWED_CLASSIFICATIONS | frozenset({"restricted"})
