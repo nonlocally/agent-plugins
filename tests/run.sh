@@ -4103,7 +4103,7 @@ d = json.loads(sys.argv[1])
 txt = sys.argv[2]
 assert d["source"] == "fallback" and d["curated_images"] == {}, d
 aliases = {i["alias"] for i in d["images"]}
-assert {"python-sci-cpu", "pytorch-cu128", "photonics", "photonics-gds", "nlop-train", "lean-physlib", "lean-4.35"} == aliases, aliases
+assert {"python-sci-cpu", "pytorch-cu128", "fdtdx-gpu", "photonics", "photonics-gds", "nlop-train", "lean-physlib", "lean-4.35"} == aliases, aliases
 assert all(i["ref"] is None and i["digest"] is None and i["status"] == "server-resolved" for i in d["images"]), d
 assert "(digest resolved by server)" in txt and "nlprop login" in txt and "nlprop whoami" in txt, txt
 for fake in ("11111111", "22222222", "33333333", "44444444", "55555555"):
@@ -4492,6 +4492,34 @@ assert spec["backend_kind"] == "podman-local" and spec["trust_zone"] == "lab-vet
 assert spec["resources"]["cpu_cores"] == 8 and spec["resources"]["memory_gib"] == 32 and spec["resources"]["gpu_count"] == 1, spec
 assert spec["input_blob"]["file_count"] == 1 and spec["input_blob"]["files"][0]["path"] == "train.py", spec["input_blob"]
 ' "$GPU_AUTO_RC" "$GPU_AUTO_OUT"
+
+FDTDX_AUTO_OUT=$("$NLPROP" submit --image fdtdx-gpu --json -- fdtdx-gpu-smoke 2>"$T/fdtdx_auto.err")
+FDTDX_AUTO_RC=$?
+check "nlprop: fdtdx-gpu auto-requests 1 GPU / 8 CPU / 32 GiB / 3600s and auto-routes to podman-local" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0, rc
+assert spec["image"] == "fdtdx-gpu", spec
+assert spec["command"] == ["fdtdx-gpu-smoke"], spec
+assert spec["backend_kind"] == "podman-local" and spec["trust_zone"] == "lab-vetted", spec
+assert spec["resources"]["cpu_cores"] == 8 and spec["resources"]["memory_gib"] == 32 and spec["resources"]["gpu_count"] == 1 and spec["resources"]["walltime_s"] == 3600, spec
+' "$FDTDX_AUTO_RC" "$FDTDX_AUTO_OUT"
+
+FDTDX_CPU_OUT=$("$NLPROP" submit --image fdtdx-gpu --gpus 0 --json -- fdtdx-gpu-smoke --cpu 2>"$T/fdtdx_cpu.err")
+FDTDX_CPU_RC=$?
+check "nlprop: fdtdx-gpu with --gpus 0 stays amd64-only (skips apple-container and routes to podman-local)" \
+  python3 -c '
+import json, sys
+rc = int(sys.argv[1])
+job = json.loads(sys.argv[2])
+spec = job["spec"]
+assert rc == 0, rc
+assert spec["image"] == "fdtdx-gpu" and spec["resources"]["gpu_count"] == 0, spec
+assert spec["backend_kind"] == "podman-local" and spec["trust_zone"] == "lab-vetted", spec
+' "$FDTDX_CPU_RC" "$FDTDX_CPU_OUT"
 
 SINGLE_INPUT_OUT=$("$NLPROP" submit --input "$T/Proof.lean" --json 2>"$T/single_in.err")
 SINGLE_INPUT_RC=$?

@@ -95,13 +95,14 @@ BACKEND_DEFAULT_ZONE: dict[str, str] = {
 KNOWN_IMAGE_ALIASES: tuple[str, ...] = (
     "python-sci-cpu",
     "pytorch-cu128",
+    "fdtdx-gpu",
     "photonics",
     "photonics-gds",
     "nlop-train",
     "lean-physlib",
     "lean-4.35",
 )
-_AMD64_ONLY_IMAGES: frozenset[str] = frozenset(("pytorch-cu128", "nlop-train"))
+_AMD64_ONLY_IMAGES: frozenset[str] = frozenset(("pytorch-cu128", "nlop-train", "fdtdx-gpu"))
 _DEFAULT_WORKSPACE_PROFILE: dict[str, int] = {
     "cpus": 4,
     "memory_gib": 16,
@@ -115,6 +116,7 @@ WORKSPACE_PROFILES: dict[str, dict[str, int]] = {
     "lean-physlib": {"cpus": 4, "memory_gib": 16, "gpus": 0, "walltime": 3600},
     "lean-4.35": {"cpus": 4, "memory_gib": 16, "gpus": 0, "walltime": 3600},
     "pytorch-cu128": {"cpus": 8, "memory_gib": 32, "gpus": 1, "walltime": 3600},
+    "fdtdx-gpu": {"cpus": 8, "memory_gib": 32, "gpus": 1, "walltime": 3600},
     "nlop-train": {"cpus": 8, "memory_gib": 48, "gpus": 1, "walltime": 14400},
 }
 _SHORTHAND_SCRIPT_EXTS: frozenset[str] = frozenset((".py", ".lean", ".sh"))
@@ -2729,7 +2731,7 @@ def _add_job_options(parser: argparse.ArgumentParser, *, include_out_dir: bool) 
         "--cpus",
         type=int,
         default=None,
-        help="CPU cores requested (default: workspace profile, e.g. 2 for python-sci-cpu, 4 for photonics/lean-physlib, 8 for pytorch-cu128).",
+        help="CPU cores requested (default: workspace profile, e.g. 2 for python-sci-cpu, 4 for photonics/lean-physlib, 8 for pytorch-cu128/fdtdx-gpu).",
     )
     parser.add_argument(
         "--memory-gib",
@@ -2749,7 +2751,7 @@ def _add_job_options(parser: argparse.ArgumentParser, *, include_out_dir: bool) 
         "--gpus",
         type=int,
         default=None,
-        help="Number of GPUs (default: 1 for pytorch-cu128/nlop-train or when --gpu-model is set, else 0).",
+        help="Number of GPUs (default: 1 for pytorch-cu128/fdtdx-gpu/nlop-train or when --gpu-model is set, else 0).",
     )
     parser.add_argument(
         "--gpu-model",
