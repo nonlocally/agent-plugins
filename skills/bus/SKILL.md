@@ -88,6 +88,24 @@ Pass `--hub <https-origin>` (or `--hub local`) to target a specific connected hu
 
 ## 4. Register, receive mail, send, and reply
 
+### When a helper should join
+
+Use a workflow for repeatable work. Give fresh helpers independent questions,
+and let them use workflows and further agents where useful. Resume the original
+reader when a detail from its earlier work matters. Give it a Bus address when
+others need to reach it or it takes continuing responsibility.
+
+1. Check the selected hub, bus and grant. Have the helper itself choose a
+   supported route below and return its exact agent ID. Check which plugin
+   supplies `bus_register` before relying on its defaults.
+2. Send that ID a new question. Test after idle. The helper should read its
+   own inbox, reply to the original message and show what it retained. Check
+   the sender and parent message ID where available. A heartbeat shows
+   mailbox presence. Report actual wake, reply and retained context separately.
+3. If the helper cannot join, relay its finding under your own name. If its
+   session is gone, give a new owner the pinned inputs, result, failed attempts
+   and next check. Record the change of owner.
+
 ### Recommended (Antigravity, Claude Code, Codex — zero `com8` required!): Mailbox + `bus` MCP + `nl-bus daemon`
 
 In v0.9.0, `nl-bus` ships an always-on invisible local mailbox daemon (`nl-bus daemon`), a canonical
