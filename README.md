@@ -36,6 +36,14 @@
 - **One central key on disk, never in chat:** A single scoped `nlm_` API key from [`mit.nonlocally.org/keys`](https://mit.nonlocally.org/keys) stored at `~/.config/nonlocally/api-key` (`0600`) works across `models`, `assets`, `market`, and `compute` (with seamless backwards-compatible precedence for existing `bnty_` `market-key` and `nlprop_` `propagator-key` files)—never pasted into chat, CLI args, or global agent configs.
 - **One package, three clients:** Native [Agent Plugins 1.0.0](https://agent-plugins.org/specification) + Claude Code + Codex manifests validated across `claude`, `codex`, and `agy` with zero third-party runtime dependencies.
 
+## Trusted Computing Base (TCB) & Proof-Carrying Code
+
+The `nonlocally` plugin coordinates multi-agent research and engineering workflows across a strict **Trusted Computing Base (TCB) / Proof-Carrying Code** boundary:
+
+- **Untrusted search & multi-agent coordination (`models`, `bus`):** Agent sessions launched with `nl-claude` / `nl-codex` and coordinated over `bus.nonlocally.org` (e.g., `Alice ↔ Bob` interactive formalization and external-test review) run outside Layer 1 TCB.
+- **Isolated verification & external validation (`compute`, `market`):** Lean 4 kernel verification (`LEAN_CERT.json` + negative controls against Locked Foundation Bundles derived from `Axiomatic-AI/AxQMLib` via `Englund-Garage/axiomatic-world-model`) and out-of-kernel physics/numerical simulators (`ngspice`, `SAX`, `Tidy3D`, `Femwell`, KLayout/DRC) run in isolated, pinned containers via `nlprop` (`nonlocally/propagator`) and the research market verifier.
+- **Canonical ground truth (`neo4j-shared`) & Loopholes #1–#4:** Agent skills treat **`neo4j-shared`** as the canonical ground-truth registry and enforce the four TCB soundness gates before promoting or publishing claims: (1) non-vacuity and passing negative controls, (2) non-empty validity-regime intersection across composed models, (3) domain-completeness checklists, and (4) strict Layer 1 isolation of `AxQMLib → axiomatic-world-model` locked definitions and `neo4j-shared` from unreviewed agent writes.
+
 ---
 
 ## Install
