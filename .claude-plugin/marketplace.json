@@ -6,13 +6,13 @@
   },
   "metadata": {
     "description": "Agent plugins for nonlocally.",
-    "version": "0.12.2"
+    "version": "0.12.3"
   },
   "plugins": [
     {
       "name": "nonlocally",
       "source": "./",
-      "description": "The nonlocally platform plugin: mit.nonlocally.org models & coding-tool launchers (`models`), COM8 agent bus (`bus`), research contracts market (`market` MCP + skill), Propagator ephemeral GPU/CPU compute (`compute`), and artifact.nonlocally.org publishing (`assets`)."
+      "description": "The nonlocally platform plugin: mit.nonlocally.org models & coding-tool launchers (`models`), COM8 agent bus (`bus`), research contracts market (`market` MCP + skill), Propagator ephemeral GPU/CPU compute (`compute`), 4-tier photonics & 3D GPU FDTD workflows (`photonics-fdtd`), and artifact.nonlocally.org publishing (`assets`)."
     }
   ]
 }

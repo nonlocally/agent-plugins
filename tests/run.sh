@@ -20,6 +20,7 @@ NL_BUS="$PLUGIN/skills/bus/scripts/nl-bus"
 SAVE_COMPUTE="$PLUGIN/skills/compute/scripts/save-compute-key"
 NLPROP_API="$PLUGIN/skills/compute/scripts/nlprop-api"
 NLPROP="$PLUGIN/skills/compute/scripts/nlprop"
+FDTD_SIM_CHECK="$PLUGIN/skills/photonics-fdtd/scripts/fdtd-sim-check"
 NL_ASSET="$PLUGIN/skills/assets/scripts/nl-asset"
 NL_UPDATE="$PLUGIN/scripts/nl-update"
 INSTALL="$ROOT/install.sh"
@@ -6251,6 +6252,298 @@ elapsed_ms = (time.perf_counter() - t0) * 1000.0
 assert elapsed_ms < 50.0 and len(detail) == 400
 ' "$NL_ASSET"
 
+# ── photonics-fdtd skill & fdtd-sim-check CLI unit tests ─────────────────────────────────────
+
+fresh_home
+ver_out=$("$FDTD_SIM_CHECK" --version)
+check "fdtd-sim-check: --version matches plugin.json" \
+  python3 -c 'import json, sys; v = json.load(open(sys.argv[1]))["version"]; assert sys.argv[2].strip() == f"fdtd-sim-check {v}", (v, sys.argv[2])' \
+  "$PLUGIN/plugin.json" "$ver_out"
+
+# Verify install.sh --shims-only installs working ~/.local/bin/fdtd-sim-check shim
+PATH="/usr/bin:/bin" sh "$INSTALL" --from "$PLUGIN" --shims-only >/dev/null 2>&1
+shim_ver=$("$HOME/.local/bin/fdtd-sim-check" --version 2>/dev/null || true)
+check "install: --shims-only installs working ~/.local/bin/fdtd-sim-check wrapper" \
+  bash -c 'test -x "$HOME/.local/bin/fdtd-sim-check" && test "$1" = "$2"' _ "$shim_ver" "$ver_out"
+
+# Positive + negative controls for fdtd-sim-check (wc_report.json, photonics_receipt.json, run_manifest.json, NDA hygiene)
+python3 - "$T" <<'PYEOF'
+import json, pathlib, sys
+t = pathlib.Path(sys.argv[1])
+
+wc_pass = {
+    "schema_version": "fdtdx.wc_report.v1",
+    "wc_id": "wc-fdtd-khan-sin-nanobeam",
+    "wc_version": "0.1.0",
+    "wc_source": "image_pinned",
+    "tag": "khan_m16_dx16_sp_T40_dft640",
+    "solver_versions": {"fdtdx": "0.6.3", "jax": "0.12.1", "meep": "1.36.0", "python": "3.12.14", "numpy": "2.4.6"},
+    "image_digest": "sha256:" + "a" * 64,
+    "manifest_sha256": "b" * 64,
+    "input_classification": "public",
+    "metrics": {
+        "lambda_nm": 640.87, "Q_mp": 136309, "Q_env": 136191, "V_norm": 0.563,
+        "mirror_decay_left_slope": 2.73, "mirror_decay_right_slope": -2.74,
+        "center_to_edge_drop_db": 52.2, "decay_times_covered": 0.87, "q_is_lower_bound": True,
+    },
+    "validity_regime": {"solver_model": "3D FDTD", "dx_nm": 16.0, "run_ps": 40.0, "subpixel_smoothing": True, "symmetry": [0, 0, 0], "caveats": ["Q is a lower bound: trace (38.0 ps) covers 0.87 decay times (< 3.0)", "Q is a lower bound (decay_times_covered=0.87 < 3.0)"]},
+    "domain_completeness": {"full_domain": True, "ringdown_only_analysis": True},
+    "criteria": {"estimators_agreement": {"passed": True, "status": "PASS"}, "mode_profile": {"passed": True, "status": "PASS"}},
+    "neo4j_shared_refs": {"staging_only": True, "direct_write_forbidden": True, "eligible": True},
+    "verdict": "PASS",
+}
+(t / "wc_pass.json").write_text(json.dumps(wc_pass))
+
+run_pub = {
+    "schema_version": "fdtdx.run_manifest.v1",
+    "data_classification": "public",
+    "storage_tier": "published_gcs",
+    "gcs_bucket": "gs://nonlocally-fdtd-outputs",
+    "public_artifact_url": None,
+    "neo4j_shared_eligible": True,
+    "provenance": {"image_digest": "sha256:" + "a" * 64},
+    "files": [{"relpath": "raw/run_raw.npz", "tier": "heavy", "size_bytes": 1024, "sha256": "c" * 64, "uri": "gs://nonlocally-fdtd-outputs/fdtd-sims/p/c/r/raw/run_raw.npz"}],
+}
+(t / "run_pub.json").write_text(json.dumps(run_pub))
+
+wc_nda = dict(wc_pass)
+wc_nda["input_classification"] = "lab_private_nda"
+wc_nda["neo4j_shared_refs"] = {"staging_only": True, "direct_write_forbidden": True, "eligible": False}
+(t / "wc_nda.json").write_text(json.dumps(wc_nda))
+
+run_nda = {
+    "schema_version": "fdtdx.run_manifest.v1",
+    "data_classification": "lab_private_nda",
+    "storage_tier": "lab_local_nda",
+    "gcs_bucket": None,
+    "public_artifact_url": None,
+    "neo4j_shared_eligible": False,
+    "provenance": {"image_digest": "sha256:" + "a" * 64},
+    "files": [{"relpath": "raw/run_raw.npz", "tier": "heavy", "size_bytes": 1024, "sha256": "c" * 64, "uri": "lab-blob://sha256:" + "c" * 64}],
+}
+(t / "run_nda.json").write_text(json.dumps(run_nda))
+
+wc_bad_phys = json.loads(json.dumps(wc_pass))
+wc_bad_phys["metrics"]["Q_env"] = 90000
+wc_bad_phys["metrics"]["center_to_edge_drop_db"] = 18.0
+wc_bad_phys["metrics"]["mirror_decay_right_slope"] = +0.4
+(t / "wc_bad_phys.json").write_text(json.dumps(wc_bad_phys))
+
+wc_nda_bad_neo4j = json.loads(json.dumps(wc_nda))
+wc_nda_bad_neo4j["neo4j_shared_refs"]["eligible"] = True
+(t / "wc_nda_bad_neo4j.json").write_text(json.dumps(wc_nda_bad_neo4j))
+
+wc_secret = json.loads(json.dumps(wc_pass))
+wc_secret["validity_regime"]["caveats"] = ["leaked token nlprop_secret_1234567890"]
+(t / "wc_secret.json").write_text(json.dumps(wc_secret))
+
+phot_pass = {
+    "schema_version": 1,
+    "profile": "propagator-photonics-v2",
+    "ok": True,
+    "elapsed_s": 9.8,
+    "platform": {"machine": "arm64", "python": "3.12.14"},
+    "packages": {"femwell": "0.1.12", "sax": "0.18.2", "elvis-lvs": "0.2.1"},
+    "checks": {
+        "femwell_mode_solver": {"ok": True, "positive_control": {"passed": True, "metrics": {"n_eff_te0": 2.445454, "te_fraction": 0.9834, "core_confinement": 0.7829}}, "negative_controls": [{"name": "unguided", "observed_failed": True}]},
+        "sax_circuit_simulator": {"ok": True, "positive_control": {"passed": True, "metrics": {"mzi_fsr_measured_nm": 14.125, "mzi_fsr_expected_nm": 14.3, "mzi_power_sum_min": 1.0, "mzi_power_sum_max": 1.0}}, "negative_controls": [{"name": "broken_mzi", "observed_failed": True}]},
+    },
+    "validity_regime": {"femwell_mode_solver": "2D FEM"},
+    "domain_completeness": {"foundry_signoff": False, "geometry_integrity_lvs": "not_evaluated", "neo4j_direct_write": False, "all_negative_controls_verified": True},
+}
+(t / "phot_pass.json").write_text(json.dumps(phot_pass))
+
+phot_bad_signoff = json.loads(json.dumps(phot_pass))
+phot_bad_signoff["domain_completeness"]["foundry_signoff"] = True
+(t / "phot_bad_signoff.json").write_text(json.dumps(phot_bad_signoff))
+
+phot_nda_repro = json.loads(json.dumps(phot_pass))
+phot_nda_repro["classification"] = "lab_private_nda"
+(t / "phot_nda_repro.json").write_text(json.dumps(phot_nda_repro))
+
+phot_nda_gcs = json.loads(json.dumps(phot_nda_repro))
+phot_nda_gcs["validity_regime"]["note"] = "gs://nonlocally-fdtd-outputs/bad"
+(t / "phot_nda_gcs.json").write_text(json.dumps(phot_nda_gcs))
+
+phot_empty_neg = json.loads(json.dumps(phot_pass))
+phot_empty_neg["checks"]["femwell_mode_solver"]["negative_controls"] = []
+(t / "phot_empty_neg.json").write_text(json.dumps(phot_empty_neg))
+
+phot_contract_a = {
+    "schema_version": 1,
+    "profile": "propagator-photonics-v2",
+    "classification": "public",
+    "ok": True,
+    "checks": {
+        "femwell_oband_sweep": {"ok": True, "positive_control": {"passed": True, "metrics": {"w400_neff": 2.3812, "w400_ng": 4.351}}, "negative_controls": [{"name": "unguided", "observed_failed": True}]},
+        "sax_oband_mzi": {"ok": True, "positive_control": {"passed": True, "metrics": {"fsr_nm": 9.86, "unitarity": 1.0}}, "negative_controls": [{"name": "open_arm", "observed_failed": True}]},
+    },
+    "validity_regime": {"femwell_oband_sweep": "2D FEM w/ Sellmeier"},
+    "domain_completeness": {"foundry_signoff": False, "geometry_integrity_lvs": "not_evaluated", "neo4j_direct_write": False, "all_negative_controls_verified": True},
+}
+(t / "phot_contract_a.json").write_text(json.dumps(phot_contract_a))
+
+wc_bad_sym_sub = json.loads(json.dumps(wc_pass))
+wc_bad_sym_sub["validity_regime"]["symmetry"] = [0, -1, 1]
+wc_bad_sym_sub["validity_regime"]["subpixel_smoothing"] = False
+wc_bad_sym_sub["domain_completeness"]["foundry_signoff"] = True
+wc_bad_sym_sub["metrics"].pop("Q_env")
+wc_bad_sym_sub["metrics"].pop("mirror_decay_left_slope")
+(t / "wc_bad_sym_sub.json").write_text(json.dumps(wc_bad_sym_sub))
+
+wc_ip_path_leak = json.loads(json.dumps(wc_pass))
+wc_ip_path_leak["validity_regime"]["caveats"] = ["host 100.64.12.34 at 10.0.1.5 /" + "Users/alice/work"]
+(t / "wc_ip_path_leak.json").write_text(json.dumps(wc_ip_path_leak))
+
+sparam_pass = {
+    "schema_version": "fdtdx.sparam_report.v1",
+    "ok": True,
+    "classification": "public",
+    "solver": "fdtdx+meep",
+    "sparam_metrics": {"max_power_sum": 0.998, "max_reciprocity_error": 0.001, "insertion_loss_db": 0.25},
+    "negative_controls": [{"name": "broken_gap_loss", "observed_failed": True}],
+    "validity_regime": "3D FDTD waveguide-port S-params normalized to straight waveguide",
+    "foundry_signoff": False,
+    "neo4j_direct_write": False,
+}
+(t / "sparam_pass.json").write_text(json.dumps(sparam_pass))
+
+sparam_nonpassive = json.loads(json.dumps(sparam_pass))
+sparam_nonpassive["sparam_metrics"]["max_power_sum"] = 1.05
+(t / "sparam_nonpassive.json").write_text(json.dumps(sparam_nonpassive))
+
+(t / "bad_json.json").write_text("{broken")
+PYEOF
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_pass.json" --run-manifest "$T/run_pub.json" --job-id job_pub_1 --require-digest --classification public --next "Run dx 12.8 nm convergence" --json)
+check "fdtd-sim-check: validates passing public wc_report + run_manifest and emits deduplicated markdown receipt with caveats" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["verdict"] == "PASS" and d["receipt_kind"] == "wc_report", d
+assert d["classification"] == "public" and d["job_id"] == "job_pub_1", d
+lb_warns = [w for w in d["warnings"] if "lower bound" in w.lower()]
+assert len(lb_warns) == 1 and d["markdown"].lower().count("lower bound") == 1, (lb_warns, d["markdown"])
+assert "foundry_signoff: false" in d["markdown"] and "gs://nonlocally-fdtd-outputs" in d["markdown"], d["markdown"]
+assert "Run dx 12.8 nm convergence" in d["markdown"], d["markdown"]
+' "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/phot_pass.json" --job-id job_phot_1 --image-digest "sha256:$(printf 'd%.0s' {1..64})" --require-digest --classification public --json)
+check "fdtd-sim-check: validates passing photonics_receipt.json and extracts Femwell/SAX metrics" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["verdict"] == "PASS" and d["receipt_kind"] == "photonics_receipt", d
+assert "2.445454" in d["markdown"] and "14.125" in d["markdown"] and "foundry_signoff: false" in d["markdown"], d["markdown"]
+' "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_nda.json" --run-manifest "$T/run_nda.json" --classification lab_private_nda --json)
+check "fdtd-sim-check: validates clean lab_private_nda receipt + run_manifest with lab-blob URI" \
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["classification"] == "lab_private_nda" and d["summary"]["neo4j_shared_eligible"] is False, d
+assert "gs://" not in d["markdown"] and "lab-blob://sha256:" in d["markdown"], d["markdown"]
+' "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_bad_phys.json" --json)
+rc=$?
+check "fdtd-sim-check: fails closed on Q estimator mismatch, wrong mirror decay slope, and <30 dB edge drop" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 1
+d = json.loads(sys.argv[2])
+assert d["ok"] is False and len(d["violations"]) >= 3, d
+' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/phot_bad_signoff.json" --json)
+rc=$?
+check "fdtd-sim-check: fails closed if photonics_receipt claims foundry_signoff=true" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and d["ok"] is False and any("foundry_signoff" in v for v in d["violations"]), d' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_nda.json" --classification lab_private_nda --artifact-uri "gs://nonlocally-fdtd-outputs/leaked" --json)
+rc=$?
+check "fdtd-sim-check: fails closed on gs:// URI under lab_private_nda" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and any("gs://" in v for v in d["violations"]), d' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_nda_bad_neo4j.json" --classification lab_private_nda --json)
+rc=$?
+check "fdtd-sim-check: fails closed when lab_private_nda marks neo4j_shared eligible" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and any("neo4j_shared" in v for v in d["violations"]), d' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_nda.json" --classification public --json)
+rc=$?
+check "fdtd-sim-check: refuses classification downgrade from lab_private_nda to public" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and any("downgrade" in v for v in d["violations"]), d' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_secret.json" --json)
+rc=$?
+check "fdtd-sim-check: fails closed on leaked API key inside receipt" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and any("Propagator API key" in v for v in d["violations"]), d' "$rc" "$out"
+
+"$FDTD_SIM_CHECK" "$T/bad_json.json" >/dev/null 2>"$T/err"
+rc=$?
+check "fdtd-sim-check: malformed JSON exits 2 cleanly without traceback" \
+  bash -c 'test "$1" -eq 2 && ! grep -q "Traceback" "$2"' _ "$rc" "$T/err"
+
+# P0 regression controls from fdtd-sim-expert Iteration-1 critique
+out=$("$FDTD_SIM_CHECK" "$T/phot_nda_repro.json" --classification public --json)
+rc=$?
+check "fdtd-sim-check: refuses lab_private_nda -> public downgrade on photonics_receipt (P0 live repro)" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and d["ok"] is False and any("downgrade" in v for v in d["violations"]), d' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/phot_nda_gcs.json" --json)
+rc=$?
+check "fdtd-sim-check: catches gs:// URI leak inside lab_private_nda photonics_receipt" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and any("gs://" in v for v in d["violations"]), d' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/phot_empty_neg.json" --json)
+rc=$?
+check "fdtd-sim-check: fails closed on empty negative_controls=[] in photonics_receipt" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and any("negative_controls" in v for v in d["violations"]), d' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/phot_contract_a.json" --json)
+check "fdtd-sim-check: generic --markdown renders custom Contract A Femwell+SAX subsystem metrics" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["ok"] is True and "femwell_oband_sweep" in d["markdown"] and "2.3812" in d["markdown"] and "9.86" in d["markdown"], d' "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_bad_sym_sub.json" --json)
+rc=$?
+check "fdtd-sim-check: fails closed on nonzero symmetry, subpixel=false, foundry_signoff=true, and omitted Q/mirror keys" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 1
+d = json.loads(sys.argv[2])
+v = " ".join(d["violations"])
+for tok in ("symmetry", "subpixel_smoothing", "foundry_signoff", "dual Q", "mirror decay"):
+    assert tok in v, (tok, d["violations"])
+' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_ip_path_leak.json" --json)
+rc=$?
+check "fdtd-sim-check: fails closed on Tailscale CGNAT IP, private lab IP, and personal home path leaks" \
+  python3 -c '
+import json, sys
+assert int(sys.argv[1]) == 1
+d = json.loads(sys.argv[2])
+v = " ".join(d["violations"])
+for tok in ("Tailscale CGNAT IP", "private lab IPv4", "personal home path"):
+    assert tok in v, (tok, d["violations"])
+' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/wc_nda.json" --classification lab_private_nda --backend slurm-engaging --trust-zone engaging-federated --json)
+rc=$?
+check "fdtd-sim-check: fails closed when lab_private_nda pairs with slurm-engaging or engaging-federated" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and any("backend" in v for v in d["violations"]) and any("trust_zone" in v for v in d["violations"]), d' "$rc" "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/sparam_pass.json" --json)
+check "fdtd-sim-check: validates passing Tier 3c fdtdx.sparam_report.v1 receipt" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["ok"] is True and d["receipt_kind"] == "sim_receipt" and "0.998" in d["markdown"], d' "$out"
+
+out=$("$FDTD_SIM_CHECK" "$T/sparam_nonpassive.json" --json)
+rc=$?
+check "fdtd-sim-check: fails closed on non-passive Tier 3c S-parameter receipt (max_power_sum > 1)" \
+  python3 -c 'import json, sys; d = json.loads(sys.argv[2]); assert int(sys.argv[1]) == 1 and any("passivity" in v for v in d["violations"]), d' "$rc" "$out"
+
 # ── manifests: Agent Plugins 1.0.0, Claude Code, Codex, and Antigravity ──────────────────────
 
 check "manifests: all JSON manifests parse cleanly" python3 -c '
@@ -6285,10 +6578,11 @@ m_prop = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[11]).read(), re.M)
 m_papi = re.search(r"nonlocally-plugin/([0-9]+\.[0-9]+\.[0-9]+)", open(sys.argv[12]).read())
 m_upd = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[13]).read(), re.M)
 m_ast = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[14]).read(), re.M)
+m_fdtd = re.search(r"^VERSION = \"([^\"]+)\"$", open(sys.argv[15]).read(), re.M)
 vals = [
     root_v, claude_v, mp_v,
     m_inst.group(1), m_mcp.group(1), m_bmcp.group(1), m_api.group(1),
-    m_st.group(1), m_ask.group(1), m_bus.group(1), m_prop.group(1), m_papi.group(1), m_upd.group(1), m_ast.group(1),
+    m_st.group(1), m_ask.group(1), m_bus.group(1), m_prop.group(1), m_papi.group(1), m_upd.group(1), m_ast.group(1), m_fdtd.group(1),
 ]
 assert len(set(vals)) == 1, vals
 ' \
@@ -6305,13 +6599,14 @@ assert len(set(vals)) == 1, vals
   "$NLPROP" \
   "$NLPROP_API" \
   "$NL_UPDATE" \
-  "$NL_ASSET"
+  "$NL_ASSET" \
+  "$FDTD_SIM_CHECK"
 
-check "skills: market, models, bus, compute, and assets SKILL.md have valid frontmatter and executable scripts" \
+check "skills: market, models, bus, compute, photonics-fdtd, and assets SKILL.md have valid frontmatter and executable scripts" \
   python3 -c '
 import os, re, sys
 root = sys.argv[1]
-for skill in ("market", "models", "bus", "compute", "assets"):
+for skill in ("market", "models", "bus", "compute", "photonics-fdtd", "assets"):
     p = os.path.join(root, "skills", skill, "SKILL.md")
     text = open(p).read()
     m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
@@ -6353,6 +6648,10 @@ for rel in (
     "skills/compute/scripts/nlprop",
     "skills/compute/scripts/nlprop-api",
     "skills/compute/scripts/save-compute-key",
+    "skills/photonics-fdtd/SKILL.md",
+    "skills/photonics-fdtd/references/solver-recipes.md",
+    "skills/photonics-fdtd/references/contract-protocol.md",
+    "skills/photonics-fdtd/scripts/fdtd-sim-check",
     "skills/assets/SKILL.md",
     "skills/assets/scripts/nl-asset",
     "install.sh",
@@ -6402,6 +6701,29 @@ for doc_rel in ("skills/models/SKILL.md", "skills/market/SKILL.md", "skills/comp
     doc_txt = open(os.path.join(root, doc_rel), encoding="utf-8").read()
     assert "https://mit.nonlocally.org/keys" in doc_txt, f"missing central keys URL in {doc_rel}"
     assert "workspaces/developer" not in doc_txt, f"stale workspaces/developer URL in {doc_rel}"
+' "$PLUGIN"
+
+check "skills: photonics-fdtd SKILL.md and references cover 4-tier ladder, anti-Loophole #1-#3, NDA/2-tier storage, and bus protocol" \
+  python3 -c '
+import os, sys
+root = sys.argv[1]
+skill_md = open(os.path.join(root, "skills", "photonics-fdtd", "SKILL.md"), encoding="utf-8").read()
+recipes_md = open(os.path.join(root, "skills", "photonics-fdtd", "references", "solver-recipes.md"), encoding="utf-8").read()
+proto_md = open(os.path.join(root, "skills", "photonics-fdtd", "references", "contract-protocol.md"), encoding="utf-8").read()
+for token in (
+    "Tier 0", "Tier 1", "Tier 2", "Tier 3",
+    "Femwell", "SAX", "Elvis", "fdtdx-gpu", "Meep",
+    "wc_report.json", "photonics_receipt.json",
+    "Q_mp", "Q_env", "30 dB", "foundry_signoff: false",
+    "lab_private_nda", "nlprop-lab-blobs", "gs://nonlocally-fdtd-outputs",
+    "fdtdx-package-run", "/output/_raw_tmp", "64 MiB", "show_progress=False",
+    "fdtd-sim-check", "fdtd-sim-expert", "Plan-Before-Burn",
+):
+    assert token in skill_md, f"missing {token!r} in skills/photonics-fdtd/SKILL.md"
+for token in ("compute_modes", "n_si_li", "n_sio2_malitson", "te_fraction", "femwell.thermal", "slab_h", "L_pi", "sax.circuit", "fdtdx-wc-run", "/output/_raw_tmp", "64 MiB", "show_progress=False", "fdtdx.sparam_report.v1", "fdtd-sim-check"):
+    assert token in recipes_md, f"missing {token!r} in references/solver-recipes.md"
+for token in ("Plan-Before-Burn", "Proof-Carrying Deliverable", "lab_private_nda", "foundry_signoff"):
+    assert token in proto_md, f"missing {token!r} in references/contract-protocol.md"
 ' "$PLUGIN"
 
 check "manifests: Agent Plugins 1.0.0 schemas, closed keys, and executable command" python3 -c '
