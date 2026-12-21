@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-VERSION = "0.12.1"
+VERSION = "0.12.2"
 USER_AGENT = f"nonlocally-plugin/{VERSION}"
 API_KEY_RE = re.compile(r"^nlm_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$")
 SEMVER_RE = re.compile(r"^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})$")
@@ -27,15 +27,6 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 CATALOGUE: tuple[dict[str, Any], ...] = (
     {
-        "id": "glm",
-        "name": "GLM-5.3-Flash",
-        "status_id": "glm",
-        "routing": "OpenRouter ZDR",
-        "vision": True,
-        "context": 262144,
-        "best_for": "Fast general coding, agent loops, vision",
-    },
-    {
         "id": "deepseek-v4.1-flash",
         "name": "DeepSeek V4.1 Flash",
         "status_id": "deepseek-v4-1-flash",
@@ -43,6 +34,15 @@ CATALOGUE: tuple[dict[str, Any], ...] = (
         "vision": True,
         "context": 262144,
         "best_for": "Fast self-hosted 8xB200 reasoning, coding, screenshots/plots (vision, OpenRouter ZDR fallback)",
+    },
+    {
+        "id": "glm",
+        "name": "GLM-5.3-Flash",
+        "status_id": "glm",
+        "routing": "OpenRouter ZDR",
+        "vision": True,
+        "context": 262144,
+        "best_for": "Fast general coding, agent loops, vision",
     },
     {
         "id": "kimi-k3.1-pro",
