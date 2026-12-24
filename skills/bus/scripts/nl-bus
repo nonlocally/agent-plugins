@@ -772,7 +772,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     if enrolled:
         try:
-            snap, hdrs = _v1_call(hub_url, conn["token"], "snapshot")
+            snap, hdrs = _v1_call_idempotent(hub_url, conn["token"], "snapshot", {})
             out["reachable"] = bool(snap.get("ok"))
             out["protocol_version"] = hdrs.get("x-bus-protocol")
             out["server_id"] = snap.get("server_id") or out["server_id"]
@@ -1048,7 +1048,7 @@ def _cmd_use(args: argparse.Namespace) -> int:
 
 def _cmd_list(args: argparse.Namespace) -> int:
     conn = _get_connection(args.hub)
-    snap, _ = _v1_call(conn["url"], conn["token"], "snapshot")
+    snap, _ = _v1_call_idempotent(conn["url"], conn["token"], "snapshot", {})
     buses = [
         {
             "name": b.get("name"),
@@ -1072,7 +1072,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 def _cmd_agents(args: argparse.Namespace) -> int:
     conn = _get_connection(args.hub)
-    snap, _ = _v1_call(conn["url"], conn["token"], "snapshot")
+    snap, _ = _v1_call_idempotent(conn["url"], conn["token"], "snapshot", {})
     rows: list[dict[str, Any]] = []
     for b in snap.get("buses") or []:
         if not isinstance(b, dict):
@@ -3002,7 +3002,7 @@ def _cmd_reply(args: argparse.Namespace) -> int:
 
 def _cmd_acl(args: argparse.Namespace) -> int:
     conn = _get_connection(args.hub)
-    res, _ = _v1_call(conn["url"], conn["token"], "bus_acl_summary", {"bus": args.bus})
+    res, _ = _v1_call_idempotent(conn["url"], conn["token"], "bus_acl_summary", {"bus": args.bus})
     out = {"ok": True, "hub": conn["url"], **res}
     if args.json:
         _print_json(out)
@@ -3030,7 +3030,7 @@ def _cmd_topology(args: argparse.Namespace) -> int:
         payload: dict[str, Any] = {"bus": args.bus}
         if args.swarm:
             payload["swarm_id"] = args.swarm
-        res, _ = _v1_call(conn["url"], conn["token"], "topology_get", payload)
+        res, _ = _v1_call_idempotent(conn["url"], conn["token"], "topology_get", payload)
         out = {"ok": True, "hub": conn["url"], **res}
         if args.json:
             _print_json(out)
@@ -3109,7 +3109,7 @@ def _cmd_queue(args: argparse.Namespace) -> int:
         if args.swarm:
             payload["swarm_id"] = args.swarm
         try:
-            res, _ = _v1_call(conn["url"], conn["token"], "queue_list", payload)
+            res, _ = _v1_call_idempotent(conn["url"], conn["token"], "queue_list", payload)
         except BusCliError as exc:
             if exc.code == "bad_op" or (exc.status == 400 and "unknown op" in str(exc).lower()):
                 raise BusCliError(

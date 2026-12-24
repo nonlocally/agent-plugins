@@ -6439,6 +6439,46 @@ for p in mp["plugins"]:
     assert os.path.isfile(os.path.join(path, "plugin.json")), path
 ' "$ROOT"
 
+check "bus: read-only snapshot/agents retries transient 503 and succeeds" python3 -c '
+import http.server, json, os, subprocess, sys, tempfile, threading
+script = os.path.join(sys.argv[1], "skills", "bus", "scripts", "nl-bus")
+attempts = []
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        attempts.append(body.get("op"))
+        if len(attempts) == 1:
+            raw = json.dumps({"ok": False, "error": "server busy", "code": "unavailable"}).encode()
+            self.send_response(503)
+        else:
+            raw = json.dumps({"ok": True, "buses": [{"name": "team-alpha", "visibility": "private", "agents": [{"id": "a_1", "name": "test-bot", "status": "live", "device": "d1", "user": "u1", "description": "ok"}]}]}).encode()
+            self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Bus-Protocol", "1.1")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+try:
+    with tempfile.TemporaryDirectory() as td:
+        hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        bus_dir = os.path.join(td, "communicate", "bus")
+        os.makedirs(bus_dir, exist_ok=True)
+        with open(os.path.join(bus_dir, "client.json"), "w") as f:
+            json.dump({"default_hub": hub_url, "connections": {hub_url: {"url": hub_url, "token": "t" * 40, "principal": "p_1", "device": "d1", "user": "u1"}}}, f)
+        env = {**os.environ, "XDG_STATE_HOME": td}
+        r = subprocess.run([sys.executable, script, "agents", "--hub", hub_url, "--json"], env=env, capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0, f"rc={r.returncode} stdout={r.stdout} stderr={r.stderr}"
+        assert len(attempts) == 2 and attempts == ["snapshot", "snapshot"], attempts
+        d = json.loads(r.stdout)
+        assert d["agents"][0]["name"] == "test-bot", d
+finally:
+    srv.shutdown()
+' "$PLUGIN"
+
 echo
 echo "passed=$passed failed=$failed"
 [ "$failed" -eq 0 ]
